@@ -6210,6 +6210,8 @@ struct Index {
     s = s.replace('tcp server started at ', 'tcp @ ');
     s = s.replace('enable offload: check IFF_VNET_HDR enabled: ', 'offload: ');
     s = s.replace('tun: started at tun', 'tun: started');
+    // connection: connection download finished → download finished
+    s = s.replace(/^connection: connection /, '');
     if (s.length > 64) {
       s = s.substring(0, 63) + '…';
     }

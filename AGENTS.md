@@ -38,6 +38,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/update-core.ps1 `
 & $hdc shell aa start -a EntryAbility -b com.singuedene.singbox
 ```
 
+## 工具
+
+| 脚本 | 用途 |
+| --- | --- |
+| `tools/update-core.ps1` | 下载 sing-box 源码 → 打鸿蒙补丁 → 编 `libsbbridge.a`（`-Version/-Repo/-SkipHap`） |
+| `tools/switch-variant.ps1` | 切内核/包名，用于两个版本并存（`-Variant official|ref1nd -Bundle ... -ClearSigning`） |
+| `tools/verify-release.ps1` | 发布前自检：结构 / 内核版本 / 配置净化 / 敏感串 / 签名，FAIL 时退出码 1 |
+
+发版前必须跑：
+
+```powershell
+powershell -File tools/verify-release.ps1 -Hap .\*.hap -ExpectKernel auto
+```
+
 ## 硬性约束
 
 1. 不提交密钥：`*.p12` `*.p7b` `*.cer` `.sign/` `build-profile.signed.bak.json5`；

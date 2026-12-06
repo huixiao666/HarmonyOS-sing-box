@@ -234,3 +234,59 @@ $hdc = "<DevEco>\sdk\default\openharmony\toolchains\hdc.exe"
 5. **不要 `git push --force`**，除非明确要求；历史里曾有真实节点，重写前先确认；
 6. 构建完自检：`sing-box.exe check -c config.json`（或仓库里的等价校验）、确认 HAP 里的 `rawfile/config.json` 没有真实 IP/UUID/域名；
 7. 装完让用户自己点「允许使用 VPN」，agent 不要代替用户同意系统授权。
+## 10. 两个版本并存（同一台手机）
+
+官方内核和 reF1nd 内核是**两个包**（一个 HAP 只能带一套内核）。默认两个包用同一个 `bundleName`，装上就是覆盖，不能并存。
+
+想同时装两个：
+
+1. 用脚本把一个版本换成**不同包名**：
+
+   ```powershell
+   powershell -File tools/switch-variant.ps1 -Variant official `
+       -Bundle com.singuedene.singbox.official -LibPath .\libsbbridge-alpha16.a -ClearSigning
+   ```
+
+2. DevEco 打开 `harmony/Demo` → 登录华为账号 + 连手机 → 勾「自动生成签名」→ 构建；
+3. `hdc install -r entry-default-signed.hap`。
+
+> **为什么必须走 DevEco**：签名 profile 里写死了 `bundle-name`。用旧 profile 签新包名，hvigor 直接报
+> `00303074 The bundleName in app.json5 does not match the bundleName in the generated SigningConfigs`。
+> 新包名必须有新 profile，而生成 profile 需要华为账号（AGC 调试证书/自动签名）。
+
+两个包的包名不同 → 应用数据（配置、订阅、缓存）互相独立，互不影响。
+
+## 11. 发布前自检
+
+发 Release 之前跑一遍，任何 FAIL 都会以退出码 1 结束：
+
+```powershell
+powershell -File tools/verify-release.ps1 -Hap .\HarmonyOS-sing-box-*.hap `
+    -ExpectKernel auto -ExtraSecrets myairport.example
+```
+
+检查内容：
+
+| 检查项 | 说明 |
+| --- | --- |
+| HAP 结构 | 是否合法 zip、是否含 `module.json` / `ets/modules.abc` / `libs/arm64-v8a/libentry.so` |
+| 内核 | 从 `libentry.so` 里的字符串判断 official / reF1nd，并核对版本号；可用 `-ExpectKernel` 强制要求 |
+| 配置净化 | `rawfile/config.json`、`vpn-config.json` 里的节点必须是 `node*.example.com`、UUID 全零、SNI/Host 为 `example.com` |
+| 敏感串 | 全包二进制扫描（默认含示例机场域名/UUID/设备号，可用 `-ExtraSecrets` 追加） |
+| 签名 | 用 `hap-sign-tool verify-app` 判断；未装 java 时标 WARN |
+
+示例输出：
+
+```
+=== HarmonyOS-sing-box-1.15.0-alpha.16-ref1nd-unsigned.hap ===
+  53.7 MB  SHA256 423DEE55...
+  [OK]   必需条目齐全（module.json / modules.abc / libentry.so / config.json）
+  [OK]   内核: ref1nd (1.15.0-alpha.16-reF1nd.1), libentry.so 50.3 MB
+  [OK]   config.json 已净化（节点为占位域名 / 全零 UUID）
+  [OK]   vpn-config.json 已净化（节点为占位域名 / 全零 UUID）
+  [OK]   未命中敏感串（4 个规则）
+  [WARN] 未签名，需要使用者自己签（DevEco 自动签名 / AGC）
+结果: PASS（1 项警告）
+```
+
+未签名是 Release 的常态（大家用各自的证书签），所以默认只 WARN；要强制签名就加 `-AllowUnsigned:$false` 之外别加该开关即可（FAIL 条件已在脚本内）。

@@ -210,7 +210,19 @@ export function buildVpnConfigFromActive(filesDir: string, mgr: resourceManager.
   const rawVpn: Uint8Array = mgr.getRawFileContentSync(VPN_CONFIG_NAME);
   const vpnText: string = fillPlaceholders(util.TextDecoder.create('utf-8').decodeToString(rawVpn), filesDir);
 
-  const baseObj: Record<string, Object> = JSON.parse(baseText) as Record<string, Object>;
+  // 外部导入的配置常见问题：数组/对象末尾多余逗号、字段拼写错误。
+  // 先尝试原样解析，失败就修一遍常见语法问题再解析（避免整份配置被静默丢弃）。
+  let baseObj: Record<string, Object>;
+  try {
+    baseObj = JSON.parse(baseText) as Record<string, Object>;
+  } catch (e0) {
+    let repaired: string = baseText;
+    repaired = repaired.replace(/,\s*([\]}])/g, '$1');
+    repaired = repaired.replace(/udp_disable_doma\+_unmapping/g, 'udp_disable_domain_unmapping');
+    repaired = repaired.split('\u001b').join('');
+    baseObj = JSON.parse(repaired) as Record<string, Object>;
+    baseText = repaired;
+  }
   const vpnObj: Record<string, Object> = JSON.parse(vpnText) as Record<string, Object>;
   const vpnInbounds: Object[] = (vpnObj['inbounds'] as Object[]) ?? [];
   const activeInbounds: Object[] = (baseObj['inbounds'] as Object[]) ?? [];
@@ -290,8 +302,21 @@ export function buildVpnConfigFromActive(filesDir: string, mgr: resourceManager.
   }
 
   const text: string = JSON.stringify(baseObj, null, 2);
-  writeText(filesDir + '/' + VPN_ACTIVE_NAME, text);
-  return text;
+  // 3) 保证 clash_api 存在：节点延迟、连接列表、流量统计都靠它。
+  //    外部导入的配置经常没有 experimental.clash_api，缺了它界面就全是「—」。
+  const expObj: Record<string, Object> = (baseObj['experimental'] as Record<string, Object>) ?? {};
+  const apiObj: Record<string, Object> = (expObj['clash_api'] as Record<string, Object>) ?? {};
+  apiObj['external_controller'] = '127.0.0.1:9090';
+  expObj['clash_api'] = apiObj;
+  const cacheObj: Record<string, Object> = (expObj['cache_file'] as Record<string, Object>) ?? {};
+  cacheObj['enabled'] = true;
+  cacheObj['path'] = filesDir + '/cache.db';
+  expObj['cache_file'] = cacheObj;
+  baseObj['experimental'] = expObj;
+  // 注意：text 是在上面序列化的，这里必须重新序列化一次，否则 clash_api 等改动不会落盘
+  const finalText: string = JSON.stringify(baseObj, null, 2);
+  writeText(filesDir + '/' + VPN_ACTIVE_NAME, finalText);
+  return finalText;
 }
 
 // ===== 双内核：选择与数据目录 =====

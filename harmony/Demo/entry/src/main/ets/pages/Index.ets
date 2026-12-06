@@ -6127,7 +6127,8 @@ struct Index {
       const vctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
       buildVpnConfigFromActive(this.ctxDir(), vctx.resourceManager, this.activeConfig);
     } catch (e) {
-      // 派生失败时扩展会退回随包的 vpn-config.json
+      // 派生失败时扩展会退回 vpn-config.json，提示用户配置有问题
+      toast('配置解析失败，已回退默认配置：' + (e as Error).message);
     }
     try {
       // 本地内核和 VPN 扩展共用 cache.db，先停本地内核，避免扩展进程初始化缓存时等锁超时

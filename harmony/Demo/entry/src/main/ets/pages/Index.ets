@@ -6092,9 +6092,27 @@ struct Index {
   /** 压掉日志前缀（时区日期 + 连接ID/耗时），一行里能放下真正有用的部分 */
   private compactLog(line: string): string {
     let s: string = line;
+    // 时间：只留 HH:mm:ss
     s = s.replace(/^[+-]\d{4} \d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2}) /, '$1 ');
-    s = s.replace(/\[\d+ [\d.]+(?:ms|s|µs)\] /g, '');
-    s = s.replace(/\[\d+ [\d.]+(?:ms|s|µs)\]/g, '');
+    // 连接 ID / 耗时：[4034529448 56ms]
+    s = s.replace(/\[\d+ [\d.]+(?:ms|s|µs)\] ?/g, '');
+    // 节点名里的机场延迟标注：[219ms]
+    s = s.replace(/\[\d+ms\]/g, '');
+    // provider 前缀：edgetunnel/JP 电信优选 → JP 电信优选
+    s = s.replace(/\[[^\/\[\]]+\//g, '[');
+    // inbound/tun[tun-in]: → tun:      outbound/vless[节点]: → vless[节点]:
+    s = s.replace(/(inbound|outbound)\/([a-z0-9-]+)\[([^\[\]]*)\]: /g, '$2[$3]: ');
+    s = s.replace(/\btun\[tun-in\]: /g, 'tun: ');
+    // 冗长的动词换成箭头（详情里仍是原文）
+    s = s.replace('outbound connection to ', '→ ');
+    s = s.replace('inbound connection from ', '← ');
+    s = s.replace('inbound connection to ', '→ ');
+    s = s.replace('inbound DNS packet from ', 'DNS← ');
+    s = s.replace('inbound packet connection from ', 'pkt← ');
+    s = s.replace('inbound packet connection to ', 'pkt→ ');
+    s = s.replace('dns: exchanged ', 'DNS ');
+    s = s.replace('dns: cached ', 'DNS✓ ');
+    s = s.replace('dns: lookup ', 'DNS? ');
     return s;
   }
   private rebuildLogLines(): void {

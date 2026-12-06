@@ -80,6 +80,8 @@ docs/                  构建、签名、内核说明
 
 ## 构建
 
+> 完整步骤（含签名与排错）见 [docs/BUILD.md](docs/BUILD.md)；交给 AI agent 时让它先读 [AGENTS.md](AGENTS.md)。
+
 环境：
 
 - DevEco Studio 6.0（HarmonyOS SDK API 26）；
@@ -110,7 +112,7 @@ docs/                  构建、签名、内核说明
    powershell -File harmony/Demo/build.ps1 -DevEco "C:\Program Files\Huawei\DevEco Studio"
    ```
 
-   产物在 `harmony/Demo/entry/build/default/outputs/default/entry-default-signed.hap`。
+   产物在 `harmony/Demo/entry/build/default/outputs/default/`：配了签名是 `entry-default-signed.hap`，没配签名是 `entry-default-unsigned.hap`（必须再签名才能安装）。
 
 ## 签名与安装（重要）
 

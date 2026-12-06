@@ -6117,13 +6117,13 @@ struct Index {
     s = s.replace('dns: exchanged ', 'DNS ');
     s = s.replace('dns: cached ', 'DNS✓ ');
     s = s.replace('dns: lookup ', 'DNS? ');
-    // 级别缩成单字母（颜色另行判断）
-    s = s.replace(/^TRACE /, 'T ');
-    s = s.replace(/^DEBUG /, 'D ');
-    s = s.replace(/^INFO /, 'I ');
-    s = s.replace(/^WARN /, 'W ');
-    s = s.replace(/^ERROR /, 'E ');
-    s = s.replace(/^FATAL /, 'F ');
+    // 级别保持完整（TRACE/DEBUG/INFO/WARN/ERROR/FATAL），压缩的是后面的描述
+    s = s.replace('is unreferenced, closing idle connections', 'unreferenced');
+    s = s.replace('restful api listening at ', 'api @ ');
+    s = s.replace('tcp server started at ', 'tcp @ ');
+    s = s.replace('enable offload: check IFF_VNET_HDR enabled: ', 'offload: ');
+    s = s.replace('tun: started at tun', 'tun: started');
+    s = s.replace('creating stack', 'creating stack');
     return s;
   }
   private rebuildLogLines(): void {
@@ -6243,14 +6243,13 @@ struct Index {
   }
 
   private logColor(line: string): ResourceColor {
-    // 显示行是压缩过的：级别是单字母前缀（E/F 错误、W 警告、D/T 调试）
-    if (line.startsWith('E ') || line.startsWith('F ')) {
+    if (line.includes('ERROR') || line.includes('FATAL')) {
       return $r('app.color.log_error');
     }
-    if (line.startsWith('W ')) {
+    if (line.includes('WARN')) {
       return $r('app.color.log_warn');
     }
-    if (line.startsWith('D ') || line.startsWith('T ')) {
+    if (line.includes('DEBUG')) {
       return $r('app.color.log_debug');
     }
     return $r('app.color.log_info');

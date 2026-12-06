@@ -273,6 +273,10 @@ struct Index {
   @State logLines: string[] = [];
   @State logTotal: number = 0;
   @State logFollow: boolean = true;
+  @State logHideProbe: boolean = true;
+  @State logDetail: string = '';
+  private logOriginals: string[] = [];
+  private lastLogReadAt: number = 0;
   @State logPaused: boolean = false;
   @State logQuery: string = '';
   @State searchActive: boolean = false;
@@ -403,6 +407,9 @@ struct Index {
       }
       if (this.showDashSettings) {
         this.DashSettings()
+      }
+      if (this.logDetail.length > 0) {
+        this.LogDetailPanel()
       }
       if (this.showLogMenu) {
         this.LogMenu()
@@ -878,6 +885,14 @@ struct Index {
             .margin({ left: 4 })
         }
         Blank()
+        Text(this.logHideProbe ? '隐藏测速' : '显示测速')
+          .fontSize(11)
+          .fontColor(this.logHideProbe ? ACCENT : TEXT_DIM)
+          .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+          .onClick(() => {
+            this.logHideProbe = !this.logHideProbe;
+            this.rebuildLogLines();
+          })
         Text(this.logFollow ? '↓ 跟随' : '不跟随')
           .fontSize(11)
           .fontColor(this.logFollow ? ACCENT : TEXT_DIM)
@@ -917,9 +932,14 @@ struct Index {
             ForEach(this.logLines, (line: string, idx: number) => {
               Text(line)
                 .fontSize(11)
-                .lineHeight(16)
+                .lineHeight(15)
                 .fontColor(this.logColor(line))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .width('100%')
+                .onClick(() => {
+                  this.logDetail = idx < this.logOriginals.length ? this.logOriginals[idx] : line;
+                })
             }, (line: string, idx: number) => idx + '|' + line)
           }
           .alignItems(HorizontalAlign.Start)
@@ -935,6 +955,50 @@ struct Index {
     .layoutWeight(1)
   }
 
+  @Builder
+  LogDetailPanel() {
+    Column() {
+      Column({ space: 12 }) {
+        Row() {
+          Text('日志详情').fontSize(17).fontColor(TEXT)
+          Blank()
+          Text('关闭').fontSize(13).fontColor(TEXT_DIM).onClick(() => {
+            this.logDetail = '';
+          })
+        }
+        .width('100%')
+
+        Scroll() {
+          Text(this.logDetail)
+            .fontSize(12)
+            .lineHeight(18)
+            .fontColor(TEXT)
+            .width('100%')
+            .copyOption(CopyOptions.LocalDevice)
+        }
+        .width('100%')
+        .constraintSize({ maxHeight: 360 })
+        .scrollBar(BarState.Off)
+
+        Button('关闭')
+          .width('100%')
+          .height(44)
+          .backgroundColor(CARD_BTN)
+          .fontColor(TEXT)
+          .onClick(() => {
+            this.logDetail = '';
+          })
+      }
+      .width('92%')
+      .padding(16)
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
   @Builder
   LogMenu() {
     Column() {
@@ -5596,7 +5660,12 @@ struct Index {
       this.loadIfaceStats();
     }
     if (this.tab === 1 && !this.logPaused) {
-      this.loadLog();
+      // 日志文件读取限流到 1 秒一次（原来每 500ms 读一次 48KB 尾部）
+      const nowMs: number = Date.now();
+      if (nowMs - this.lastLogReadAt >= 1000) {
+        this.lastLogReadAt = nowMs;
+        this.loadLog();
+      }
     }
     // 上一次请求还没回来、或者正处于退避窗口内，就不再堆积新请求
     if (this.statsInFlight || Date.now() < this.nextStatsAt) {
@@ -6006,22 +6075,50 @@ struct Index {
     }
   }
 
+  /** 测速/健康检查产生的探测日志，默认不显示（urltest 每 3 分钟一轮，8 个节点 ≈ 每分钟十几条） */
+  private isProbeLog(line: string): boolean {
+    if (line.includes('generate_204')) {
+      return true;
+    }
+    if (line.includes('outbound connection to www.gstatic.com')) {
+      return true;
+    }
+    if (line.includes('outbound connection to www.google.com')) {
+      return true;
+    }
+    return false;
+  }
+
+  /** 压掉日志前缀（时区日期 + 连接ID/耗时），一行里能放下真正有用的部分 */
+  private compactLog(line: string): string {
+    let s: string = line;
+    s = s.replace(/^[+-]\d{4} \d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2}) /, '$1 ');
+    s = s.replace(/\[\d+ [\d.]+(?:ms|s|µs)\] /g, '');
+    s = s.replace(/\[\d+ [\d.]+(?:ms|s|µs)\]/g, '');
+    return s;
+  }
   private rebuildLogLines(): void {
     const out: string[] = [];
+    const orig: string[] = [];
     const q: string = this.logQuery.trim().toLowerCase();
     for (let i = 0; i < this.allLogLines.length; i++) {
       const l: string = this.allLogLines[i];
       const lvl: number = this.lineLevel(l);
+      if (this.logHideProbe && this.isProbeLog(l)) {
+        continue;
+      }
       if (this.logLevel > 0 && lvl > 0 && lvl < this.logLevel) {
         continue;
       }
       if (q.length > 0 && !l.toLowerCase().includes(q)) {
         continue;
       }
-      out.push(l);
+      out.push(this.compactLog(l));
+      orig.push(l);
     }
     this.logTotal = this.allLogLines.length;
     this.logLines = out;
+    this.logOriginals = orig;
     if (this.logFollow && !this.logPaused) {
       this.scrollLogToEnd();
     }

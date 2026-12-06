@@ -241,6 +241,9 @@ export function buildSubscriptionConfig(templateText: string, filesDir: string, 
       const g: Record<string, Object> = copyWithout(o, ['default', 'outbounds']);
       g['outbounds'] = [] as string[];
       g['providers'] = [item.tag] as string[];
+      // 探测间隔从 3m 放宽到 10m：8 个节点每轮都会产生探测日志，3m 一轮太吵也更费电
+      g['interval'] = '10m0s';
+      g['tolerance'] = 50;
       kept.push(g);
       continue;
     }

@@ -1,6 +1,6 @@
 import { common, Want } from '@kit.AbilityKit';
 import { bundleManager } from '@kit.AbilityKit';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, zlib } from '@kit.BasicServicesKit';
 import { KeyboardAvoidMode } from '@kit.ArkUI';
 import nativeProbe from 'libentry.so';
 import { http, vpnExtension, connection, statistics, socket } from '@kit.NetworkKit';
@@ -1126,6 +1126,8 @@ struct Index {
                 const rel: string = this.dirPath.length > 0 ? (this.dirPath + '/' + it.name) : it.name;
                 if (it.isDir) {
                   this.openDir(rel);
+                } else if (it.name.endsWith('.zip')) {
+                  this.exportFile(rel);
                 } else {
                   this.openFile(rel, it.size);
                 }
@@ -2634,9 +2636,80 @@ struct Index {
     toast('已清理 ' + removed + ' 个规则集并恢复 ' + restored + ' 个内置规则集');
   }
 
+  /** 把整个工作目录打成 zip 存到 cacheDir，返回 zip 路径（失败返回空串） */
+  private backupFiles(): Promise<string> {
+    return new Promise<string>((resolve: (v: string) => void) => {
+      try {
+        const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+        const out: string = ctx.cacheDir + '/sing-box-backup-' + new Date().getTime() + '.zip';
+        try {
+          fs.unlinkSync(out);
+        } catch (e) {
+          // 不存在
+        }
+        const opts: zlib.Options = {
+          level: zlib.CompressLevel.COMPRESS_LEVEL_DEFAULT_COMPRESSION,
+          memLevel: zlib.MemLevel.MEM_LEVEL_DEFAULT,
+          strategy: zlib.CompressStrategy.COMPRESS_STRATEGY_DEFAULT_STRATEGY
+        };
+        zlib.compressFile(this.ctxDir(), out, opts, (err: BusinessError) => {
+          if (err) {
+            resolve('');
+          } else {
+            resolve(out);
+          }
+        });
+      } catch (e) {
+        resolve('');
+      }
+    });
+  }
+
+  /** 把工作目录里的文件导出到用户选择的位置（系统保存面板，默认下载目录） */
+  private async exportFile(rel: string): Promise<void> {
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      const src: string = this.ctxDir() + '/' + rel;
+      const parts: string[] = rel.split('/');
+      const opt = new picker.DocumentSaveOptions();
+      opt.newFileNames = [parts[parts.length - 1]];
+      const vp = new picker.DocumentViewPicker(ctx);
+      const uris: string[] = await vp.save(opt);
+      if (uris.length === 0) {
+        return;
+      }
+      const size: number = fs.statSync(src).size;
+      const buf: ArrayBuffer = new ArrayBuffer(size);
+      const rf = fs.openSync(src, fs.OpenMode.READ_ONLY);
+      fs.readSync(rf.fd, buf, { offset: 0, length: size });
+      fs.closeSync(rf);
+      // 先试 copyFileSync（picker 返回的 uri 通常可直接作为目标），失败再按 fd 写
+      let wrote: boolean = false;
+      try {
+        fs.copyFileSync(src, uris[0]);
+        wrote = true;
+      } catch (e) {
+        wrote = false;
+      }
+      if (!wrote) {
+        const df = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+        try {
+          fs.writeSync(df.fd, buf);
+          wrote = true;
+        } finally {
+          fs.closeSync(df);
+        }
+      }
+      toast(wrote ? ('已导出：' + parts[parts.length - 1]) : '导出失败');
+    } catch (e) {
+      toast('导出失败');
+    }
+  }
   /** 恢复出厂：删除工作目录下所有文件，再从内置 rawfile 还原配置与本地规则集 */
-  private factoryReset(): void {
+  private async factoryReset(): Promise<void> {
     const dir: string = this.ctxDir();
+    // 先备份到缓存目录（清空后再搬回工作目录）
+    const backup: string = await this.backupFiles();
     // 递归删除所有内容
     const purge = (d: string): void => {
       let names: string[] = [];
@@ -2680,6 +2753,17 @@ struct Index {
       // 模板异常时保留空目录
     }
     const restored: number = this.restoreLocalRuleSets();
+    // 备份文件放回工作目录，方便在「浏览」里查看/导出
+    let backupName: string = '';
+    if (backup.length > 0) {
+      try {
+        const parts: string[] = backup.split('/');
+        backupName = parts[parts.length - 1];
+        fs.copyFileSync(backup, dir + '/' + backupName);
+      } catch (e) {
+        backupName = '';
+      }
+    }
 
     // 界面状态复位
     this.subs = [];
@@ -2693,7 +2777,7 @@ struct Index {
     this.logSource.setItems([]);
     this.rebuildLogLines();
     this.computeDataSize();
-    toast('已恢复出厂：' + restored + ' 个内置规则集');
+    toast('已恢复出厂：' + restored + ' 个内置规则集' + (backupName.length > 0 ? ('，备份 ' + backupName) : ''));
   }
 
   @Builder
@@ -3049,6 +3133,8 @@ struct Index {
           this.SubValueRow('缓存大小', this.cacheText)
           this.Hairline()
           this.SubActionRow('清除缓存', 'clearCache')
+          this.Hairline()
+          this.SubActionRow('恢复出厂', 'factory')
         }
         .width('100%')
         .backgroundColor(CARD)

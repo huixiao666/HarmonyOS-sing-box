@@ -5,6 +5,17 @@
 
 > 非官方项目，与 SagerNet / sing-box 官方无关。内核为 GPL-3.0，本项目同样以 GPL-3.0 发布。
 
+## 下载
+
+| 安装包 | 内核 | 订阅 |
+| --- | --- | --- |
+| `HarmonyOS-sing-box-1.15.0-alpha.16-ref1nd-unsigned.hap` | [reF1nd/sing-box](https://github.com/reF1nd/sing-box) `1.15.0-alpha.16-reF1nd.1` | ✅ providers（订阅链接） |
+| `HarmonyOS-sing-box-1.15.0-alpha.16-official-unsigned.hap` | 官方 `SagerNet/sing-box` `1.15.0-alpha.16` | ❌ 无（上游没有 providers） |
+
+两个包都**未签名**，需用 DevEco 自动签名后再装，见 [docs/SIGNING.md](docs/SIGNING.md)。
+
+> 为什么是两个包：Go 内核是**静态链接**进 `libentry.so` 的（`-buildmode=c-archive` + `--whole-archive`），
+> 一个 HAP 只能带一套内核，符号会冲突。所以官方版和 reF1nd 版各出一个包，按需安装。
 ## 功能
 
 - **仪表盘**：上传/下载曲线、内存/协程、入站/出站/隧道连接数、Clash 模式切换、配置切换；

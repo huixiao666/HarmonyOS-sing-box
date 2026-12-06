@@ -38,7 +38,7 @@
 #>
 param(
     [Parameter(Mandatory = $true)][string[]]$Hap,
-    [ValidateSet('auto', 'official', 'ref1nd')][string]$ExpectKernel = 'auto',
+    [ValidateSet('auto', 'official', 'ref1nd', 'dual')][string]$ExpectKernel = 'auto',
     [string[]]$ExtraSecrets = @(),
     [string]$AllowServerPattern = '^node\d+\.example\.com$',
     [switch]$AllowUnsigned,
@@ -193,7 +193,19 @@ foreach ($path in $Hap) {
             $kernel = if ($ascii.Contains('reF1nd')) { 'ref1nd' } else { 'official' }
             $m = [regex]::Match($ascii, '1\.15\.0-alpha\.\d+(?:-reF1nd[\.\d]*)')
             if ($m.Success) { $version = $m.Value }
-            Write-Host ("  [OK]   内核: {0} ({1}), libentry.so {2:N1} MB" -f $kernel, $version, ($so.Length / 1MB)) -ForegroundColor Green
+            # 双内核包：除 libentry.so 外还带 libkernel_official.so
+            $soSecond = Get-ChildItem $tmp -Recurse -Filter 'libkernel_official.so' -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+            if ($soSecond) {
+                $ascii2 = [Text.Encoding]::GetEncoding('latin1').GetString([IO.File]::ReadAllBytes($soSecond.FullName))
+                $m2 = [regex]::Match($ascii2, '1\.15\.0-alpha\.\d+')
+                $kernel = 'dual'
+                $version = $version + ' + ' + ($(if ($m2.Success) { $m2.Value } else { 'official' }))
+                Write-Host ("  [OK]   双内核包: {0} + 官方({1}), 两个 .so 共 {2:N1} MB" -f
+                    $version, ($(if ($m2.Success) { $m2.Value } else { '?' })), (($so.Length + $soSecond.Length) / 1MB)) -ForegroundColor Green
+            } else {
+                Write-Host ("  [OK]   内核: {0} ({1}), libentry.so {2:N1} MB" -f $kernel, $version, ($so.Length / 1MB)) -ForegroundColor Green
+            }
         } else {
             Write-Host "  [FAIL] 找不到 libentry.so" -ForegroundColor Red
             $failures++

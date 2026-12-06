@@ -3,6 +3,7 @@ import { bundleManager } from '@kit.AbilityKit';
 import { BusinessError, zlib } from '@kit.BasicServicesKit';
 import { KeyboardAvoidMode } from '@kit.ArkUI';
 import nativeProbe from 'libentry.so';
+import officialProbe from 'libkernel_official.so';
 import { http, vpnExtension, connection, statistics, socket } from '@kit.NetworkKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
@@ -12,7 +13,8 @@ import { hidebug } from '@kit.PerformanceAnalysisKit';
 import { FaultLogger } from '@kit.PerformanceAnalysisKit';
 import { ClashApi, ProxyEntry, toast } from '../common/ClashApi';
 import { prepareKernelConfig, trimKernelLogs, getKernelLogLevel, setKernelLogLevel,
-  buildVpnConfigFromActive } from '../common/KernelConfig';
+  buildVpnConfigFromActive, getActiveKernel, setActiveKernel, kernelDir, migrateLegacyLayout,
+  KERNEL_REF1ND, KERNEL_OFFICIAL, KernelApi } from '../common/KernelConfig';
 import { SubItem, loadSubscriptions, saveSubscriptions, buildSubscriptionConfig,
   downloadSubscription, writeProviderFile, providerFilePath, fetchSubscriptionUsage, SubUsage,
   formatBytes } from '../common/Subscriptions';
@@ -319,6 +321,9 @@ struct Index {
   @State showDir: boolean = false;
   @State showFactory: boolean = false;
   @State showChat: boolean = false;
+  private twoKernelTested: boolean = false;
+  @State activeKernel: string = 'ref1nd';
+  private layoutReady: boolean = false;
   private chatCtrl: webview.WebviewController = new webview.WebviewController();
   @State dirPath: string = '';
   @State dirItems: DirItem[] = [];
@@ -2082,7 +2087,7 @@ struct Index {
     } else if (page === 'core') {
       this.computeDataSize();
       try {
-        const v: string = nativeProbe.sbVersion();
+        const v: string = this.kb().sbVersion();
         if (v.length > 0 && v !== 'unknown') {
           this.coreVersion = v;
         }
@@ -2275,6 +2280,38 @@ struct Index {
       this.openDir('');
     } else if (action === 'wipe') {
       this.wipeCoreData();
+    } else if (action === 'kernel') {
+      if (this.running || this.vpnOn) {
+        toast('请先停止服务再切换内核');
+        return;
+      }
+      const next: string = this.activeKernel === 'official' ? KERNEL_REF1ND : KERNEL_OFFICIAL;
+      try {
+        const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+        setActiveKernel(ctx.filesDir, next);
+        this.activeKernel = next;
+        this.coreVersion = '';
+        this.layoutReady = false;
+        this.ensureLayout();
+        try {
+          const v: string = this.kb().sbVersion();
+          if (v.length > 0 && v !== 'unknown') {
+            this.coreVersion = v;
+          }
+        } catch (e) {
+          // 忽略
+        }
+        toast(next === 'official'
+          ? '已切换到官方内核，重启 App 后生效'
+          : '已切换到 reF1nd 内核，重启 App 后生效');
+        // 子页是「打开时构建」的，强制重建一次让标签/版本立刻刷新
+        this.subPage = '';
+        setTimeout(() => {
+          this.subPage = 'core';
+        }, 60);
+      } catch (e) {
+        toast('切换失败：' + (e as Error).message);
+      }
     } else if (action === 'chat') {
       this.showChat = true;
     } else if (action === 'factory') {
@@ -3244,6 +3281,8 @@ struct Index {
     Scroll() {
       Column({ space: 14 }) {
         Column({ space: 0 }) {
+          this.SubActionValue('内核', this.activeKernel === 'official' ? '官方（仅配置文件）' : 'reF1nd（支持订阅）', 'kernel')
+          this.Hairline()
           this.SubValueRow('核心版本', this.coreVersion)
           this.Hairline()
           this.SubValueRow('数据大小', this.dataText)
@@ -4166,7 +4205,7 @@ struct Index {
     this.memTopLoading = true;
     try {
       this.selfPssKb = Number(hidebug.getPss());
-      const text: string = nativeProbe.sbMemTop();
+      const text: string = this.kb().sbMemTop();
       const lines: string[] = text.split('\n');
       const procs: MemProc[] = [];
       for (let i = 0; i < lines.length; i++) {
@@ -5219,9 +5258,28 @@ struct Index {
     }
   }
 
-  private ctxDir(): string {
+  /** 首次进入时迁移旧目录并读取当前内核选择 */
+  private ensureLayout(): void {
+    if (this.layoutReady) {
+      return;
+    }
     const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
-    return ctx.filesDir;
+    migrateLegacyLayout(ctx.filesDir);
+    this.activeKernel = getActiveKernel(ctx.filesDir);
+    this.layoutReady = true;
+  }
+
+  /** 当前内核模块（两套 API 完全一致） */
+  private kb(): KernelApi {
+    const api: KernelApi = this.activeKernel === KERNEL_OFFICIAL ?
+      (officialProbe as KernelApi) : (nativeProbe as KernelApi);
+    return api;
+  }
+
+  private ctxDir(): string {
+    this.ensureLayout();
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    return kernelDir(ctx.filesDir, this.activeKernel);
   }
 
   private showConfigMenu(): void {
@@ -6040,7 +6098,7 @@ struct Index {
     try {
       // 本地内核和 VPN 扩展共用 cache.db，先停本地内核，避免扩展进程初始化缓存时等锁超时
       if (this.running) {
-        nativeProbe.sbStop();
+        this.kb().sbStop();
         this.running = false;
       }
       this.vpnFailNotified = false;
@@ -6149,14 +6207,14 @@ struct Index {
   }
 
   private refreshState(): void {
-    this.running = nativeProbe.sbIsRunning() === 1;
+    this.running = this.kb().sbIsRunning() === 1;
     this.statusText = this.running ? '已启动' : '未启动';
     if (!this.running) {
       this.logText = '服务未启动';
     }
     try {
       const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
-      nativeProbe.sbSetLogDir(ctx.filesDir);
+      this.kb().sbSetLogDir(this.ctxDir());
     } catch (e) {
       // ignore
     }
@@ -6164,6 +6222,7 @@ struct Index {
   }
 
   private tick(): void {
+    this.ensureLayout();
     this.tickCount = (this.tickCount + 1) % 4;
     if (this.tickCount === 0 && (this.running || this.vpnOn)) {
       this.loadGroups();
@@ -6234,7 +6293,7 @@ struct Index {
         this.backoff(now);
       }
       try {
-        const stats: string = nativeProbe.sbStats();
+        const stats: string = this.kb().sbStats();
         const sobj: StatsJson = JSON.parse(stats) as StatsJson;
         this.heapMB = sobj.mem;
         this.goroutines = sobj.goroutines;
@@ -7026,8 +7085,8 @@ struct Index {
       const cfg: string = prepareKernelConfig(ctx.filesDir, ctx.resourceManager, this.activeConfig);
       this.clearLog();
       trimKernelLogs(ctx.filesDir);
-      nativeProbe.sbSetLogDir(ctx.filesDir);
-      const ret: string = nativeProbe.sbStart(cfg);
+      this.kb().sbSetLogDir(this.ctxDir());
+      const ret: string = this.kb().sbStart(cfg);
       if (ret !== '' && ret !== 'ok') {
         this.starting = false;
         this.statusText = '启动失败';
@@ -7036,7 +7095,7 @@ struct Index {
       }
       for (let i = 0; i < 60; i++) {
         await this.sleep(500);
-        const st: number = nativeProbe.sbState();
+        const st: number = this.kb().sbState();
         if (st === 2) {
           this.running = true;
           this.starting = false;
@@ -7049,7 +7108,7 @@ struct Index {
         if (st === 3) {
           this.starting = false;
           this.statusText = '启动失败';
-          toast('启动失败：' + nativeProbe.sbLastError());
+          toast('启动失败：' + this.kb().sbLastError());
           return;
         }
       }
@@ -7067,7 +7126,7 @@ struct Index {
       if (this.vpnOn) {
         this.stopVpn();
       }
-      nativeProbe.sbStop();
+      this.kb().sbStop();
       this.running = false;
       this.starting = false;
       this.statusText = '未启动';

@@ -6,7 +6,8 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { hidebug } from '@kit.PerformanceAnalysisKit';
 import { http } from '@kit.NetworkKit';
 import nativeProbe from 'libentry.so';
-import { prepareKernelConfig, trimKernelLogs, withKernelLog, VPN_ACTIVE_NAME } from '../common/KernelConfig';
+import officialProbe from 'libkernel_official.so';
+import { prepareKernelConfig, trimKernelLogs, withKernelLog, VPN_ACTIVE_NAME, getActiveKernel, kernelDir, KERNEL_OFFICIAL, KernelApi } from '../common/KernelConfig';
 
 const LOG_NAME: string = 'vpn-test.log';
 
@@ -15,11 +16,25 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private memPssKb: number = 0;
   private memRssKb: number = 0;
 
+  /** 当前内核的数据目录（files/ref1nd 或 files/official） */
+  private dir(): string {
+    const ctx: VpnExtensionContext = this.context;
+    return kernelDir(ctx.filesDir, getActiveKernel(ctx.filesDir));
+  }
+
+  /** 当前选择的内核模块 */
+  private isOfficial(): boolean {
+    const ctx: VpnExtensionContext = this.context;
+    return getActiveKernel(ctx.filesDir) === KERNEL_OFFICIAL;
+  }
+
   onCreate(want: Want): void {
     this.log('VpnExtAbility onCreate');
     try {
-      const rc: number = nativeProbe.sbCaptureNet();
+      const rc: number = this.kb().sbCaptureNet();
       this.log('capture default net rc=' + rc);
+      // 优先抓「非 VPN 接口」的物理网络
+      this.log('physical net: ' + this.kb().sbRecaptureNet());
     } catch (e) {
       this.log('capture net failed: ' + (e as Error).message);
     }
@@ -83,11 +98,11 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.log('enter startKernelWithTun, fd=' + fd);
     try {
       const ctx: VpnExtensionContext = this.context;
-      prepareKernelConfig(ctx.filesDir, ctx.resourceManager);
+      prepareKernelConfig(this.dir(), ctx.resourceManager);
       // 优先用界面按「当前配置」派生的 vpn-active.json（切配置/订阅都能生效），
       // 没有时退回随包的 vpn-config.json。
-      const activePath: string = ctx.filesDir + '/' + VPN_ACTIVE_NAME;
-      const fallbackPath: string = ctx.filesDir + '/vpn-config.json';
+      const activePath: string = this.dir() + '/' + VPN_ACTIVE_NAME;
+      const fallbackPath: string = this.dir() + '/vpn-config.json';
       let path: string = fallbackPath;
       try {
         if (fs.accessSync(activePath)) {
@@ -99,18 +114,35 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       this.log('kernel config: ' + path);
       let configText: string = fs.readTextSync(path);
       configText = configText.split('"file_descriptor": 0').join('"file_descriptor": ' + fd);
-      configText = withKernelLog(configText, ctx.filesDir);
-      trimKernelLogs(ctx.filesDir);
+      configText = withKernelLog(configText, this.dir());
+      trimKernelLogs(this.dir());
       this.log('starting kernel with tun fd ' + fd);
-      nativeProbe.sbSetLogDir(ctx.filesDir);
-      this.log('probe tun: ' + nativeProbe.sbProbeTun(fd));
-      const result: string = nativeProbe.sbStart(configText);
+      this.kb().sbSetLogDir(this.dir());
+      this.log('probe tun: ' + this.kb().sbProbeTun(fd));
+      const result: string = this.kb().sbStart(configText);
       this.log('sbStart => ' + (result === '' ? 'ok(async)' : result));
+      this.startNetRefresh();
       this.startStatsWriter();
       this.pollKernelState();
     } catch (e) {
       this.log('startKernelWithTun failed: ' + (e as Error).message);
     }
+  }
+
+  /** 切网（Wi-Fi / 蜂窝）后重新抓物理网络，否则绑到旧 NetHandle 的出站会静默超时 */
+  private startNetRefresh(): void {
+    let last: string = '';
+    setInterval(() => {
+      try {
+        const now: string = this.kb().sbRecaptureNet();
+        if (now !== last) {
+          last = now;
+          this.log('physical net update: ' + now);
+        }
+      } catch (e) {
+        // 忽略
+      }
+    }, 5000);
   }
 
   private startStatsWriter(): void {
@@ -136,7 +168,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
             // 顺手把扩展进程里的 goroutine 数、真实 RSS 并进 traffic.json
             try {
               if (text.indexOf('"goroutines"') < 0 && text.trimStart().startsWith('{')) {
-                const st: string = nativeProbe.sbStats();
+                const st: string = this.kb().sbStats();
                 const sobj: Record<string, number> = JSON.parse(st) as Record<string, number>;
                 const g: number = sobj['goroutines'] ?? 0;
                 if (g > 0) {
@@ -152,7 +184,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
             } catch (e) {
               // 拿不到就保持原样
             }
-            const file = fs.openSync(this.context.filesDir + '/traffic.json',
+            const file = fs.openSync(this.dir() + '/traffic.json',
               fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
             try {
               fs.writeSync(file.fd, text);
@@ -173,17 +205,17 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private async pollKernelState(): Promise<void> {
     for (let i = 0; i < 25; i++) {
       await this.sleep(1000);
-      const st: number = nativeProbe.sbState();
+      const st: number = this.kb().sbState();
       if (st === 2) {
         this.log('kernel state: running');
         return;
       }
       if (st === 3) {
-        this.log('kernel state: failed, ' + nativeProbe.sbLastError());
+        this.log('kernel state: failed, ' + this.kb().sbLastError());
         return;
       }
     }
-    this.log('kernel state still starting (state=' + nativeProbe.sbState() + '), last log: ' + nativeProbe.sbLastLog());
+    this.log('kernel state still starting (state=' + this.kb().sbState() + '), last log: ' + this.kb().sbLastLog());
   }
 
   private sleep(ms: number): Promise<void> {
@@ -194,11 +226,18 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     });
   }
 
+  /** 按当前选择取内核模块（两者 API 完全一致） */
+  private kb(): KernelApi {
+    const api: KernelApi = this.isOfficial() ?
+      (officialProbe as KernelApi) : (nativeProbe as KernelApi);
+    return api;
+  }
+
   private log(text: string): void {
     hilog.info(0x0001, 'VpnExt', '%{public}s', text);
     try {
       const ctx: VpnExtensionContext = this.context;
-      const path: string = ctx.filesDir + '/' + LOG_NAME;
+      const path: string = this.dir() + '/' + LOG_NAME;
       const line: string = '[' + new Date().toISOString() + '] ' + text + '\n';
       const file = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.APPEND);
       try {

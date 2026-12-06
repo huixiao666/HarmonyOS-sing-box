@@ -35,6 +35,48 @@ extern "C" int ohos_bind_socket(int fd)
     return OH_NetConn_BindSocket(fd, &g_defaultNet);
 }
 
+// 重新抓「物理网络」：枚举所有网络，跳过 VPN 接口，优先 rmnet/wlan/eth。
+// 起因：VPN 启动时抓的 NetHandle 在切网（Wi‑Fi ↔ 蜂窝）后会失效，
+// 之后绑到这个句柄的出站 socket 会静默超时（日志只有 context deadline exceeded）。
+extern "C" int ohos_capture_physical_net(char* outName, int outLen)
+{
+    NetConn_NetHandleList list = {};
+    int rc = OH_NetConn_GetAllNets(&list);
+    if (rc == 0) {
+        for (int i = 0; i < list.netHandleListSize; i++) {
+            NetConn_ConnectionProperties props = {};
+            if (OH_NetConn_GetConnectionProperties(&list.netHandles[i], &props) != 0) {
+                continue;
+            }
+            const char* name = props.ifaceName;
+            if (name == nullptr || name[0] == 0) {
+                continue;
+            }
+            if (strstr(name, "vpn") != nullptr) {
+                continue;
+            }
+            bool usable = strncmp(name, "rmnet", 5) == 0 || strncmp(name, "wlan", 4) == 0 ||
+                          strncmp(name, "eth", 3) == 0 || strncmp(name, "en", 2) == 0;
+            if (!usable) {
+                continue;
+            }
+            g_defaultNet = list.netHandles[i];
+            g_hasDefaultNet = true;
+            if (outName != nullptr && outLen > 0) {
+                snprintf(outName, outLen, "%s#%d", name, list.netHandles[i].netId);
+            }
+            return 0;
+        }
+    }
+    rc = OH_NetConn_GetDefaultNet(&g_defaultNet);
+    if (rc == 0) {
+        g_hasDefaultNet = true;
+        if (outName != nullptr && outLen > 0) {
+            snprintf(outName, outLen, "default#%d", g_defaultNet.netId);
+        }
+    }
+    return rc;
+}
 extern "C" char* SBStart(char* configJSON);
 extern "C" char* SBStop();
 extern "C" int SBIsRunning();
@@ -46,6 +88,10 @@ extern "C" char* SBReadLog();
 extern "C" char* SBStats();
 extern "C" char* SBVersion();
 extern "C" void GoFree(void* p);
+
+#ifndef NM_MODNAME
+#define NM_MODNAME "entry"
+#endif
 
 namespace {
 
@@ -285,6 +331,10 @@ napi_value SbTunnels(napi_env env, napi_callback_info info)
 }
 
 // ---------------- 内存详情：读 /proc 汇总 ----------------
+#ifndef NM_MODNAME
+#define NM_MODNAME "entry"
+#endif
+
 namespace {
 
 std::string ReadSmallFile(const std::string& path, size_t maxLen)
@@ -424,6 +474,15 @@ napi_value SbMemTop(napi_env env, napi_callback_info info)
     return MakeString(env, out.str());
 }
 
+napi_value SbRecaptureNet(napi_env env, napi_callback_info info)
+{
+    (void)info;
+    char buf[128] = {0};
+    int rc = ohos_capture_physical_net(buf, sizeof(buf));
+    std::string out = std::to_string(rc) + " " + std::string(buf);
+    return MakeString(env, out);
+}
+
 napi_value Init(napi_env env, napi_value exports)
 {
     napi_property_descriptor desc[] = {
@@ -440,6 +499,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"sbTunnels", nullptr, SbTunnels, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sbProbeTun", nullptr, SbProbeTun, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sbCaptureNet", nullptr, SbCaptureNet, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"sbRecaptureNet", nullptr, SbRecaptureNet, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sbBindSocket", nullptr, SbBindSocket, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sbMemTop", nullptr, SbMemTop, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
@@ -452,7 +512,7 @@ napi_module g_module = {
     .nm_flags = 0,
     .nm_filename = nullptr,
     .nm_register_func = Init,
-    .nm_modname = "entry",
+    .nm_modname = NM_MODNAME,
     .nm_priv = nullptr,
     .reserved = {0},
 };

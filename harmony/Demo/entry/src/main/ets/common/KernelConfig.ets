@@ -282,3 +282,82 @@ export function buildVpnConfigFromActive(filesDir: string, mgr: resourceManager.
   writeText(filesDir + '/' + VPN_ACTIVE_NAME, text);
   return text;
 }
+
+// ===== 双内核：选择与数据目录 =====
+export const KERNEL_FILE: string = 'kernel.json';
+export const KERNEL_REF1ND: string = 'ref1nd';
+export const KERNEL_OFFICIAL: string = 'official';
+
+/** 当前选择的内核：ref1nd（默认，支持订阅）/ official */
+export function getActiveKernel(filesDir: string): string {
+  try {
+    const raw: string = fs.readTextSync(filesDir + '/' + KERNEL_FILE);
+    const obj: Record<string, string> = JSON.parse(raw) as Record<string, string>;
+    if ((obj['kernel'] ?? '') === KERNEL_OFFICIAL) {
+      return KERNEL_OFFICIAL;
+    }
+  } catch (e) {
+    // 没设置过
+  }
+  return KERNEL_REF1ND;
+}
+
+export function setActiveKernel(filesDir: string, name: string): void {
+  writeText(filesDir + '/' + KERNEL_FILE, JSON.stringify({ kernel: name }));
+}
+
+/** 某个内核的数据目录：files/ref1nd 或 files/official */
+export function kernelDir(filesDir: string, name: string): string {
+  const dir: string = filesDir + '/' + name;
+  ensureDir(dir);
+  return dir;
+}
+
+/** 旧版本把配置直接放在 files/ 根目录，升级时整体迁到 files/ref1nd/ */
+export function migrateLegacyLayout(filesDir: string): void {
+  const target: string = kernelDir(filesDir, KERNEL_REF1ND);
+  try {
+    if (exists(target + '/' + CONFIG_NAME)) {
+      return;
+    }
+  } catch (e) {
+    // 继续迁移
+  }
+  let names: string[] = [];
+  try {
+    names = fs.listFileSync(filesDir);
+  } catch (e) {
+    names = [];
+  }
+  for (let i = 0; i < names.length; i++) {
+    const n: string = names[i];
+    if (n === KERNEL_FILE || n === KERNEL_REF1ND || n === KERNEL_OFFICIAL) {
+      continue;
+    }
+    try {
+      fs.renameSync(filesDir + '/' + n, target + '/' + n);
+    } catch (e) {
+      // 单个失败跳过
+    }
+  }
+}
+
+/** 两套内核模块共用的 API 形状（libentry.so 与 libkernel_official.so 完全一致） */
+export interface KernelApi {
+  sbStart(configJson: string): string;
+  sbStop(): string;
+  sbIsRunning(): number;
+  sbState(): number;
+  sbLastLog(): string;
+  sbLastError(): string;
+  sbSetLogDir(dir: string): string;
+  sbReadLog(): string;
+  sbProbeTun(fd: number): string;
+  sbCaptureNet(): number;
+  sbRecaptureNet(): string;
+  sbBindSocket(fd: number): number;
+  sbStats(): string;
+  sbVersion(): string;
+  sbTunnels(): string;
+  sbMemTop(): string;
+}

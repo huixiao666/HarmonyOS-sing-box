@@ -1,5 +1,6 @@
 import { http } from '@kit.NetworkKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { util, buffer } from '@kit.ArkTS';
 
 /**
  * 订阅（sing-box 官方叫 provider，reF1nd 分支实现）。
@@ -482,4 +483,201 @@ export function writeProviderFile(filesDir: string, item: SubItem, content: stri
   const path: string = providerFilePath(filesDir, item);
   writeText(path, content);
   return path;
+}
+
+/**
+ * 解析订阅内容里的节点链接（vless:// / trojan:// / ss://），返回 sing-box outbound 数组。
+ * 官方内核不支持 providers，只能把节点展开成静态 outbounds。
+ */
+export function parseNodeLinks(raw: string): Record<string, Object>[] {
+  let text: string = raw.trim();
+  // 机场对 sing-box UA 经常直接返回一整份 sing-box 配置：直接取它的 outbounds
+  if (text.startsWith('{')) {
+    try {
+      const cfg: Record<string, Object> = JSON.parse(text) as Record<string, Object>;
+      const list: Object[] = (cfg['outbounds'] as Object[]) ?? [];
+      const nodes: Record<string, Object>[] = [];
+      for (let i = 0; i < list.length; i++) {
+        const o: Record<string, Object> = list[i] as Record<string, Object>;
+        const type: string = (o['type'] ?? '').toString();
+        const tag: string = (o['tag'] ?? '').toString();
+        if (tag.length === 0) {
+          continue;
+        }
+        if (type === 'selector' || type === 'urltest' || type === 'direct' ||
+          type === 'block' || type === 'dns') {
+          continue;
+        }
+        nodes.push(o);
+      }
+      if (nodes.length > 0) {
+        return nodes;
+      }
+    } catch (e) {
+      // 不是合法 JSON，继续按链接解析
+    }
+  }
+  // base64 编码的节点列表
+  if (text.indexOf('://') < 0) {
+    try {
+      const decoded: string = util.TextDecoder.create('utf-8').decodeToString(
+        new Uint8Array(buffer.from(text, 'base64').buffer));
+      if (decoded.indexOf('://') >= 0) {
+        text = decoded;
+      }
+    } catch (e) {
+      // 不是 base64
+    }
+  }
+  const out: Record<string, Object>[] = [];
+  const lines: string[] = text.split('\n');
+  let idx: number = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line: string = lines[i].trim();
+    if (line.length === 0) {
+      continue;
+    }
+    try {
+      const o: Record<string, Object> | null = parseOneLink(line, idx + 1);
+      if (o !== null) {
+        out.push(o);
+        idx++;
+      }
+    } catch (e) {
+      // 单条解析失败跳过
+    }
+  }
+  return out;
+}
+
+function parseOneLink(line: string, n: number): Record<string, Object> | null {
+  if (!line.startsWith('vless://')) {
+    return null;
+  }
+  const body: string = line.substring('vless://'.length);
+  const hashAt: number = body.indexOf('#');
+  const name: string = hashAt >= 0 ? decodeURIComponent(body.substring(hashAt + 1)) : ('节点' + n);
+  let rest: string = hashAt >= 0 ? body.substring(0, hashAt) : body;
+  const qAt: number = rest.indexOf('?');
+  const query: string = qAt >= 0 ? rest.substring(qAt + 1) : '';
+  rest = qAt >= 0 ? rest.substring(0, qAt) : rest;
+  const at: number = rest.lastIndexOf('@');
+  if (at < 0) {
+    return null;
+  }
+  const uuid: string = rest.substring(0, at);
+  const hostPort: string = rest.substring(at + 1);
+  const colon: number = hostPort.lastIndexOf(':');
+  const server: string = colon > 0 ? hostPort.substring(0, colon) : hostPort;
+  const port: number = colon > 0 ? Number(hostPort.substring(colon + 1)) : 443;
+
+  const params: Map<string, string> = new Map<string, string>();
+  const parts: string[] = query.split('&');
+  for (let i = 0; i < parts.length; i++) {
+    const kv: string[] = parts[i].split('=');
+    if (kv.length === 2) {
+      params.set(kv[0], decodeURIComponent(kv[1]));
+    }
+  }
+  const o: Record<string, Object> = {};
+  o['type'] = 'vless';
+  o['tag'] = name;
+  o['server'] = server;
+  o['server_port'] = port;
+  o['uuid'] = uuid;
+
+  const security: string = params.get('security') ?? '';
+  if (security === 'tls' || security === 'reality') {
+    const tls: Record<string, Object> = {};
+    tls['enabled'] = true;
+    const sni: string = params.get('sni') ?? params.get('host') ?? '';
+    if (sni.length > 0) {
+      tls['server_name'] = sni;
+    }
+    const fp: string = params.get('fp') ?? '';
+    if (fp.length > 0) {
+      const utls: Record<string, Object> = {};
+      utls['enabled'] = true;
+      utls['fingerprint'] = fp;
+      tls['utls'] = utls;
+    }
+    o['tls'] = tls;
+  }
+
+  const netType: string = params.get('type') ?? 'tcp';
+  if (netType === 'ws') {
+    const transport: Record<string, Object> = {};
+    transport['type'] = 'ws';
+    transport['path'] = params.get('path') ?? '/';
+    const host: string = params.get('host') ?? '';
+    if (host.length > 0) {
+      const headers: Record<string, Object> = {};
+      headers['Host'] = host;
+      transport['headers'] = headers;
+    }
+    o['transport'] = transport;
+  } else if (netType === 'grpc') {
+    const transport: Record<string, Object> = {};
+    transport['type'] = 'grpc';
+    transport['service_name'] = params.get('serviceName') ?? '';
+    o['transport'] = transport;
+  }
+  return o;
+}
+
+/** 把订阅节点展开成静态配置（官方内核用，不含 providers） */
+export function buildStaticSubscriptionConfig(templateText: string, nodes: Record<string, Object>[]): string {
+  const cfg: Record<string, Object> = JSON.parse(templateText) as Record<string, Object>;
+  const tags: string[] = [];
+  for (let i = 0; i < nodes.length; i++) {
+    tags.push(nodes[i]['tag'].toString());
+  }
+  const autoTag: string = '🟢 自动-测速';
+  const rewritten: Record<string, Object>[] = [];
+  const src: Record<string, Object>[] = (cfg['outbounds'] as Record<string, Object>[]) ?? [];
+  for (let i = 0; i < src.length; i++) {
+    const o: Record<string, Object> = src[i];
+    const type: string = (o['type'] ?? '').toString();
+    const tag: string = (o['tag'] ?? '').toString();
+    if (type === 'selector' || type === 'urltest') {
+      if (tag === autoTag) {
+        o['outbounds'] = tags as Object[];
+        o['interval'] = '10m0s';
+        o['tolerance'] = 50;
+      } else {
+        const old: string[] = [];
+        const arr: Object[] = (o['outbounds'] as Object[]) ?? [];
+        for (let j = 0; j < arr.length; j++) {
+          old.push(arr[j].toString());
+        }
+        // 只保留仍然存在的组/DIRECT，其余换成自动组
+        const keep: Object[] = [];
+        for (let j = 0; j < old.length; j++) {
+          const m: string = old[j];
+          if (m === 'DIRECT' || m === '❌ REJECT-DROP' || m === 'GLOBAL' || m === autoTag ||
+            (m.indexOf('📦') === 0) || m.indexOf('自动') >= 0) {
+            keep.push(m);
+          }
+        }
+        if (keep.length === 0) {
+          keep.push(autoTag);
+        }
+        o['outbounds'] = keep;
+      }
+      rewritten.push(o);
+      continue;
+    }
+    if (type === 'direct' || type === 'block') {
+      rewritten.push(o);
+    }
+    // 其它类型（原来的节点）全部丢弃，用解析出来的节点替换
+  }
+  for (let i = 0; i < nodes.length; i++) {
+    rewritten.push(nodes[i]);
+  }
+  cfg['outbounds'] = rewritten as Object[];
+  // 官方内核不认识 providers 字段（哪怕是空数组），序列化后整体删掉
+  let text: string = JSON.stringify(cfg, null, 2);
+  text = text.replace(/"providers":\s*\[[^\]]*\],?\s*/g, '');
+  return text;
 }

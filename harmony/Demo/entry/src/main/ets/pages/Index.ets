@@ -17,7 +17,7 @@ import { prepareKernelConfig, trimKernelLogs, getKernelLogLevel, setKernelLogLev
   KERNEL_REF1ND, KERNEL_OFFICIAL, KernelApi } from '../common/KernelConfig';
 import { SubItem, loadSubscriptions, saveSubscriptions, buildSubscriptionConfig,
   downloadSubscription, writeProviderFile, providerFilePath, fetchSubscriptionUsage, SubUsage,
-  formatBytes } from '../common/Subscriptions';
+  formatBytes, parseNodeLinks, buildStaticSubscriptionConfig } from '../common/Subscriptions';
 
 // 语义色全部走资源（base 为浅色、dark 为深色），跟随系统深浅色自动切换
 const BG: ResourceColor = $r('app.color.bg');
@@ -5303,6 +5303,11 @@ struct Index {
     this.layoutReady = true;
   }
 
+  /** 官方内核没有 providers 能力，订阅要转成静态节点 */
+  private isOfficialKernel(): boolean {
+    return this.activeKernel === KERNEL_OFFICIAL;
+  }
+
   /** 当前内核模块（两套 API 完全一致） */
   private kb(): KernelApi {
     const api: KernelApi = this.activeKernel === KERNEL_OFFICIAL ?
@@ -5512,7 +5517,23 @@ struct Index {
       for (let i = 0; i < this.subs.length; i++) {
         const item: SubItem = this.subs[i];
         try {
-          const text: string = buildSubscriptionConfig(template, filesDir, item);
+          let text: string = '';
+          if (this.isOfficialKernel()) {
+            // 官方内核：把 provider 原文里的节点展开成静态 outbounds
+            let providerText: string = '';
+            try {
+              providerText = fs.readTextSync(providerFilePath(filesDir, item));
+            } catch (e0) {
+              providerText = '';
+            }
+            const nodes = parseNodeLinks(providerText);
+            if (nodes.length === 0) {
+              continue;
+            }
+            text = buildStaticSubscriptionConfig(template, nodes);
+          } else {
+            text = buildSubscriptionConfig(template, filesDir, item);
+          }
           this.writeTo(item.config, text);
         } catch (e) {
           // 单条失败不影响其他订阅
@@ -5611,9 +5632,20 @@ struct Index {
       };
       this.subError = '正在下载订阅…';
       const content: string = await downloadSubscription(url);
-      writeProviderFile(filesDir, item, content);
-
-      const text: string = buildSubscriptionConfig(template, filesDir, item);
+      let text: string = '';
+      if (this.isOfficialKernel()) {
+        // 官方内核不支持 providers：把节点展开成静态 outbounds
+        const nodes = parseNodeLinks(content);
+        if (nodes.length === 0) {
+          this.subError = '官方内核只能解析节点链接（vless:// 等），这份订阅格式不支持；切到 reF1nd 内核可用全部格式';
+          return;
+        }
+        text = buildStaticSubscriptionConfig(template, nodes);
+        this.subError = '已解析 ' + nodes.length + ' 个节点（官方内核静态模式）';
+      } else {
+        writeProviderFile(filesDir, item, content);
+        text = buildSubscriptionConfig(template, filesDir, item);
+      }
       JSON.parse(text); // 生成结果自检，避免写出坏配置
       try {
         fs.mkdirSync(filesDir + '/providers', true);

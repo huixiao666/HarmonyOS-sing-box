@@ -6,6 +6,7 @@ import nativeProbe from 'libentry.so';
 import { http, vpnExtension, connection, statistics, socket } from '@kit.NetworkKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
+import { webview } from '@kit.ArkWeb';
 import { resourceManager } from '@kit.LocalizationKit';
 import { hidebug } from '@kit.PerformanceAnalysisKit';
 import { FaultLogger } from '@kit.PerformanceAnalysisKit';
@@ -317,6 +318,8 @@ struct Index {
   @State logDetail: string = '';
   @State showDir: boolean = false;
   @State showFactory: boolean = false;
+  @State showChat: boolean = false;
+  private chatCtrl: webview.WebviewController = new webview.WebviewController();
   @State dirPath: string = '';
   @State dirItems: DirItem[] = [];
   @State fileView: string = '';
@@ -453,6 +456,9 @@ struct Index {
       }
       if (this.showDashSettings) {
         this.DashSettings()
+      }
+      if (this.showChat) {
+        this.ChatDemo()
       }
       if (this.showFactory) {
         this.FactoryConfirm()
@@ -2269,6 +2275,8 @@ struct Index {
       this.openDir('');
     } else if (action === 'wipe') {
       this.wipeCoreData();
+    } else if (action === 'chat') {
+      this.showChat = true;
     } else if (action === 'factory') {
       if (this.running || this.vpnOn) {
         toast('请先停止服务再恢复出厂');
@@ -2781,6 +2789,38 @@ struct Index {
   }
 
   @Builder
+  ChatDemo() {
+    Column() {
+      Row({ space: 10 }) {
+        Text('‹').fontSize(24).fontColor(TEXT)
+          .padding({ left: 14, right: 10 })
+          .onClick(() => {
+            this.showChat = false;
+          })
+        Text('Chat 演示').fontSize(18).fontColor(TEXT)
+        Blank()
+        Text('关闭').fontSize(13).fontColor(TEXT_DIM)
+          .padding({ right: 16 })
+          .onClick(() => {
+            this.showChat = false;
+          })
+      }
+      .width('100%')
+      .height(56)
+      .backgroundColor(BG)
+
+      Web({ src: $rawfile('chat/index.html'), controller: this.chatCtrl })
+        .width('100%')
+        .layoutWeight(1)
+        .javaScriptAccess(true)
+        .domStorageAccess(true)
+        .fileAccess(true)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(BG)
+  }
+  @Builder
   FactoryConfirm() {
     Column() {
       Column({ space: 12 }) {
@@ -3140,6 +3180,14 @@ struct Index {
         .backgroundColor(CARD)
         .borderRadius(16)
 
+        Text('附加').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column({ space: 0 }) {
+          this.SubActionRow('Chat 演示页', 'chat')
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+
         Text('通知').fontSize(13).fontColor(TEXT_DIM).width('100%')
         Column({ space: 0 }) {
           this.SubToggle('启用通知', '', 'notify')
@@ -3223,6 +3271,7 @@ struct Index {
         .width('100%')
         .backgroundColor(CARD)
         .borderRadius(16)
+
       }
       .padding({ left: 20, right: 20, bottom: 20 })
     }

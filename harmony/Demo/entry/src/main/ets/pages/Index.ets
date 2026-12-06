@@ -5692,12 +5692,8 @@ struct Index {
       this.loadIfaceStats();
     }
     if (this.tab === 1 && !this.logPaused) {
-      // 日志文件读取限流到 1 秒一次（原来每 500ms 读一次 48KB 尾部）
-      const nowMs: number = Date.now();
-      if (nowMs - this.lastLogReadAt >= 1000) {
-        this.lastLogReadAt = nowMs;
-        this.loadLog();
-      }
+      // 不限制刷新频率：每个 tick（500ms）都读一次，日志跟得越快越好
+      this.loadLog();
     }
     // 上一次请求还没回来、或者正处于退避窗口内，就不再堆积新请求
     if (this.statsInFlight || Date.now() < this.nextStatsAt) {

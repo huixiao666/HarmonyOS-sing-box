@@ -1,0 +1,116 @@
+{
+  "color": [
+    {
+      "name": "start_window_background",
+      "value": "#F7F8FA"
+    },
+    {
+      "name": "bg",
+      "value": "#F2F3F5"
+    },
+    {
+      "name": "card",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "card_inner",
+      "value": "#F4F5F7"
+    },
+    {
+      "name": "card_btn",
+      "value": "#E9EBF0"
+    },
+    {
+      "name": "hairline",
+      "value": "#E2E4E9"
+    },
+    {
+      "name": "text",
+      "value": "#1A1A1C"
+    },
+    {
+      "name": "text_dim",
+      "value": "#707078"
+    },
+    {
+      "name": "text_soft",
+      "value": "#3C3C42"
+    },
+    {
+      "name": "accent",
+      "value": "#7C5CFF"
+    },
+    {
+      "name": "danger",
+      "value": "#D93036"
+    },
+    {
+      "name": "switch_off",
+      "value": "#D5D7DD"
+    },
+    {
+      "name": "knob",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "tab_bg",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "tab_selected",
+      "value": "#E9EBF0"
+    },
+    {
+      "name": "bar_bg",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "selected_bg",
+      "value": "#EDE9FF"
+    },
+    {
+      "name": "accent_soft",
+      "value": "#EDE9FF"
+    },
+    {
+      "name": "scrim",
+      "value": "#66000000"
+    },
+    {
+      "name": "input_bg",
+      "value": "#F7F8FA"
+    },
+    {
+      "name": "log_error",
+      "value": "#D93036"
+    },
+    {
+      "name": "log_warn",
+      "value": "#B26A00"
+    },
+    {
+      "name": "log_debug",
+      "value": "#8A8A92"
+    },
+    {
+      "name": "log_info",
+      "value": "#5B5B63"
+    },
+    {
+      "name": "fab_top",
+      "value": "#8B6DFF"
+    },
+    {
+      "name": "fab_bottom",
+      "value": "#6844EE"
+    },
+    {
+      "name": "fab_shadow",
+      "value": "#407C5CFF"
+    },
+    {
+      "name": "delay_good",
+      "value": "#1F9D55"
+    }
+  ]
+}

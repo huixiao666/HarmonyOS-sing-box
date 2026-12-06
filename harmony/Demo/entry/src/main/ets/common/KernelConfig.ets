@@ -1,0 +1,266 @@
+import { fileIo as fs } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
+import { resourceManager } from '@kit.LocalizationKit';
+
+const RULES_DIR_NAME: string = 'abc';
+const CONFIG_NAME: string = 'config.json';
+const VPN_CONFIG_NAME: string = 'vpn-config.json';
+export const VPN_ACTIVE_NAME: string = 'vpn-active.json';
+/** VPN 模式下替代 type=local 的 UDP DNS（内建解析器走 socket，能绑到物理网卡） */
+const VPN_FALLBACK_DNS: string = '223.5.5.5';
+const KERNEL_LOG_NAME: string = 'kernel.log';
+const LOG_LEVEL_NAME: string = 'log-level.json';
+const LOG_LEVELS: string[] = ['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'panic'];
+
+interface LogOptions {
+  level?: string;
+  timestamp?: boolean;
+  output?: string;
+  disabled?: boolean;
+}
+
+interface ConfigShape {
+  log?: LogOptions;
+}
+
+function exists(path: string): boolean {
+  try {
+    return fs.accessSync(path);
+  } catch (e) {
+    return false;
+  }
+}
+
+function ensureDir(path: string): void {
+  if (!exists(path)) {
+    fs.mkdirSync(path, true);
+  }
+}
+
+function writeBytes(path: string, content: Uint8Array): void {
+  const file = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+  try {
+    fs.writeSync(file.fd, content.buffer);
+  } finally {
+    fs.closeSync(file);
+  }
+}
+
+function writeText(path: string, text: string): void {
+  const file = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+  try {
+    fs.writeSync(file.fd, text);
+  } finally {
+    fs.closeSync(file);
+  }
+}
+
+function fillPlaceholders(text: string, filesDir: string): string {
+  const rulesDir: string = filesDir + '/' + RULES_DIR_NAME;
+  return text.split('__RULES_DIR__').join(rulesDir).split('__FILES_DIR__').join(filesDir);
+}
+
+function syncRules(mgr: resourceManager.ResourceManager, filesDir: string): void {
+  const rulesDir: string = filesDir + '/' + RULES_DIR_NAME;
+  ensureDir(rulesDir);
+  let ruleNames: string[] = [];
+  try {
+    ruleNames = mgr.getRawFileListSync(RULES_DIR_NAME);
+  } catch (e) {
+    ruleNames = [];
+  }
+  for (let i = 0; i < ruleNames.length; i++) {
+    const name: string = ruleNames[i];
+    const dest: string = rulesDir + '/' + name;
+    if (!exists(dest)) {
+      writeBytes(dest, mgr.getRawFileContentSync(RULES_DIR_NAME + '/' + name));
+    }
+  }
+}
+
+/**
+ * 内核日志级别：用户在日志页 ⋮ → 内核级别 里选，存到 files/log-level.json。
+ * 没设置过时默认 info（trace/debug 在手机上会写出上百 MB，实测 104 MB）。
+ */
+export function getKernelLogLevel(filesDir: string): string {
+  try {
+    const raw: string = fs.readTextSync(filesDir + '/' + LOG_LEVEL_NAME);
+    const obj: Record<string, string> = JSON.parse(raw) as Record<string, string>;
+    const lv: string = obj['level'] ?? '';
+    if (LOG_LEVELS.indexOf(lv) >= 0) {
+      return lv;
+    }
+  } catch (e) {
+    // 没设置过
+  }
+  return 'info';
+}
+
+export function setKernelLogLevel(filesDir: string, level: string): void {
+  writeText(filesDir + '/' + LOG_LEVEL_NAME, '{"level":"' + level + '"}');
+}
+
+/**
+ * 把内核日志落到沙箱文件里：
+ * - 界面进程可以直接按字节范围读，VPN 扩展进程写的日志也看得到；
+ * - 级别从 log-level.json 读，默认 info，可在日志页切换；
+ * - 用文件输出后 sing-box 不会再往 stderr 重复写一份。
+ */
+export function withKernelLog(text: string, filesDir: string): string {
+  try {
+    const obj: ConfigShape = JSON.parse(text) as ConfigShape;
+    const logOpt: LogOptions = obj.log !== undefined ? obj.log : {};
+    logOpt.level = getKernelLogLevel(filesDir);
+    logOpt.output = filesDir + '/' + KERNEL_LOG_NAME;
+    obj.log = logOpt;
+    return JSON.stringify(obj, null, 2);
+  } catch (e) {
+    return text;
+  }
+}
+
+function dropIfTooLarge(path: string, maxBytes: number): void {
+  try {
+    if (fs.statSync(path).size > maxBytes) {
+      fs.unlinkSync(path);
+    }
+  } catch (e) {
+    // 文件不存在或删不掉都不影响启动
+  }
+}
+
+/**
+ * 启动前清理过大的日志，避免界面每 500ms 读几十 MB 的老日志。
+ */
+export function trimKernelLogs(filesDir: string): void {
+  dropIfTooLarge(filesDir + '/' + KERNEL_LOG_NAME, 512 * 1024);
+  dropIfTooLarge(filesDir + '/go-stderr.log', 4 * 1024 * 1024);
+}
+
+/**
+ * 把随 HAP 打包的配置与规则集落到 App 沙箱。
+ * 普通内核配置：首次写入后复用（手机上可编辑）。
+ * VPN 配置：每次覆盖，保证和 HAP 内的一致。
+ */
+export function prepareKernelConfig(filesDir: string, mgr: resourceManager.ResourceManager,
+  configName: string = CONFIG_NAME): string {
+  syncRules(mgr, filesDir);
+
+  const configPath: string = filesDir + '/' + (configName.length > 0 ? configName : CONFIG_NAME);
+  if (!exists(configPath)) {
+    const raw: Uint8Array = mgr.getRawFileContentSync(CONFIG_NAME);
+    const text: string = util.TextDecoder.create('utf-8').decodeToString(raw);
+    writeText(configPath, fillPlaceholders(text, filesDir));
+  }
+
+  const vpnPath: string = filesDir + '/' + VPN_CONFIG_NAME;
+  const rawVpn: Uint8Array = mgr.getRawFileContentSync(VPN_CONFIG_NAME);
+  const textVpn: string = util.TextDecoder.create('utf-8').decodeToString(rawVpn);
+  writeText(vpnPath, fillPlaceholders(textVpn, filesDir));
+
+  return withKernelLog(fs.readTextSync(configPath), filesDir);
+}
+
+/**
+ * 生成 VPN 扩展用的配置：以「当前激活的配置」为底，把入站换成 tun（file_descriptor 由扩展填）。
+ *
+ * 旧实现固定读随包的 vpn-config.json，导致切换配置、用订阅配置时 VPN 模式用的还是老配置。
+ * 现在统一从激活配置派生，配置/订阅在 VPN 模式下同样生效。
+ */
+export function buildVpnConfigFromActive(filesDir: string, mgr: resourceManager.ResourceManager,
+  configName: string): string {
+  const activePath: string = filesDir + '/' + (configName.length > 0 ? configName : CONFIG_NAME);
+  let baseText: string = '';
+  if (exists(activePath)) {
+    baseText = fs.readTextSync(activePath);
+  } else {
+    const raw: Uint8Array = mgr.getRawFileContentSync(CONFIG_NAME);
+    baseText = fillPlaceholders(util.TextDecoder.create('utf-8').decodeToString(raw), filesDir);
+  }
+
+  const rawVpn: Uint8Array = mgr.getRawFileContentSync(VPN_CONFIG_NAME);
+  const vpnText: string = fillPlaceholders(util.TextDecoder.create('utf-8').decodeToString(rawVpn), filesDir);
+
+  const baseObj: Record<string, Object> = JSON.parse(baseText) as Record<string, Object>;
+  const vpnObj: Record<string, Object> = JSON.parse(vpnText) as Record<string, Object>;
+  const vpnInbounds: Object[] = (vpnObj['inbounds'] as Object[]) ?? [];
+  const activeInbounds: Object[] = (baseObj['inbounds'] as Object[]) ?? [];
+
+  // tun 入站放最前，其余入站从激活配置里搬（跳过原有的 tun）
+  const merged: Object[] = [];
+  for (let i = 0; i < vpnInbounds.length; i++) {
+    const o: Record<string, Object> = vpnInbounds[i] as Record<string, Object>;
+    const t: string = o['type'] === undefined ? '' : o['type'].toString();
+    if (t === 'tun') {
+      merged.push(o);
+    }
+  }
+  const before: number = merged.length;
+  for (let i = 0; i < activeInbounds.length; i++) {
+    const o: Record<string, Object> = activeInbounds[i] as Record<string, Object>;
+    const t: string = o['type'] === undefined ? '' : o['type'].toString();
+    if (t === 'tun') {
+      continue;
+    }
+    merged.push(o);
+  }
+  if (merged.length === before) {
+    // 激活配置没有可用入站时，退回随包 vpn-config.json 里的 non-tun 入站
+    for (let i = 0; i < vpnInbounds.length; i++) {
+      const o: Record<string, Object> = vpnInbounds[i] as Record<string, Object>;
+      const t: string = o['type'] === undefined ? '' : o['type'].toString();
+      if (t !== 'tun') {
+        merged.push(o);
+      }
+    }
+  }
+  baseObj['inbounds'] = merged;
+
+  // ---- VPN 模式下的两处必须改动 ----
+  // 1) auto_detect_interface = true
+  //    sing-box 只有在这个开关打开时，才会给每个出站 socket 调
+  //    PlatformInterface.AutoDetectInterfaceControl（我们用 OH_NetConn_BindSocket
+  //    把 socket 绑到 VPN 建立前抓到的物理网卡）。关掉的话内核自己的出站连接会再次
+  //    进入 tun，形成「节点IP → direct → 又 inbound」的自环，协程和内存会疯长，
+  //    节点也永远连不通（测速无延迟）。鸿蒙禁止 netlink，网络监视器已被
+  //    route.DisableNetworkMonitor 关掉，开这个开关不会去订阅 netlink。
+  // 2) type=local 的 DNS 换成 UDP
+  //    local 走系统 getaddrinfo，而 VPN 起来后系统 DNS 指向 VpnConfig.dnsAddresses，
+  //    查询必然进 tun；这类由 libc 创建的 socket 不受平台绑定控制，会一直超时。
+  //    换成 sing-box 自己建的 UDP DNS（能走平台的 socket 绑定）。
+  const routeObj: Record<string, Object> | undefined = baseObj['route'] as Record<string, Object>;
+  if (routeObj !== undefined) {
+    routeObj['auto_detect_interface'] = true;
+  }
+
+  const dnsObj: Record<string, Object> | undefined = baseObj['dns'] as Record<string, Object>;
+  if (dnsObj !== undefined) {
+    const servers: Object[] = (dnsObj['servers'] as Object[]) ?? [];
+    const rewritten: Object[] = [];
+    for (let i = 0; i < servers.length; i++) {
+      const one: Record<string, Object> = servers[i] as Record<string, Object>;
+      const type: string = one['type'] === undefined ? '' : one['type'].toString();
+      if (type === 'local') {
+        const udp: Record<string, Object> = {};
+        const keys: string[] = Object.keys(one);
+        for (let k = 0; k < keys.length; k++) {
+          const key: string = keys[k];
+          if (key === 'server_port') {
+            continue;
+          }
+          udp[key] = one[key];
+        }
+        udp['type'] = 'udp';
+        udp['server'] = VPN_FALLBACK_DNS;
+        rewritten.push(udp);
+      } else {
+        rewritten.push(one);
+      }
+    }
+    dnsObj['servers'] = rewritten;
+  }
+
+  const text: string = JSON.stringify(baseObj, null, 2);
+  writeText(filesDir + '/' + VPN_ACTIVE_NAME, text);
+  return text;
+}

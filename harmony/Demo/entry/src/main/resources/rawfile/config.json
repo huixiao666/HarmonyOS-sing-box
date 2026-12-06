@@ -1,0 +1,735 @@
+{
+  "log": {
+    "level": "trace",
+    "timestamp": true
+  },
+  "dns": {
+    "servers": [
+      {
+        "type": "hosts",
+        "tag": "hosts_fix",
+        "predefined": {
+          "cloudflare-dns.com": [
+            "1.1.1.1",
+            "1.0.0.1"
+          ],
+          "dns.google": [
+            "8.8.8.8",
+            "8.8.4.4"
+          ],
+          "raw.githubusercontent.com": [
+            "185.199.108.133",
+            "185.199.109.133",
+            "185.199.110.133",
+            "185.199.111.133"
+          ]
+        }
+      },
+      {
+        "type": "local",
+        "tag": "pkpk-dns"
+      },
+      {
+        "type": "https",
+        "tag": "cf-dns",
+        "detour": "📦 sing-box",
+        "domain_resolver": "hosts_fix",
+        "server": "cloudflare-dns.com"
+      },
+      {
+        "type": "https",
+        "tag": "google-dns",
+        "detour": "📦 sing-box",
+        "domain_resolver": "hosts_fix",
+        "server": "dns.google"
+      },
+      {
+        "type": "fakeip",
+        "tag": "fakeip",
+        "inet4_range": "198.18.0.0/15",
+        "inet6_range": "2001:2::/48"
+      }
+    ],
+    "rules": [
+      {
+        "query_type": [
+          "SVCB",
+          "HTTPS",
+          "PTR"
+        ],
+        "action": "predefined",
+        "rcode": "NOERROR"
+      },
+      {
+        "rule_set": "geosite-category-ads-all",
+        "action": "reject"
+      },
+      {
+        "rule_set": [
+          "geosite-google",
+          "geosite-googlefcm",
+          "geosite-android"
+        ],
+        "server": "google-dns"
+      },
+      {
+        "domain_suffix": [
+          ".miui.com",
+          ".xiaomi.com",
+          ".xiaomiyun.com",
+          ".bilivideo.com",
+          ".bilibili.com",
+          ".biliapi.com",
+          ".hdslb.com",
+          ".biliimg.com",
+          ".acgvideo.com",
+          ".deepseek.com",
+          ".deepseek.chat",
+          ".deepseeksvc.com"
+        ],
+        "server": "pkpk-dns"
+      },
+      {
+        "rule_set": [
+          "microsoft-cn",
+          "apple-cn",
+          "games-cn",
+          "cn"
+        ],
+        "server": "pkpk-dns"
+      },
+      {
+        "domain_suffix": [
+          ".lan",
+          ".local",
+          ".localdomain",
+          ".home.arpa",
+          ".router",
+          ".modem"
+        ],
+        "server": "pkpk-dns"
+      },
+      {
+        "rule_set": "private",
+        "server": "pkpk-dns"
+      },
+      {
+        "domain_keyword": [
+          "stun",
+          "turn"
+        ],
+        "server": "pkpk-dns"
+      },
+      {
+        "action": "evaluate",
+        "server": "cf-dns",
+        "tag": "cf"
+      },
+      {
+        "action": "evaluate",
+        "server": "google-dns",
+        "tag": "gg"
+      },
+      {
+        "match_response": "cf",
+        "action": "respond",
+        "race": true
+      },
+      {
+        "match_response": "gg",
+        "action": "respond",
+        "race": true
+      },
+      {
+        "query_type": [
+          "A",
+          "AAAA"
+        ],
+        "server": "fakeip"
+      }
+    ],
+    "final": "google-dns",
+    "strategy": "prefer_ipv4",
+    "timeout": "10s",
+    "cache_capacity": 8192,
+    "optimistic": {
+      "enabled": true,
+      "timeout": "5m0s"
+    }
+  },
+  "http_clients": [
+    {
+      "tag": "rule",
+      "version": 2,
+      "detour": "📦 sing-box"
+    }
+  ],
+  "inbounds": [
+    {
+      "type": "mixed",
+      "tag": "mixed-in",
+      "listen": "127.0.0.1",
+      "listen_port": 7890
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "DIRECT"
+    },
+    {
+      "type": "selector",
+      "tag": "📦 sing-box",
+      "outbounds": [
+        "🟢 自动-测速",
+        "🔵 自动-稳定",
+        "节点1",
+        "节点2",
+        "节点3",
+        "节点4",
+        "节点5",
+        "节点6",
+        "节点7",
+        "节点8"
+      ],
+      "default": "🟢 自动-测速"
+    },
+    {
+      "type": "urltest",
+      "tag": "🟢 自动-测速",
+      "outbounds": [
+        "节点1",
+        "节点2",
+        "节点3",
+        "节点4",
+        "节点5",
+        "节点6",
+        "节点7",
+        "节点8"
+      ],
+      "url": "http://www.gstatic.com/generate_204",
+      "interval": "3m0s",
+      "tolerance": 30,
+      "idle_timeout": "20m0s"
+    },
+    {
+      "type": "urltest",
+      "tag": "🔵 自动-稳定",
+      "outbounds": [
+        "节点1",
+        "节点2",
+        "节点3",
+        "节点4",
+        "节点5",
+        "节点6",
+        "节点7",
+        "节点8"
+      ],
+      "url": "http://www.gstatic.com/generate_204",
+      "interval": "5m0s",
+      "tolerance": 50,
+      "idle_timeout": "30m0s"
+    },
+    {
+      "type": "selector",
+      "tag": "🧭 Google Services",
+      "outbounds": [
+        "📦 sing-box"
+      ],
+      "default": "📦 sing-box"
+    },
+    {
+      "type": "selector",
+      "tag": "📬 Google FCM",
+      "outbounds": [
+        "📦 sing-box",
+        "🧭 Google Services"
+      ],
+      "default": "📦 sing-box"
+    },
+    {
+      "type": "selector",
+      "tag": "🍎 Apple",
+      "outbounds": [
+        "DIRECT"
+      ],
+      "default": "DIRECT"
+    },
+    {
+      "type": "selector",
+      "tag": "📺 StreamingME",
+      "outbounds": [
+        "📦 sing-box"
+      ],
+      "default": "📦 sing-box"
+    },
+    {
+      "type": "selector",
+      "tag": "🪟 Microsoft",
+      "outbounds": [
+        "DIRECT"
+      ],
+      "default": "DIRECT"
+    },
+    {
+      "type": "selector",
+      "tag": "📠 Telegram",
+      "outbounds": [
+        "📦 sing-box"
+      ],
+      "default": "📦 sing-box"
+    },
+    {
+      "type": "selector",
+      "tag": "🇨🇳 国内流量",
+      "outbounds": [
+        "DIRECT",
+        "📦 sing-box"
+      ],
+      "default": "DIRECT"
+    },
+    {
+      "type": "selector",
+      "tag": "GLOBAL",
+      "outbounds": [
+        "📦 sing-box"
+      ],
+      "default": "📦 sing-box"
+    },
+    {
+      "type": "selector",
+      "tag": "🚦 FINAL",
+      "outbounds": [
+        "📦 sing-box",
+        "DIRECT",
+        "❌ REJECT-DROP"
+      ],
+      "default": "📦 sing-box"
+    },
+    {
+      "type": "block",
+      "tag": "❌ REJECT-DROP"
+    },
+    {
+      "type": "vless",
+      "tag": "节点1",
+      "server": "node1.example.com",
+      "server_port": 2096,
+      "uuid": "00000000-0000-0000-0000-000000000000",
+      "network": "tcp",
+      "tls": {
+        "enabled": true,
+        "server_name": "example.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      },
+      "transport": {
+        "type": "ws",
+        "path": "/",
+        "headers": {
+          "Host": "example.com"
+        }
+      }
+    },
+    {
+      "type": "vless",
+      "tag": "节点2",
+      "server": "node2.example.com",
+      "server_port": 2096,
+      "uuid": "00000000-0000-0000-0000-000000000000",
+      "network": "tcp",
+      "tls": {
+        "enabled": true,
+        "server_name": "example.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      },
+      "transport": {
+        "type": "ws",
+        "path": "/",
+        "headers": {
+          "Host": "example.com"
+        }
+      }
+    },
+    {
+      "type": "vless",
+      "tag": "节点3",
+      "server": "node3.example.com",
+      "server_port": 2083,
+      "uuid": "00000000-0000-0000-0000-000000000000",
+      "network": "tcp",
+      "tls": {
+        "enabled": true,
+        "server_name": "example.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      },
+      "transport": {
+        "type": "ws",
+        "path": "/",
+        "headers": {
+          "Host": "example.com"
+        }
+      }
+    },
+    {
+      "type": "vless",
+      "tag": "节点4",
+      "server": "node4.example.com",
+      "server_port": 2087,
+      "uuid": "00000000-0000-0000-0000-000000000000",
+      "network": "tcp",
+      "tls": {
+        "enabled": true,
+        "server_name": "example.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      },
+      "transport": {
+        "type": "ws",
+        "path": "/",
+        "headers": {
+          "Host": "example.com"
+        }
+      }
+    },
+    {
+      "type": "vless",
+      "tag": "节点5",
+      "server": "node5.example.com",
+      "server_port": 8443,
+      "uuid": "00000000-0000-0000-0000-000000000000",
+      "network": "tcp",
+      "tls": {
+        "enabled": true,
+        "server_name": "example.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      },
+      "transport": {
+        "type": "ws",
+        "path": "/",
+        "headers": {
+          "Host": "example.com"
+        }
+      }
+    },
+    {
+      "type": "vless",
+      "tag": "节点6",
+      "server": "node6.example.com",
+      "server_port": 8443,
+      "uuid": "00000000-0000-0000-0000-000000000000",
+      "network": "tcp",
+      "tls": {
+        "enabled": true,
+        "server_name": "example.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      },
+      "transport": {
+        "type": "ws",
+        "path": "/",
+        "headers": {
+          "Host": "example.com"
+        }
+      }
+    },
+    {
+      "type": "vless",
+      "tag": "节点7",
+      "server": "node7.example.com",
+      "server_port": 8443,
+      "uuid": "00000000-0000-0000-0000-000000000000",
+      "network": "tcp",
+      "tls": {
+        "enabled": true,
+        "server_name": "example.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      },
+      "transport": {
+        "type": "ws",
+        "path": "/",
+        "headers": {
+          "Host": "example.com"
+        }
+      }
+    },
+    {
+      "type": "vless",
+      "tag": "节点8",
+      "server": "node8.example.com",
+      "server_port": 2096,
+      "uuid": "00000000-0000-0000-0000-000000000000",
+      "network": "tcp",
+      "tls": {
+        "enabled": true,
+        "server_name": "example.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      },
+      "transport": {
+        "type": "ws",
+        "path": "/",
+        "headers": {
+          "Host": "example.com"
+        }
+      }
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "inbound": [
+          "tun-in"
+        ],
+        "action": "sniff",
+        "timeout": "1s"
+      },
+      {
+        "type": "logical",
+        "mode": "or",
+        "rules": [
+          {
+            "port": 53
+          },
+          {
+            "protocol": "dns"
+          }
+        ],
+        "action": "hijack-dns"
+      },
+      {
+        "protocol": [
+          "quic",
+          "stun"
+        ],
+        "action": "reject",
+        "no_drop": true
+      },
+      {
+        "rule_set": [
+          "geosite-category-ads-all",
+          "AWAvenue-Ads"
+        ],
+        "action": "reject"
+      },
+      {
+        "protocol": [
+          "stun",
+          "dtls"
+        ],
+        "action": "reject",
+        "method": "drop"
+      },
+      {
+        "action": "route-options",
+        "udp_connect": true
+      },
+      {
+        "domain_suffix": [
+          ".deepseek.com",
+          ".deepseek.chat",
+          ".deepseeksvc.com"
+        ],
+        "outbound": "DIRECT"
+      },
+      {
+        "ip_cidr": [
+          "36.156.231.30/32",
+          "116.205.40.114/32"
+        ],
+        "outbound": "DIRECT"
+      },
+      {
+        "domain_suffix": [
+          ".googlevideo.com",
+          ".googleusercontent.com",
+          ".gstatic.com",
+          ".googleapis.com"
+        ],
+        "outbound": "📦 sing-box"
+      },
+      {
+        "domain_suffix": [
+          ".googleapis.cn",
+          ".google.cn"
+        ],
+        "outbound": "📦 sing-box"
+      },
+      {
+        "ip_cidr": "203.208.32.0/19",
+        "outbound": "📦 sing-box"
+      },
+      {
+        "rule_set": [
+          "cn",
+          "cnip",
+          "games-cn"
+        ],
+        "outbound": "🇨🇳 国内流量"
+      },
+      {
+        "domain_suffix": "cdn.jsdelivr.net",
+        "outbound": "DIRECT"
+      },
+      {
+        "rule_set": "microsoft-cn",
+        "outbound": "🪟 Microsoft"
+      },
+      {
+        "rule_set": "apple-cn",
+        "outbound": "🍎 Apple"
+      },
+      {
+        "protocol": "ntp",
+        "outbound": "DIRECT"
+      },
+      {
+        "clash_mode": "direct",
+        "outbound": "DIRECT"
+      },
+      {
+        "clash_mode": "global",
+        "outbound": "GLOBAL"
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "DIRECT"
+      },
+      {
+        "ip_cidr": [
+          "91.105.192.0/23",
+          "91.108.4.0/22",
+          "91.108.8.0/22",
+          "91.108.12.0/22",
+          "91.108.16.0/22",
+          "91.108.20.0/22",
+          "91.108.56.0/22",
+          "95.161.64.0/20",
+          "149.154.160.0/21",
+          "149.154.168.0/22",
+          "149.154.172.0/22",
+          "185.76.151.0/24"
+        ],
+        "outbound": "📠 Telegram"
+      },
+      {
+        "rule_set": "geosite-googlefcm",
+        "outbound": "📬 Google FCM"
+      },
+      {
+        "rule_set": [
+          "netflix",
+          "disney",
+          "youtube",
+          "spotify",
+          "primevideo"
+        ],
+        "outbound": "📺 StreamingME"
+      },
+      {
+        "rule_set": [
+          "geosite-android",
+          "proxy",
+          "gfw",
+          "ai",
+          "games",
+          "networktest"
+        ],
+        "outbound": "GLOBAL"
+      },
+      {
+        "domain_suffix": [
+          ".gstatic.com",
+          ".perplexity.app.android",
+          ".chrome.beta",
+          ".google.com",
+          ".openai.com",
+          ".anthropic.com",
+          ".claude.ai",
+          ".chatgpt.com",
+          ".googleapis.com",
+          ".googleusercontent.com",
+          ".gvt1.com",
+          ".gvt2.com",
+          ".gvt3.com",
+          ".ggpht.com",
+          ".android.com"
+        ],
+        "outbound": "📦 sing-box"
+      }
+    ],
+    "rule_set": [
+      {
+        "type": "local",
+        "tag": [
+          "cn",
+          "cnip",
+          "proxy",
+          "ai",
+          "private",
+          "games",
+          "microsoft-cn",
+          "apple-cn",
+          "games-cn",
+          "networktest",
+          "netflix",
+          "disney",
+          "youtube",
+          "spotify",
+          "primevideo",
+          "gfw",
+          "geosite-google",
+          "geosite-android",
+          "geosite-googlefcm",
+          "geosite-category-ads-all"
+        ],
+        "path": "__RULES_DIR__/{tag}.srs"
+      },
+      {
+        "type": "local",
+        "tag": [
+          "AWAvenue-Ads"
+        ],
+        "path": "__RULES_DIR__/{tag}.json"
+      }
+    ],
+    "final": "🚦 FINAL",
+    "auto_detect_interface": false,
+    "default_domain_resolver": "pkpk-dns",
+    "default_http_client": "rule"
+  },
+  "experimental": {
+    "cache_file": {
+      "enabled": true,
+      "path": "__FILES_DIR__/cache.db",
+      "store_dns": true,
+      "store_fakeip": true
+    },
+    "clash_api": {
+      "external_controller": "127.0.0.1:9090",
+      "access_control_allow_origin": [
+        "*"
+      ]
+    }
+  }
+}

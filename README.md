@@ -1,0 +1,135 @@
+# sing-box for HarmonyOS（非官方）
+
+在 HarmonyOS 上用 `VpnExtensionAbility` + Go 版 **sing-box** 内核跑起来的代理客户端。
+界面参考 sing-box 官方 Android 客户端（SFA），内核通过 NAPI 静态链接进 `libentry.so`。
+
+> 非官方项目，与 SagerNet / sing-box 官方无关。内核为 GPL-3.0，本项目同样以 GPL-3.0 发布。
+
+## 功能
+
+- **仪表盘**：上传/下载曲线、内存/协程、入站/出站/隧道连接数、Clash 模式切换、配置切换；
+- **日志**：内核日志实时跟随，支持级别切换、搜索、暂停；
+- **连接**：连接列表 + 内核隧道行（受保护、绕过 TUN），入站/出站/隧道统计；
+- **节点**：单节点测延迟、多选测速、全部测速，延迟按档位着色；
+- **工具**：网络质量（URL / 串行 / HTTP3 / 最大运行时间）、STUN 测试、崩溃/内存不足/电源报告；
+- **设置**：应用、核心、服务、配置覆盖、远程控制、特权增强，以及文档/源代码/赞助外链；
+- 深浅色跟随系统；设置持久化到 `files/ui-settings.json`。
+
+## 订阅链接
+
+配置卡片 → ＋ → **订阅链接**，粘贴机场给的订阅地址即可。
+
+实现走内核的 `providers`（订阅源）能力，而不是在 App 里手搓解析：
+
+- 内核自己下载订阅，支持 **base64 节点列表**（`vmess://` / `vless://` / `ss://` / `trojan://` / `hysteria2://` / `tuic://`）、
+  **Clash YAML**、**sing-box JSON**、**SIP008**；
+- 节点显示为 `订阅名/节点名`，挂进「🟢 自动-测速」(urltest)，再由「📦 sing-box」选择器引用；
+- 默认 **24h 自动更新**；订阅页可「立即更新」（`PUT /providers/proxies/{tag}`，实测 12.7s/204）；
+- 订阅页显示流量与到期时间（读 `subscription-userinfo` 响应头）；
+- 原配置的 DNS、分流规则、规则集原样保留——规则只引用组名，换订阅不用改规则。
+
+> `providers` 是 [reF1nd/sing-box](https://github.com/reF1nd/sing-box) 分支独有的能力（上游 SagerNet 版没有），
+> 本项目内核因此使用该分支：`1.15.0-alpha.16-reF1nd.1`，细节见 `docs/KERNEL.md`。
+
+订阅下载单独指定了 DNS（UDP 223.5.5.5 + `ipv4_only`）：系统解析器在纯 IPv4 网络上可能只回
+AAAA，直连 dial 会失败并让内核启动直接 FATAL；provider 的健康检查默认关掉，延迟测试交给
+urltest，冷启动约 2s（开启健康检查时实测要 40s+）。
+
+## 截图
+
+| 仪表盘 | 连接 | 日志 |
+| --- | --- | --- |
+| ![dashboard](screenshots/ui-alpha16-dashboard.jpg) | ![conns](screenshots/ui-alpha16-conns.jpg) | ![logs](screenshots/ui-alpha16-logs.jpg) |
+
+| 核心 | 网络质量 | STUN |
+| --- | --- | --- |
+| ![core](screenshots/ui-settings-core.jpg) | ![quality](screenshots/ui-quality-result.jpg) | ![stun](screenshots/ui-stun-result.jpg) |
+
+更多截图见 `screenshots/`。
+
+## 已知限制
+
+- 仅 **arm64-v8a**，HarmonyOS API 26（DevEco 6.0）；
+- **分应用代理 / 自动重定向**：HarmonyOS 没有对应系统接口，设置只保存偏好；
+- **远程控制**：只保存服务器地址，未接远程协议；
+- **通知**：两个开关只保存偏好，未接系统通知；
+- **特权增强**：没有 ROOT / LSPosed，隐藏设置、接口重命名仅展示；
+- 内核为 sing-box `1.15.0-alpha.16-reF1nd.1`（预发布版），配置字段随上游变化，升级见 `docs/KERNEL.md`；
+- 订阅只在 **reF1nd 内核**下有效（上游没有 `providers`），换成官方内核后配置里要删掉 `providers`。
+
+## 目录
+
+```
+harmony/Demo/          HarmonyOS 工程（ArkTS + NAPI）
+tools/ohosbridge/      Go 侧 C 接口（SBStart/SBStop/SBStats/SBVersion）
+tools/update-core.ps1  下载/打补丁/编译 sing-box 内核并重建 HAP
+screenshots/           界面截图
+docs/                  构建、签名、内核说明
+```
+
+## 构建
+
+环境：
+
+- DevEco Studio 6.0（HarmonyOS SDK API 26）；
+- Go 1.26（仅编译内核时需要）；
+- OpenHarmony NDK（`clang` + sysroot，编译内核时需要）。
+
+步骤：
+
+1. 生成内核静态库（或使用 Release 里附带的 `libsbbridge.a`）：
+
+   ```powershell
+   powershell -File tools/update-core.ps1 -Version 1.15.0-alpha.16-reF1nd.1 -Repo reF1nd/sing-box -SkipHap
+   ```
+
+2. 用 DevEco Studio 打开 `harmony/Demo`，配置签名（见下）；
+3. 构建：
+
+   ```powershell
+   powershell -File harmony/Demo/build.ps1 -DevEco "C:\Program Files\Huawei\DevEco Studio"
+   ```
+
+   产物在 `harmony/Demo/entry/build/default/outputs/default/entry-default-signed.hap`。
+
+## 签名与安装（重要）
+
+Release 里的 `singbox-1.0.0-release.hap` 是**发布证书**签名，profile 不绑 UDID，
+但 HarmonyOS 只信任 AppGallery 分发的发布包——直接 `hdc install` 会报
+`9568322 signature verification failed due to not trusted app source`。
+发布包请用于 AGC 内部测试/上架，详见 [docs/SIGNING.md](docs/SIGNING.md)。
+
+想直接 `hdc install` 到手机，需要**调试签名**：
+
+1. 用 DevEco 打开项目，登录华为账号，连接手机，勾选自动签名后重新构建；
+2. 或用 AGC 调试证书 + 调试 Profile（profile 里绑定设备 UDID）重新签名。
+
+首次启动系统会弹「是否允许使用 VPN？」，必须点允许。
+
+## 内核与补丁
+
+内核 `1.15.0-alpha.16-reF1nd.1`（[reF1nd/sing-box](https://github.com/reF1nd/sing-box)，
+在上游 `1.15.0-alpha.16` 基础上加了订阅源 `providers` 等能力），并打了几个 HarmonyOS 必需的补丁：
+
+- `option/tun.go` + `protocol/tun/inbound.go`：把系统 VPN 扩展拿到的 tun fd 传进 sing-tun；
+- `route/network.go`：鸿蒙禁止 netlink，禁用网络监视器（否则日志每秒刷 `netlinkrib: permission denied`）；
+- gVisor `IsSocketFD`：VPN tun fd 不允许 `fstat`，按非 socket 处理；
+- `ohosbridge`：`SBStart/SBStop/SBStats/SBVersion` 等 C 接口；
+- `platform_openinterface_*.go`：上游与 reF1nd 的 `PlatformInterface` 签名不同
+  （`OpenInterface` 多一个参数、reF1nd 多了 `CreateAutoRedirectListener`），用 `ref1nd` 构建标签切换。
+
+换上游/换分支只要给脚本指定仓库：
+
+```powershell
+# 官方版
+powershell -File tools/update-core.ps1 -Version 1.15.0-alpha.16 -SkipHap
+# reF1nd 版（自动追加 ref1nd 构建标签）
+powershell -File tools/update-core.ps1 -Version 1.15.0-alpha.16-reF1nd.1 -Repo reF1nd/sing-box -SkipHap
+```
+
+细节见 `docs/KERNEL.md`。
+
+## License
+
+GPL-3.0。本项目链接/分发了 [sing-box](https://github.com/SagerNet/sing-box)（GPL-3.0），
+完整许可证见 [LICENSE](LICENSE)，版权声明见 [NOTICE](NOTICE)。

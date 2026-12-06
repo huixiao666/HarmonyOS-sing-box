@@ -1,0 +1,23 @@
+# build outputs
+**/build/
+**/.hvigor/
+**/.cxx/
+**/oh_modules/
+**/.idea/
+**/.sign/
+
+# native kernel archive (large, distribute via Release)
+harmony/Demo/entry/libs/arm64-v8a/*.a
+
+# signing material
+*.p12
+*.p7b
+*.cer
+*.csr
+*.keystore
+
+# local files
+local.properties
+*.log
+.DS_Store
+Thumbs.db

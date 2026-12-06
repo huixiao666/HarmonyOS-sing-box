@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sing-box for HarmonyOS 隐私政策</title>
+<style>
+  body { max-width: 760px; margin: 40px auto; padding: 0 20px; font: 16px/1.75 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; color: #222; }
+  h1 { font-size: 26px; } h2 { font-size: 19px; margin-top: 28px; }
+  code { background: #f2f2f5; padding: 1px 5px; border-radius: 4px; }
+  .muted { color: #777; font-size: 14px; }
+</style>
+</head>
+<body>
+<h1>sing-box for HarmonyOS 隐私政策</h1>
+<p class="muted">生效日期：2026-12-05</p>
+
+<p>本应用（包名 <code>com.singuedene.singbox</code>，以下简称“本应用”）是一个非官方的
+HarmonyOS 网络代理客户端。我们尽量不收集任何个人数据。</p>
+
+<h2>1. 我们收集什么</h2>
+<p>本应用<strong>不创建账号、不接入广告、不接入统计 SDK、不上传使用数据</strong>。</p>
+<p>以下数据只保存在你的设备本地：</p>
+<ul>
+  <li>代理配置、节点列表、订阅内容；</li>
+  <li>应用设置（<code>ui-settings.json</code>）；</li>
+  <li>内核日志、连接统计、流量统计、缓存文件；</li>
+  <li>崩溃报告（系统 FaultLogger 提供，仅本机查看）。</li>
+</ul>
+
+<h2>2. 网络与 VPN</h2>
+<ul>
+  <li>本应用通过 HarmonyOS 的 <code>VpnExtensionAbility</code> 建立本地 VPN，把系统流量交给本机 sing-box 内核处理；</li>
+  <li>代理流量会发送到<strong>你自行配置的代理服务器</strong>，本应用不运营、不记录这些服务器；</li>
+  <li>本应用不会把你的流量发送给开发者或任何第三方分析服务；</li>
+  <li>工具页的“网络质量/STUN”会向你填写的 URL/服务器发起请求，用于测速与 NAT 检测。</li>
+</ul>
+
+<h2>3. 权限</h2>
+<ul>
+  <li><code>ohos.permission.INTERNET</code>：建立代理连接、访问你配置的服务器；</li>
+  <li><code>ohos.permission.GET_NETWORK_INFO</code>：读取网络状态；</li>
+  <li>VPN 扩展权限：由系统在首次启动时弹窗询问，用于接管系统流量。</li>
+</ul>
+
+<h2>4. 第三方链接</h2>
+<p>设置页的“文档 / 源代码 / 赞助”会用系统浏览器打开外部网站，这些网站受其各自的隐私政策约束。</p>
+
+<h2>5. 数据删除</h2>
+<p>卸载应用会删除应用沙箱内的配置、日志与缓存。你也可以在“核心 → 工作目录 → 销毁”中清理内核数据。</p>
+
+<h2>6. 儿童</h2>
+<p>本应用不面向儿童，也不主动收集儿童信息。</p>
+
+<h2>7. 变更</h2>
+<p>隐私政策更新会随应用版本发布，并在项目仓库中保留记录。</p>
+
+<h2>8. 联系</h2>
+<p>如有问题，请在项目仓库提交 Issue。</p>
+</body>
+</html>

@@ -1,0 +1,6400 @@
+import { common, Want } from '@kit.AbilityKit';
+import { bundleManager } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { KeyboardAvoidMode } from '@kit.ArkUI';
+import nativeProbe from 'libentry.so';
+import { http, vpnExtension, connection, statistics, socket } from '@kit.NetworkKit';
+import { fileIo as fs, picker } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
+import { hidebug } from '@kit.PerformanceAnalysisKit';
+import { FaultLogger } from '@kit.PerformanceAnalysisKit';
+import { ClashApi, ProxyEntry, toast } from '../common/ClashApi';
+import { prepareKernelConfig, trimKernelLogs, getKernelLogLevel, setKernelLogLevel,
+  buildVpnConfigFromActive } from '../common/KernelConfig';
+import { SubItem, loadSubscriptions, saveSubscriptions, buildSubscriptionConfig,
+  downloadSubscription, writeProviderFile, providerFilePath, fetchSubscriptionUsage, SubUsage,
+  formatBytes } from '../common/Subscriptions';
+
+// 语义色全部走资源（base 为浅色、dark 为深色），跟随系统深浅色自动切换
+const BG: ResourceColor = $r('app.color.bg');
+const CARD: ResourceColor = $r('app.color.card');
+const CARD_INNER: ResourceColor = $r('app.color.card_inner');
+const CARD_BTN: ResourceColor = $r('app.color.card_btn');
+const HAIRLINE: ResourceColor = $r('app.color.hairline');
+const TEXT: ResourceColor = $r('app.color.text');
+const TEXT_DIM: ResourceColor = $r('app.color.text_dim');
+const ACCENT: ResourceColor = $r('app.color.accent');
+
+interface StatsJson {
+  mem: number;
+  goroutines: number;
+}
+
+interface ConnItem {
+  id?: string;
+  chains?: string[];
+  upload?: number;
+  download?: number;
+  start?: string;
+  rule?: string;
+  rulePayload?: string;
+  metadata?: ConnMeta;
+}
+
+interface ConnMeta {
+  host?: string;
+  destinationIP?: string;
+  destinationPort?: string;
+  sourceIP?: string;
+  sourcePort?: string;
+  network?: string;
+  type?: string;
+  processPath?: string;
+}
+
+interface ConnDetail {
+  id: string;
+  host: string;
+  chain: string;
+  upload: number;
+  download: number;
+  network: string;
+  type: string;
+  sourceIP: string;
+  sourcePort: string;
+  destIP: string;
+  destPort: string;
+  rule: string;
+  rulePayload: string;
+  start: string;
+  processPath: string;
+}
+
+interface NodeServer {
+  name: string;
+  addr: string;
+}
+
+interface UiSettings {
+  notifications: boolean;
+  notifySpeed: boolean;
+  deprecatedWarn: boolean;
+  allowBypass: boolean;
+  memLimit: boolean;
+  powerReport: boolean;
+  updateSource: string;
+  updateChannel: string;
+  ghToken: string;
+  autoCheckUpdate: boolean;
+  autoRedirect: boolean;
+  perAppProxy: boolean;
+  hideVpn: boolean;
+  renameIfaces: boolean;
+  remoteJson: string;
+  activeConfig?: string;
+}
+
+interface TrafficRow {
+  label: string;
+  up: number;
+  down: number;
+  count: number;
+}
+
+interface MemProc {
+  name: string;
+  pid: number;
+  rssKb: number;
+}
+
+interface RemoteServer {
+  name: string;
+  address: string;
+  token: string;
+}
+
+interface ConnResp {
+  uploadTotal: number;
+  downloadTotal: number;
+  connections: ConnItem[];
+  memory?: number;
+  goroutines?: number;
+  pssKb?: number;
+  rssKb?: number;
+  tunnels?: string[];
+}
+
+@Entry
+@Component
+struct Index {
+  @State tab: number = 0;
+  @State running: boolean = false;
+  @State starting: boolean = false;
+  @State statusText: string = '未启动';
+  @State configName: string = 'config.json';
+  @State configs: string[] = [];
+  @State activeConfig: string = 'config.json';
+  @State editingFile: string = 'config.json';
+  @State showConfigList: boolean = false;
+  @State showDashSettings: boolean = false;
+  @State showCreateDialog: boolean = false;
+  @State showQuality: boolean = false;
+  @State qualityText: string = '未测试';
+  @State qualityRunning: boolean = false;
+  @State newConfigName: string = '';
+  // ---------------- 订阅 ----------------
+  @State subs: SubItem[] = [];
+  @State showSubDialog: boolean = false;
+  @State subUrl: string = '';
+  @State subName: string = '';
+  @State subError: string = '';
+  @State subBusy: boolean = false;
+  @State subUsage: string[] = [];
+  @State subUsageLoaded: boolean = false;
+  @State createError: string = '';
+  @State showUpload: boolean = true;
+  @State showDownload: boolean = true;
+  @State showDebug: boolean = true;
+  @State showConn: boolean = true;
+  @State showMode: boolean = true;
+  @State pendingDelete: string = '';
+  @State mode: string = 'rule';
+  @State upSpeed: number = 0;
+  @State downSpeed: number = 0;
+  @State upTotal: number = 0;
+  @State downTotal: number = 0;
+  @State proxyUp: number = 0;
+  @State proxyDown: number = 0;
+  @State logUpdatedAt: string = '';
+  @State memMB: number = 0;
+  @State kernelPssMB: number = 0;
+  @State heapMB: number = 0;
+  @State goroutines: number = 0;
+  @State sysTotalMB: number = 0;
+  @State sysUsedMB: number = 0;
+  @State sysFreeMB: number = 0;
+  @State sysAvailMB: number = 0;
+  @State sysCachedMB: number = 0;
+  @State swapTotalMB: number = 0;
+  @State swapFreeMB: number = 0;
+  @State appRssMB: number = 0;
+  @State appPssMB: number = 0;
+  @State memUpdatedAt: string = '';
+  @State memTopProcs: MemProc[] = [];
+  @State memTopLoading: boolean = false;
+  @State memTotalKb: number = 0;
+  @State memFreeKb: number = 0;
+  @State memAvailKb: number = 0;
+  @State memCachedKb: number = 0;
+  @State memSwapTotalKb: number = 0;
+  @State memSwapFreeKb: number = 0;
+  @State selfPssKb: number = 0;
+  @State showTraffic: boolean = false;
+  @State trafficMode: number = 1;
+  @State trafficRows: TrafficRow[] = [];
+  @State memScanned: number = 0;
+  @State memReadable: number = 0;
+  @State showMemDetail: boolean = false;
+  @State subPage: string = '';
+  @State crashText: string = '';
+  @State crashLoading: boolean = false;
+  @State memLimit: boolean = false;
+  @State powerReport: boolean = false;
+  @State qUrl: string = 'http://www.gstatic.com/generate_204';
+  @State qSerial: boolean = true;
+  @State qHttp3: boolean = false;
+  @State qMax: number = 30;
+  @State qResult: string = '';
+  @State qRunning: boolean = false;
+  @State stunServer: string = 'stun.voipgate.com:3478';
+  @State stunText: string = '';
+  @State stunRunning: boolean = false;
+  @State notifications: boolean = true;
+  @State notifySpeed: boolean = true;
+  @State deprecatedWarn: boolean = false;
+  @State allowBypass: boolean = true;
+  @State cacheText: string = '—';
+  @State dataText: string = '—';
+  @State appVersion: string = '';
+  @State coreVersion: string = '1.15.0-alpha.12';
+  @State updateSource: string = '应用市场';
+  @State updateChannel: string = 'Beta';
+  @State ghToken: string = '';
+  @State autoCheckUpdate: boolean = false;
+  @State autoRedirect: boolean = false;
+  @State perAppProxy: boolean = false;
+  @State hideVpn: boolean = false;
+  @State renameIfaces: boolean = false;
+  @State privilegeText: string = '';
+  @State remoteServers: RemoteServer[] = [];
+  @State showRemoteDialog: boolean = false;
+  @State remoteNameDraft: string = '';
+  @State remoteAddrDraft: string = '';
+  @State remoteTokenDraft: string = '';
+  @State showTokenDialog: boolean = false;
+  @State tokenDraft: string = '';
+  @State conns: ConnDetail[] = [];
+  @State inboundCount: number = 0;
+  @State outboundCount: number = 0;
+  @State upHistory: number[] = [];
+  @State downHistory: number[] = [];
+  @State logText: string = '服务未启动';
+  @State apiBase: string = 'http://127.0.0.1:9090';
+  @State groups: ProxyEntry[] = [];
+  @State nodes: ProxyEntry[] = [];
+  @State testingDelay: boolean = false;
+  @State testingNode: string = '';
+  @State nodeSelectMode: boolean = false;
+  @State selectedNodes: string[] = [];
+  @State pickerGroup: string = '';
+  @State pickerItems: string[] = [];
+  @State showPicker: boolean = false;
+  @State showGroups: boolean = false;
+  @State pickedGroup: string = '';
+  @State connList: ConnDetail[] = [];
+  @State showConns: boolean = false;
+  @State showConnDetail: boolean = false;
+  @State connUpdatedAt: string = '';
+  @State tunUpTotal: number = 0;
+  @State tunDownTotal: number = 0;
+  @State connDetail: ConnDetail = {
+    id: '', host: '', chain: '', upload: 0, download: 0, network: '', type: '',
+    sourceIP: '', sourcePort: '', destIP: '', destPort: '', rule: '', rulePayload: '',
+    start: '', processPath: ''
+  };
+  @State showEditor: boolean = false;
+  @State editorText: string = '';
+  @State showConfigPanel: boolean = false;
+  @State showService: boolean = false;
+  @State vpnOn: boolean = false;
+  @State serviceMsg: string = '未启用';
+  @State statsRaw: string = '';
+  @State logLevel: number = 0;
+  @State logLines: string[] = [];
+  @State logTotal: number = 0;
+  @State logFollow: boolean = true;
+  @State logPaused: boolean = false;
+  @State logQuery: string = '';
+  @State searchActive: boolean = false;
+  @State showLogMenu: boolean = false;
+  @State showLogLevel: boolean = false;
+  @State showKernelLevel: boolean = false;
+  @State kernelLogLevel: string = 'info';
+
+  private api: ClashApi = new ClashApi('http://127.0.0.1:9090');
+  private nodeServers: NodeServer[] = [];
+  private timerId: number = -1;
+  private lastUp: number = 0;
+  private lastSampleMs: number = 0;
+  private tickCount: number = 0;
+  private lastDown: number = 0;
+  private statsInFlight: boolean = false;
+  private apiFailCount: number = 0;
+  private nextStatsAt: number = 0;
+  private logScroller: Scroller = new Scroller();
+  private allLogLines: string[] = [];
+  private lastLogRaw: string = '';
+  private vpnLogOffset: number = 0;
+  private vpnFailNotified: boolean = false;
+  private lastDownloadRate: number = 0;
+  // 系统网卡流量（与状态栏右上角的速率同源）
+  private ifaceName: string = '';
+  private ifaceRefreshAt: number = 0;
+  private lastIfaceRx: number = -1;
+  private lastIfaceTx: number = -1;
+  private lastIfaceMs: number = 0;
+  private ifaceBaseRx: number = -1;
+  private ifaceBaseTx: number = -1;
+  private ifaceHistMs: number[] = [];
+  private ifaceHistRx: number[] = [];
+  private ifaceHistTx: number[] = [];
+  private ifaceInFlight: boolean = false;
+  private memAsyncInFlight: boolean = false;
+  private nextMemAt: number = 0;
+  private ifaceStatsReady: boolean = false;
+  private lastProxyUp: number = -1;
+  private lastProxyDown: number = -1;
+  private lastProxyMs: number = 0;
+
+  aboutToDisappear(): void {
+    if (this.timerId >= 0) {
+      clearInterval(this.timerId);
+    }
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.BottomEnd }) {
+      Column() {
+        if (this.tab === 0) {
+          this.Dashboard()
+        } else if (this.tab === 1) {
+          this.LogsPage()
+        } else if (this.tab === 2) {
+          this.ToolsPage()
+        } else {
+          this.SettingsPage()
+        }
+
+        if (this.running || this.vpnOn || this.starting) {
+          this.StatusBar()
+        }
+
+        this.TabBar()
+      }
+      .width('100%')
+      .height('100%')
+      .backgroundColor(BG)
+
+      if (!this.running && !this.vpnOn && !this.starting && this.tab === 0) {
+        Button() {
+          Image($r('app.media.ic_play')).width(26).height(26)
+        }
+        .width(64)
+        .height(64)
+        .borderRadius(21)
+        .linearGradient({
+          angle: 150,
+          colors: [[$r('app.color.fab_top'), 0.0], [$r('app.color.fab_bottom'), 1.0]]
+        })
+        .shadow({ radius: 18, color: $r('app.color.fab_shadow'), offsetX: 0, offsetY: 6 })
+        .stateStyles({
+          pressed: {
+            .opacity(0.85)
+          }
+        })
+        .margin({ right: 20, bottom: 100 })
+        .onClick(() => {
+          this.startKernel();
+        })
+      }
+
+      if (this.showPicker) {
+        this.Picker()
+      }
+      if (this.showEditor) {
+        this.Editor()
+      }
+      if (this.showConns) {
+        this.Conns()
+      }
+      if (this.showTraffic) {
+        this.TrafficPanel()
+      }
+      if (this.showConnDetail) {
+        this.ConnDetailPanel()
+      }
+      if (this.showMemDetail) {
+        this.MemoryDetail()
+      }
+      if (this.subPage !== '') {
+        this.SubPage()
+      }
+      if (this.showTokenDialog) {
+        this.TokenDialog()
+      }
+      if (this.showRemoteDialog) {
+        this.RemoteDialog()
+      }
+      if (this.showService) {
+        this.Service()
+      }
+      if (this.showConfigPanel) {
+        this.ConfigMenu()
+      }
+      if (this.showDashSettings) {
+        this.DashSettings()
+      }
+      if (this.showLogMenu) {
+        this.LogMenu()
+      }
+      if (this.showLogLevel) {
+        this.LogLevelPanel()
+      }
+      if (this.showKernelLevel) {
+        this.KernelLevelPanel()
+      }
+      if (this.showGroups) {
+        this.GroupPanel()
+      }
+      if (this.showQuality) {
+        this.Quality()
+      }
+      if (this.showCreateDialog) {
+        this.CreateConfig()
+      }
+      if (this.showSubDialog) {
+        this.SubDialog()
+      }
+      if (this.showConfigList) {
+        this.ConfigList()
+      }
+      if (this.pendingDelete !== '') {
+        this.DeleteConfirm()
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .onAppear(() => {
+      try {
+        this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
+      } catch (e) {
+        // 旧版本 SDK 没有该接口时忽略
+      }
+      this.refreshState();
+      this.refreshConfigs();
+      this.loadNodeServers();
+      this.loadUiSettings();
+      this.loadDash();
+      this.kernelLogLevel = getKernelLogLevel(this.ctxDir());
+      this.loadLog();
+      this.timerId = setInterval(() => {
+        this.tick();
+      }, 500);
+    })
+  }
+
+  @Builder
+  Icon(img: Resource, size: number, opacity: number) {
+    Image(img)
+      .width(size)
+      .height(size)
+      .objectFit(ImageFit.Contain)
+      .opacity(opacity)
+  }
+
+  // ---------------- 配置卡片 ----------------
+  @Builder
+  ConfigCard() {
+    Column({ space: 14 }) {
+      Row({ space: 10 }) {
+        this.Icon($r('app.media.ic_config_a'), 22, 1)
+        Text('配置')
+          .fontSize(17)
+          .fontColor(TEXT)
+        Blank()
+        Text('＋')
+          .fontSize(22)
+          .fontColor(TEXT)
+          .width(44)
+          .height(44)
+          .textAlign(TextAlign.Center)
+          .borderRadius(14)
+          .backgroundColor(CARD_BTN)
+          .onClick(() => {
+            this.showConfigMenu();
+          })
+      }
+      .width('100%')
+
+      Row({ space: 10 }) {
+        this.Icon($r('app.media.ic_doc'), 17, 0.6)
+        Text(this.activeConfig.replace('.json', '')).fontSize(16).fontColor(TEXT)
+        Blank()
+        Text(this.configs.length + ' 个').fontSize(12).fontColor(TEXT_DIM).margin({ right: 8 })
+        Column({ space: 1 }) {
+          Image($r('app.media.ic_chevron')).width(11).height(11).rotate({ angle: -90 }).opacity(0.45)
+          Image($r('app.media.ic_chevron')).width(11).height(11).rotate({ angle: 90 }).opacity(0.45)
+        }
+        .height(22)
+        .justifyContent(FlexAlign.Center)
+      }
+      .width('100%')
+      .height(54)
+      .padding({ left: 16, right: 16 })
+      .borderRadius(14)
+      .backgroundColor(CARD_INNER)
+      .onClick(() => {
+        this.openConfigList();
+      })
+
+      Row({ space: 8 }) {
+        this.Icon($r('app.media.ic_doc'), 15, 0.5)
+        Text('本地').fontSize(13).fontColor(TEXT_DIM)
+        Blank()
+      }
+      .width('100%')
+
+      Row({ space: 12 }) {
+        Row() {
+          this.Icon($r('app.media.ic_edit'), 19, 0.9)
+        }
+        .width(46)
+        .height(46)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(14)
+        .backgroundColor(CARD_BTN)
+        .onClick(() => {
+          this.openEditor();
+        })
+
+        Row() {
+          this.Icon($r('app.media.ic_share'), 19, 0.9)
+        }
+        .width(46)
+        .height(46)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(14)
+        .backgroundColor(CARD_BTN)
+        .onClick(() => {
+          this.shareConfig();
+        })
+        Blank()
+      }
+      .width('100%')
+    }
+    .padding(16)
+    .backgroundColor(CARD)
+    .borderRadius(20)
+  }
+
+  // ---------------- 仪表 ----------------
+  @Builder
+  Dashboard() {
+    Column() {
+      Row() {
+        Text('仪表')
+          .fontSize(30)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(TEXT)
+        Blank()
+        Text('⋮')
+          .fontSize(24)
+          .fontColor(TEXT_DIM)
+          .padding(8)
+          .onClick(() => {
+            this.showDashSettings = true;
+          })
+      }
+      .width('100%')
+      .padding({ left: 24, right: 24, top: 18, bottom: 12 })
+
+      Scroll() {
+        Column({ space: 14 }) {
+          if (!this.running && !this.vpnOn) {
+            this.ConfigCard()
+          }
+          if (this.running || this.vpnOn) {
+            if (this.showUpload || this.showDownload) {
+              Row({ space: 12 }) {
+                if (this.showUpload) {
+                  this.StatCard('上传', true)
+                }
+                if (this.showDownload) {
+                  this.StatCard('下载', false)
+                }
+              }
+              .width('100%')
+            }
+
+            if (this.showDebug || this.showConn) {
+              Row({ space: 12 }) {
+                if (this.showDebug) {
+                  Column({ space: 12 }) {
+                    Row({ space: 8 }) {
+                      this.Icon($r('app.media.ic_debug_a'), 17, 1)
+                      Text('调试').fontSize(15).fontColor(TEXT)
+                    }
+                    this.KvRow('内存')
+                    this.KvRow('堆')
+                    this.KvRow('协程')
+                    Text(this.sysSummary())
+                      .fontSize(10)
+                      .fontColor(TEXT_DIM)
+                  }
+                  .layoutWeight(1)
+                  .padding(16)
+                  .backgroundColor(CARD)
+                  .borderRadius(20)
+                  .alignItems(HorizontalAlign.Start)
+                  .onClick(() => {
+                    this.showMemDetail = true;
+                  })
+                }
+                if (this.showConn) {
+                  Column({ space: 12 }) {
+                    Row({ space: 8 }) {
+                      this.Icon($r('app.media.ic_link_a'), 17, 1)
+                      Text('连接').fontSize(15).fontColor(TEXT)
+                    }
+                    this.KvRow('入站')
+                    this.KvRow('出站')
+                    this.KvRow('隧道')
+                    this.KvRow('内核')
+                  }
+                  .layoutWeight(1)
+                  .padding(16)
+                  .backgroundColor(CARD)
+                  .borderRadius(20)
+                  .alignItems(HorizontalAlign.Start)
+                  .onClick(() => {
+                    this.openConns();
+                  })
+                }
+              }
+              .width('100%')
+            }
+
+            if (this.showMode) {
+              this.ModeCard()
+            }
+
+            this.ConfigCard()
+          }
+          Blank().height(140)
+        }
+        .padding({ left: 20, right: 20 })
+      }
+      .layoutWeight(1)
+      .align(Alignment.Top)
+      .scrollBar(BarState.Off)
+    }
+    .width('100%')
+    .layoutWeight(1)
+  }
+
+  @Builder
+  StatCard(title: string, isUp: boolean) {
+    Column({ space: 6 }) {
+      Row({ space: 8 }) {
+        this.Icon(isUp ? $r('app.media.ic_upload_a') : $r('app.media.ic_download_a'), 16, 1)
+        Text(title).fontSize(15).fontColor(TEXT)
+        Blank()
+        Text('系统').fontSize(10).fontColor(TEXT_DIM)
+      }
+      .width('100%')
+
+      Text(this.formatSpeed(isUp ? this.upSpeed : this.downSpeed))
+        .fontSize(23)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(TEXT)
+        .width('100%')
+      Text(this.formatSize(isUp ? this.upTotal : this.downTotal))
+        .fontSize(12)
+        .fontColor(TEXT_DIM)
+        .width('100%')
+
+      Row({ space: 1 }) {
+        ForEach(isUp ? this.upHistory : this.downHistory, (v: number, i: number) => {
+          Column()
+            .layoutWeight(1)
+            .height(this.barHeight(v))
+            .borderRadius(1)
+            .backgroundColor(ACCENT)
+        }, (v: number, i: number) => i + '_' + v)
+      }
+      .width('100%')
+      .height(40)
+      .alignItems(VerticalAlign.Bottom)
+      .clip(true)
+      .margin({ top: 8 })
+    }
+    .layoutWeight(1)
+    .padding(16)
+    .backgroundColor(CARD)
+    .borderRadius(20)
+    .alignItems(HorizontalAlign.Start)
+    .onClick(() => {
+      this.openTraffic(isUp);
+    })
+  }
+
+  @Builder
+  KvRow(k: string) {
+    Row() {
+      Text(k).fontSize(14).fontColor(TEXT_DIM)
+      Blank()
+      Text(this.kvValue(k)).fontSize(14).fontColor(TEXT)
+    }
+    .width('100%')
+  }
+
+  /** 值在 @Builder 内部现算，才能跟着 @State 刷新（传值参数不会触发重绘） */
+  private kvValue(k: string): string {
+    if (k === '内存') {
+      const total: number = this.totalRssMB();
+      return total > 0 ? total + ' MB' : '—';
+    }
+    if (k === '堆') {
+      return this.heapMB > 0 ? this.heapMB + ' MB' : '—';
+    }
+    if (k === '协程') {
+      return this.goroutineText();
+    }
+    if (k === '入站') {
+      return this.inboundCount + '';
+    }
+    if (k === '隧道') {
+      return this.vpnOn ? '1' : '0';
+    }
+    if (k === '内核') {
+      return '↑' + this.shortSpeed(this.proxyUp) + ' ↓' + this.shortSpeed(this.proxyDown);
+    }
+    return this.outboundCount + '';
+  }
+
+  /** 卡片里用的紧凑速率：1.2K / 340B / 4.5M */
+  private shortSpeed(v: number): string {
+    if (v < 1024) {
+      return Math.round(v) + 'B';
+    }
+    if (v < 1048576) {
+      return (v / 1024).toFixed(v < 10240 ? 1 : 0) + 'K';
+    }
+    return (v / 1048576).toFixed(1) + 'M';
+  }
+
+  @Builder
+  ModeItem(label: string, value: string) {
+    Row({ space: 4 }) {
+      if (this.mode === value) {
+        Text('✓').fontSize(13).fontColor(TEXT)
+      }
+      Text(label)
+        .fontSize(14)
+        .fontColor(this.mode === value ? TEXT : TEXT_DIM)
+    }
+    .layoutWeight(1)
+    .height(40)
+    .justifyContent(FlexAlign.Center)
+    .borderRadius(12)
+    .backgroundColor(this.mode === value ? $r('app.color.switch_off') : Color.Transparent)
+    .onClick(() => {
+      this.setMode(value);
+    })
+  }
+
+  // ---------------- 日志 ----------------
+  @Builder
+  LogsPage() {
+    Column() {
+      Row({ space: 6 }) {
+        Text('日志')
+          .fontSize(30)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(TEXT)
+        Blank()
+
+        Text(this.logPaused ? '启动日志' : '停止日志')
+          .fontSize(12)
+          .fontColor(TEXT)
+          .height(32)
+          .padding({ left: 10, right: 10 })
+          .borderRadius(11)
+          .backgroundColor(CARD_BTN)
+          .textAlign(TextAlign.Center)
+          .onClick(() => {
+            this.toggleLogPause();
+          })
+
+        Row() {
+          this.Icon($r('app.media.ic_search'), 16, 0.9)
+        }
+        .width(34)
+        .height(32)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(11)
+        .backgroundColor(this.searchActive ? $r('app.color.accent_soft') : CARD_BTN)
+        .onClick(() => {
+          this.searchActive = !this.searchActive;
+          if (!this.searchActive) {
+            this.logQuery = '';
+            this.rebuildLogLines();
+          }
+        })
+
+        Text('⋮')
+          .fontSize(22)
+          .fontColor(TEXT)
+          .width(32)
+          .height(32)
+          .textAlign(TextAlign.Center)
+          .onClick(() => {
+            this.showLogMenu = true;
+          })
+      }
+      .width('100%')
+      .padding({ left: 24, right: 20, top: 18, bottom: 10 })
+
+      if (this.searchActive) {
+        Column() {
+          Row({ space: 8 }) {
+            this.Icon($r('app.media.ic_search'), 15, 0.5)
+            TextInput({ text: this.logQuery, placeholder: '搜索日志内容' })
+              .layoutWeight(1)
+              .height(40)
+              .fontSize(13)
+              .fontColor(TEXT)
+              .placeholderColor(TEXT_DIM)
+              .caretColor(ACCENT)
+              .backgroundColor(Color.Transparent)
+              .onChange((v: string) => {
+                this.logQuery = v;
+                this.rebuildLogLines();
+              })
+            if (this.logQuery.length > 0) {
+              Text('×')
+                .fontSize(18)
+                .fontColor(TEXT_DIM)
+                .padding({ left: 4, right: 4 })
+                .onClick(() => {
+                  this.logQuery = '';
+                  this.rebuildLogLines();
+                })
+            }
+          }
+          .width('100%')
+          .height(44)
+          .padding({ left: 12, right: 12 })
+          .backgroundColor(CARD_INNER)
+          .borderRadius(12)
+        }
+        .width('100%')
+        .padding({ left: 20, right: 20, bottom: 8 })
+      }
+
+      Row() {
+        Text(this.logTotal > 0 ? (this.logLines.length + ' / ' + this.logTotal + ' 行') : '暂无日志')
+          .fontSize(11)
+          .fontColor(TEXT_DIM)
+        if (this.logLevel > 0) {
+          Text(this.logLevelLabel())
+            .fontSize(11)
+            .fontColor(ACCENT)
+            .margin({ left: 8 })
+        }
+        if (this.logPaused) {
+          Text('已暂停')
+            .fontSize(11)
+            .fontColor(TEXT_DIM)
+            .margin({ left: 8 })
+        } else {
+          Text('●')
+            .fontSize(7)
+            .fontColor($r('app.color.delay_good'))
+            .margin({ left: 8 })
+          Text('更新 ' + (this.logUpdatedAt.length > 0 ? this.logUpdatedAt : '—'))
+            .fontSize(11)
+            .fontColor(TEXT_DIM)
+            .margin({ left: 4 })
+        }
+        Blank()
+        Text(this.logFollow ? '↓ 跟随' : '不跟随')
+          .fontSize(11)
+          .fontColor(this.logFollow ? ACCENT : TEXT_DIM)
+          .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+          .onClick(() => {
+            this.logFollow = !this.logFollow;
+            if (this.logFollow) {
+              this.scrollLogToEnd();
+            }
+          })
+      }
+      .width('100%')
+      .padding({ left: 24, right: 24, bottom: 6 })
+
+      if (this.logLines.length === 0) {
+        Column({ space: 10 }) {
+          this.Icon($r('app.media.ic_logs'), 34, 0.25)
+          Text(this.logTotal === 0
+            ? ((this.running || this.vpnOn) ? '已启动，等待连接事件…' : '服务未启动，暂无日志')
+            : '没有匹配的日志')
+            .fontSize(13)
+            .fontColor(TEXT_DIM)
+          if ((this.running || this.vpnOn) && this.logTotal === 0) {
+            Text('日志只记录连接 / DNS 事件，同一条连接持续传输不会重复刷行')
+              .fontSize(11)
+              .fontColor(TEXT_DIM)
+              .textAlign(TextAlign.Center)
+              .padding({ left: 40, right: 40 })
+          }
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .justifyContent(FlexAlign.Center)
+      } else {
+        Scroll(this.logScroller) {
+          Column({ space: 1 }) {
+            ForEach(this.logLines, (line: string, idx: number) => {
+              Text(line)
+                .fontSize(11)
+                .lineHeight(16)
+                .fontColor(this.logColor(line))
+                .width('100%')
+            }, (line: string, idx: number) => idx + '|' + line)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+          .padding({ left: 20, right: 20, bottom: 40 })
+        }
+        .layoutWeight(1)
+        .align(Alignment.Top)
+        .scrollBar(BarState.Off)
+      }
+    }
+    .width('100%')
+    .layoutWeight(1)
+  }
+
+  @Builder
+  LogMenu() {
+    Column() {
+      Column({ space: 0 }) {
+        Text('日志')
+          .fontSize(17)
+          .fontColor(TEXT)
+          .padding({ top: 18, bottom: 14 })
+
+        Row({ space: 14 }) {
+          this.Icon($r('app.media.ic_filter_a'), 19, 1)
+          Text('显示级别').fontSize(16).fontColor(TEXT)
+          Blank()
+          Text(this.logLevelLabel()).fontSize(13).fontColor(TEXT_DIM)
+          this.Icon($r('app.media.ic_chevron'), 14, 0.35)
+        }
+        .width('100%')
+        .height(56)
+        .padding({ left: 16, right: 16 })
+        .borderRadius(14)
+        .backgroundColor(CARD_INNER)
+        .onClick(() => {
+          this.showLogMenu = false;
+          this.showLogLevel = true;
+        })
+
+        Row({ space: 14 }) {
+          this.Icon($r('app.media.ic_code_a'), 19, 1)
+          Text('内核级别').fontSize(16).fontColor(TEXT)
+          Blank()
+          Text(this.kernelLogLevel).fontSize(13).fontColor(TEXT_DIM)
+          this.Icon($r('app.media.ic_chevron'), 14, 0.35)
+        }
+        .width('100%')
+        .height(56)
+        .padding({ left: 16, right: 16 })
+        .borderRadius(14)
+        .backgroundColor(CARD_INNER)
+        .margin({ top: 8 })
+        .onClick(() => {
+          this.showLogMenu = false;
+          this.showKernelLevel = true;
+        })
+
+        Row({ space: 14 }) {
+          this.Icon($r('app.media.ic_download_a'), 19, 1)
+          Text('保存').fontSize(16).fontColor(TEXT)
+          Blank()
+          Text(this.logLines.length + ' 行').fontSize(13).fontColor(TEXT_DIM)
+        }
+        .width('100%')
+        .height(56)
+        .padding({ left: 16, right: 16 })
+        .borderRadius(14)
+        .backgroundColor(CARD_INNER)
+        .margin({ top: 8 })
+        .onClick(() => {
+          this.showLogMenu = false;
+          this.saveLog();
+        })
+
+        Row({ space: 14 }) {
+          this.Icon($r('app.media.ic_trash_a'), 19, 1)
+          Text('删除').fontSize(16).fontColor($r('app.color.danger'))
+          Blank()
+        }
+        .width('100%')
+        .height(56)
+        .padding({ left: 16, right: 16 })
+        .borderRadius(14)
+        .backgroundColor(CARD_INNER)
+        .margin({ top: 8 })
+        .onClick(() => {
+          this.showLogMenu = false;
+          this.deleteLogs();
+        })
+
+        Button('取消')
+          .width('100%')
+          .height(46)
+          .margin({ top: 14 })
+          .backgroundColor(CARD_BTN)
+          .fontColor(TEXT)
+          .onClick(() => {
+            this.showLogMenu = false;
+          })
+      }
+      .width('92%')
+      .padding({ left: 16, right: 16, bottom: 16 })
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
+
+  @Builder
+  LogLevelPanel() {
+    Column() {
+      Column({ space: 8 }) {
+        Row() {
+          Text('显示级别').fontSize(17).fontColor(TEXT)
+          Blank()
+          Text('关闭').fontSize(14).fontColor(TEXT_DIM).onClick(() => {
+            this.showLogLevel = false;
+          })
+        }
+        .width('100%')
+        .padding({ bottom: 4 })
+
+        Text('只过滤界面显示，不改内核写入级别；内核级别在 ⋮ → 内核级别 里设置')
+          .fontSize(11)
+          .fontColor(TEXT_DIM)
+          .width('100%')
+
+        ForEach(this.logLevelOptions(), (label: string, idx: number) => {
+          Row() {
+            Text(label).fontSize(15).fontColor(TEXT)
+            Blank()
+            if (this.logLevel === idx) {
+              Text('✓').fontSize(15).fontColor(ACCENT)
+            }
+          }
+          .width('100%')
+          .height(48)
+          .padding({ left: 14, right: 14 })
+          .borderRadius(12)
+          .backgroundColor(this.logLevel === idx ? $r('app.color.selected_bg') : CARD_INNER)
+          .onClick(() => {
+            this.logLevel = idx;
+            this.showLogLevel = false;
+            this.rebuildLogLines();
+          })
+        }, (label: string, idx: number) => idx + label)
+
+        Button('取消')
+          .width('100%')
+          .height(44)
+          .margin({ top: 8 })
+          .backgroundColor(CARD_BTN)
+          .fontColor(TEXT)
+          .onClick(() => {
+            this.showLogLevel = false;
+          })
+      }
+      .width('92%')
+      .padding(16)
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
+
+  @Builder
+  KernelLevelPanel() {
+    Column() {
+      Column({ space: 8 }) {
+        Row() {
+          Text('内核级别').fontSize(17).fontColor(TEXT)
+          Blank()
+          Text('关闭').fontSize(14).fontColor(TEXT_DIM).onClick(() => {
+            this.showKernelLevel = false;
+          })
+        }
+        .width('100%')
+        .padding({ bottom: 4 })
+
+        Text('写入内核日志的级别（更改后需重启服务生效）。trace/debug 会明显增大日志文件')
+          .fontSize(11)
+          .fontColor(TEXT_DIM)
+          .width('100%')
+
+        ForEach(this.kernelLevelValues(), (level: string, idx: number) => {
+          Row({ space: 10 }) {
+            Column({ space: 2 }) {
+              Text(this.kernelLevelName(level)).fontSize(15).fontColor(TEXT)
+              Text(level).fontSize(11).fontColor(TEXT_DIM)
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+            if (this.kernelLogLevel === level) {
+              Text('✓').fontSize(15).fontColor(ACCENT)
+            }
+          }
+          .width('100%')
+          .height(54)
+          .padding({ left: 14, right: 14 })
+          .borderRadius(12)
+          .backgroundColor(this.kernelLogLevel === level ? $r('app.color.selected_bg') : CARD_INNER)
+          .onClick(() => {
+            this.applyKernelLevel(level);
+          })
+        }, (level: string, idx: number) => level)
+
+        Button('取消')
+          .width('100%')
+          .height(44)
+          .margin({ top: 8 })
+          .backgroundColor(CARD_BTN)
+          .fontColor(TEXT)
+          .onClick(() => {
+            this.showKernelLevel = false;
+          })
+      }
+      .width('92%')
+      .padding(16)
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
+
+  private kernelLevelValues(): string[] {
+    return ['trace', 'debug', 'info', 'warn', 'error'];
+  }
+
+  private kernelLevelName(level: string): string {
+    if (level === 'trace') {
+      return '详细';
+    }
+    if (level === 'debug') {
+      return '调试';
+    }
+    if (level === 'info') {
+      return '信息';
+    }
+    if (level === 'warn') {
+      return '警告';
+    }
+    return '错误';
+  }
+
+  private applyKernelLevel(level: string): void {
+    this.kernelLogLevel = level;
+    this.showKernelLevel = false;
+    try {
+      setKernelLogLevel(this.ctxDir(), level);
+    } catch (e) {
+      toast('保存失败：' + (e as Error).message);
+      return;
+    }
+    if (this.running || this.vpnOn) {
+      toast('已保存，重启服务后生效');
+    } else {
+      toast('已保存，下次启动生效');
+    }
+  }
+
+  // ---------------- 工具 ----------------
+  @Builder
+  ToolsPage() {
+    Scroll() {
+      Column({ space: 16 }) {
+        Row() {
+          Text('工具')
+            .fontSize(30)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TEXT)
+        }
+        .width('100%')
+        .padding({ top: 18, bottom: 4 })
+
+        Text('网络').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column() {
+          this.ToolRowAction($r('app.media.ic_signal_a'), '网络质量', 1)
+          this.Hairline()
+          this.ToolRowAction($r('app.media.ic_swap_a'), 'STUN 测试', 5)
+        }
+        .backgroundColor(CARD)
+        .borderRadius(20)
+
+        Text('调试').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column() {
+          this.ToolRowAction($r('app.media.ic_warning_a'), '崩溃报告', 2)
+          this.Hairline()
+          this.ToolRowAction($r('app.media.ic_memory_a'), '内存不足报告', 3)
+          this.Hairline()
+          this.ToolRowAction($r('app.media.ic_memory_a'), '内存详情', 6)
+          this.Hairline()
+          this.ToolRowAction($r('app.media.ic_bolt_a'), '电源报告', 4)
+        }
+        .backgroundColor(CARD)
+        .borderRadius(20)
+
+        Blank().height(24)
+      }
+      .width('100%')
+      .padding({ left: 20, right: 20 })
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .layoutWeight(1)
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
+  }
+
+  @Builder
+  ToolRowAction(img: Resource, label: string, action: number) {
+    Row({ space: 14 }) {
+      this.Icon(img, 19, 1)
+      Text(label).fontSize(16).fontColor(TEXT)
+      Blank()
+      this.Icon($r('app.media.ic_chevron'), 15, 0.35)
+    }
+    .width('100%')
+    .height(56)
+    .padding({ left: 16, right: 16 })
+    .onClick(() => {
+      if (action === 1) {
+        this.openSubPage('quality');
+      } else if (action === 2) {
+        this.openSubPage('crash');
+      } else if (action === 3) {
+        this.openSubPage('mem');
+      } else if (action === 4) {
+        this.openSubPage('power');
+      } else if (action === 5) {
+        this.openSubPage('stun');
+      } else if (action === 6) {
+        this.openSubPage('memtop');
+      }
+    })
+  }
+
+  @Builder
+  ToolRow(img: Resource, label: string) {
+    Row({ space: 14 }) {
+      this.Icon(img, 19, 1)
+      Text(label).fontSize(16).fontColor(TEXT)
+      Blank()
+      this.Icon($r('app.media.ic_chevron'), 15, 0.35)
+    }
+    .width('100%')
+    .height(56)
+    .padding({ left: 16, right: 16 })
+  }
+
+  @Builder
+  Hairline() {
+    Row()
+      .width('100%')
+      .height(0.5)
+      .backgroundColor(HAIRLINE)
+      .margin({ left: 49 })
+  }
+
+  // ---------------- 设置 ----------------
+  @Builder
+  SettingsPage() {
+    Scroll() {
+      Column({ space: 16 }) {
+        Row() {
+          Text('设置')
+            .fontSize(30)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TEXT)
+        }
+        .width('100%')
+        .padding({ top: 18, bottom: 4 })
+
+        Column() {
+          this.SettingRow($r('app.media.ic_info_a'), '应用', 2)
+          this.Hairline()
+          this.SettingRow($r('app.media.ic_settings_a'), '核心', 3)
+          this.Hairline()
+          this.SettingRow($r('app.media.ic_server_a'), '服务', 4)
+          this.Hairline()
+          this.SettingRow($r('app.media.ic_filter_a'), '配置覆盖', 5)
+          this.Hairline()
+          this.SettingRow($r('app.media.ic_broadcast_a'), '远程控制', 6)
+          this.Hairline()
+          this.SettingRow($r('app.media.ic_shield_a'), '特权增强', 7)
+        }
+        .backgroundColor(CARD)
+        .borderRadius(20)
+
+        Text('关于').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column() {
+          this.LinkRow($r('app.media.ic_doc_a'), '文档', 'https://sing-box.sagernet.org/zh/')
+          this.Hairline()
+          this.LinkRow($r('app.media.ic_code_a'), '源代码', 'https://github.com/SagerNet/sing-box')
+          this.Hairline()
+          this.LinkRow($r('app.media.ic_heart_a'), '赞助', 'https://sing-box.sagernet.org/zh/sponsors/')
+        }
+        .backgroundColor(CARD)
+        .borderRadius(20)
+
+        Blank().height(24)
+      }
+      .width('100%')
+      .padding({ left: 20, right: 20 })
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .layoutWeight(1)
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
+  }
+
+  @Builder
+  SettingRow(img: Resource, label: string, action: number) {
+    Row({ space: 14 }) {
+      this.Icon(img, 19, 1)
+      Text(label).fontSize(16).fontColor(TEXT)
+      Blank()
+      this.Icon($r('app.media.ic_chevron'), 15, 0.35)
+    }
+    .width('100%')
+    .height(56)
+    .padding({ left: 16, right: 16 })
+    .onClick(() => {
+      if (action === 1) {
+        this.showService = true;
+      } else if (action === 2) {
+        this.openSubPage('app');
+      } else if (action === 3) {
+        this.openSubPage('core');
+      } else if (action === 4) {
+        this.openSubPage('service');
+      } else if (action === 5) {
+        this.openSubPage('override');
+      } else if (action === 6) {
+        this.openSubPage('remote');
+      } else if (action === 7) {
+        this.openSubPage('privilege');
+      }
+    })
+  }
+
+  @Builder
+  LinkRow(img: Resource, label: string, url: string) {
+    Row({ space: 14 }) {
+      this.Icon(img, 19, 1)
+      Text(label).fontSize(16).fontColor(TEXT)
+      Blank()
+      Text('↗').fontSize(15).fontColor(TEXT_DIM)
+    }
+    .width('100%')
+    .height(56)
+    .padding({ left: 16, right: 16 })
+    .onClick(() => {
+      this.openUrl(url);
+    })
+  }
+
+  private openUrl(url: string): void {
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      const want: Want = {
+        action: 'ohos.want.action.viewData',
+        entities: ['entity.system.browsable'],
+        uri: url
+      };
+      ctx.startAbility(want).catch((e: BusinessError) => {
+        toast('无法打开浏览器：' + e.message);
+      });
+    } catch (e) {
+      toast('无法打开浏览器');
+    }
+  }
+
+  // ---------------- 底部 ----------------
+  @Builder
+  StatusBar() {
+    Row({ space: 10 }) {
+      Column({ space: 2 }) {
+        Text(this.statusText)
+          .fontSize(15)
+          .fontColor(this.statusText === '启动失败' ? $r('app.color.danger') : TEXT)
+        if (this.running) {
+          Text('节点 ' + this.delayLabel(this.currentNodeDelay()))
+            .fontSize(10)
+            .fontColor(this.delayColor(this.currentNodeDelay()))
+        }
+      }
+      .alignItems(HorizontalAlign.Start)
+
+      Blank()
+
+      Row({ space: 5 }) {
+        this.Icon($r('app.media.ic_link_a'), 17, 1)
+        Text(this.badgeText(this.inboundCount + (this.vpnOn ? 1 : 0)))
+          .fontSize(13)
+          .fontColor(TEXT)
+      }
+      .height(42)
+      .padding({ left: 12, right: 12 })
+      .justifyContent(FlexAlign.Center)
+      .borderRadius(13)
+      .backgroundColor(CARD_INNER)
+      .onClick(() => {
+        this.openConns();
+      })
+
+      Row({ space: 5 }) {
+        this.Icon($r('app.media.ic_swap_a'), 17, 1)
+        Text(this.badgeText(this.groups.length))
+          .fontSize(13)
+          .fontColor(TEXT)
+      }
+      .height(42)
+      .padding({ left: 12, right: 12 })
+      .justifyContent(FlexAlign.Center)
+      .borderRadius(13)
+      .backgroundColor(CARD_INNER)
+      .onClick(() => {
+        this.pickedGroup = '';
+        this.showGroups = true;
+        this.loadGroups();
+      })
+
+      Row() {
+        this.Icon($r('app.media.ic_stop'), 16, 1)
+      }
+      .width(42)
+      .height(42)
+      .justifyContent(FlexAlign.Center)
+      .borderRadius(13)
+      .backgroundColor($r('app.color.danger'))
+      .onClick(() => {
+        this.stopKernel();
+      })
+    }
+    .width('100%')
+    .height(62)
+    .padding({ left: 18, right: 18 })
+    .backgroundColor($r('app.color.bar_bg'))
+  }
+  @Builder
+  TabBar() {
+    Row() {
+      this.TabItem($r('app.media.ic_dashboard'), '仪表', 0)
+      this.TabItem($r('app.media.ic_logs'), '日志', 1)
+      this.TabItem($r('app.media.ic_tools'), '工具', 2)
+      this.TabItem($r('app.media.ic_settings'), '设置', 3)
+    }
+    .width('100%')
+    .height(74)
+    .backgroundColor($r('app.color.bar_bg'))
+    .padding({ left: 8, right: 8, bottom: 8 })
+  }
+
+  @Builder
+  TabItem(img: Resource, label: string, index: number) {
+    Column({ space: 5 }) {
+      this.Icon(img, 21, this.tab === index ? 1 : 0.42)
+      Text(label)
+        .fontSize(11)
+        .fontColor(this.tab === index ? TEXT : TEXT_DIM)
+    }
+    .layoutWeight(1)
+    .height(58)
+    .justifyContent(FlexAlign.Center)
+    .borderRadius(18)
+    .backgroundColor(this.tab === index ? $r('app.color.tab_selected') : Color.Transparent)
+    .onClick(() => {
+      this.tab = index;
+      if (index === 1 && !this.logPaused) {
+        this.loadLog();
+        this.scrollLogToEnd();
+      }
+    })
+  }
+
+  @Builder
+  SwitchDot(key: number) {
+    Column() {
+      Stack({ alignContent: Alignment.Start }) {
+        Row()
+          .width(50)
+          .height(30)
+          .borderRadius(15)
+          .backgroundColor(this.switchValue(key) ? ACCENT : $r('app.color.switch_off'))
+          .animation({ duration: 160, curve: Curve.EaseOut })
+        Row()
+          .width(24)
+          .height(24)
+          .borderRadius(12)
+          .backgroundColor($r('app.color.knob'))
+          .margin({ left: this.switchValue(key) ? 23 : 3, top: 3 })
+          .animation({ duration: 160, curve: Curve.EaseOut })
+      }
+      .width(50)
+      .height(30)
+    }
+    .height(44)
+    .justifyContent(FlexAlign.Center)
+    .onClick(() => {
+      this.flipSwitch(key, !this.switchValue(key));
+    })
+  }
+
+  /** 开关状态统一从这里读，保证 @Builder 内部直接依赖 @State，切换后会重绘 */
+  private switchValue(key: number): boolean {
+    if (key === 6) {
+      return this.vpnOn;
+    }
+    if (key === 1) {
+      return this.showUpload;
+    }
+    if (key === 2) {
+      return this.showDownload;
+    }
+    if (key === 3) {
+      return this.showDebug;
+    }
+    if (key === 4) {
+      return this.showConn;
+    }
+    return this.showMode;
+  }
+
+  private flipSwitch(key: number, value: boolean): void {
+    if (key === 6) {
+      if (value) {
+        this.startVpn();
+      } else {
+        this.stopVpn();
+      }
+      return;
+    }
+    if (key === 1) {
+      this.showUpload = value;
+    } else if (key === 2) {
+      this.showDownload = value;
+    } else if (key === 3) {
+      this.showDebug = value;
+    } else if (key === 4) {
+      this.showConn = value;
+    } else if (key === 5) {
+      this.showMode = value;
+    }
+    this.saveDash();
+  }
+
+  @Builder
+  ModeCard() {
+    Column({ space: 14 }) {
+      Row({ space: 8 }) {
+        this.Icon($r('app.media.ic_mode_a'), 17, 1)
+        Text('Clash 模式').fontSize(15).fontColor(TEXT)
+      }
+      .width('100%')
+
+      Row() {
+        this.ModeItem('Rule', 'rule')
+        this.ModeItem('direct', 'direct')
+        this.ModeItem('global', 'global')
+      }
+      .width('100%')
+      .height(48)
+      .padding(4)
+      .borderRadius(16)
+      .backgroundColor(CARD_INNER)
+    }
+    .padding(16)
+    .backgroundColor(CARD)
+    .borderRadius(20)
+  }
+
+  @Builder
+  GroupPanel() {
+    Column() {
+      Column({ space: 10 }) {
+        Row({ space: 8 }) {
+          Text(this.pickedGroup === '' ? '策略组' : this.pickedGroup)
+            .fontSize(17)
+            .fontColor(TEXT)
+            .layoutWeight(1)
+            .maxLines(1)
+          if (this.pickedGroup !== '') {
+            if (this.nodeSelectMode) {
+              Text('全选')
+                .fontSize(12)
+                .fontColor(ACCENT)
+                .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+                .onClick(() => {
+                  this.selectAllNodes();
+                })
+              Text(this.testingDelay ? '测速中…' : '测(' + this.selectedNodes.length + ')')
+                .fontSize(12)
+                .fontColor(this.testingDelay || this.selectedNodes.length === 0 ? TEXT_DIM : ACCENT)
+                .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+                .onClick(() => {
+                  this.testSelected();
+                })
+              Text('取消')
+                .fontSize(12)
+                .fontColor(TEXT_DIM)
+                .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+                .onClick(() => {
+                  this.exitNodeSelect();
+                })
+            } else {
+              Text(this.testingDelay ? '测速中…' : '测速')
+                .fontSize(12)
+                .fontColor(this.testingDelay ? TEXT_DIM : ACCENT)
+                .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+                .onClick(() => {
+                  this.testGroupDelays();
+                })
+              Text('选择')
+                .fontSize(12)
+                .fontColor(ACCENT)
+                .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+                .onClick(() => {
+                  this.enterNodeSelect();
+                })
+            }
+          }
+          Button('关闭')
+            .height(32)
+            .padding({ left: 14, right: 14 })
+            .fontSize(13)
+            .backgroundColor(CARD_BTN)
+            .fontColor(TEXT)
+            .onClick(() => {
+              this.showGroups = false;
+            })
+        }
+        .width('100%')
+
+        if (this.pickedGroup !== '') {
+          Row({ space: 6 }) {
+            Text('‹ 返回').fontSize(13).fontColor(ACCENT).onClick(() => {
+              this.exitNodeSelect();
+              this.pickedGroup = '';
+            })
+            Blank()
+            Text('当前：' + this.groupNow(this.pickedGroup)).fontSize(11).fontColor(TEXT_DIM).maxLines(1)
+          }
+          .width('100%')
+        }
+
+        if (this.pickedGroup === '') {
+          if (this.groups.length === 0) {
+            Text('暂无策略组').fontSize(14).fontColor(TEXT_DIM).height(120).width('100%').textAlign(TextAlign.Center)
+          }
+          List({ space: 6 }) {
+            ForEach(this.groups, (item: ProxyEntry) => {
+              ListItem() {
+                Row({ space: 10 }) {
+                  Text(item.name).fontSize(15).fontColor(TEXT).layoutWeight(1).maxLines(1)
+                  Text(item.now).fontSize(12).fontColor(TEXT_DIM).maxLines(1).constraintSize({ maxWidth: 220 })
+                  Image($r('app.media.ic_chevron')).width(14).height(14).opacity(0.4)
+                }
+                .width('100%')
+                .height(54)
+                .padding({ left: 14, right: 14 })
+                .borderRadius(12)
+                .backgroundColor(CARD_INNER)
+                .onClick(() => {
+                  this.exitNodeSelect();
+                  this.pickedGroup = item.name;
+                })
+              }
+            }, (item: ProxyEntry) => item.name)
+          }
+          .constraintSize({ maxHeight: 380 })
+          .scrollBar(BarState.Off)
+        } else {
+          List({ space: 6 }) {
+            ForEach(this.groupItems(this.pickedGroup), (node: string) => {
+              ListItem() {
+                Row({ space: 8 }) {
+                  if (this.nodeSelectMode) {
+                    Text(this.selectedNodes.indexOf(node) >= 0 ? '✓' : '○')
+                      .fontSize(15)
+                      .fontColor(this.selectedNodes.indexOf(node) >= 0 ? ACCENT : TEXT_DIM)
+                  } else {
+                    Image($r('app.media.ic_chevron')).width(14).height(14).opacity(0.4)
+                  }
+                  Text(node).fontSize(15).fontColor(TEXT).layoutWeight(1).maxLines(1)
+                  if (this.testingNode === node) {
+                    Text('测试中…').fontSize(11).fontColor(ACCENT)
+                  } else {
+                    Text(this.delayLabel(this.nodeDelay(node)))
+                      .fontSize(11)
+                      .fontColor(this.delayColor(this.nodeDelay(node)))
+                    if (!this.nodeSelectMode) {
+                      Text('测')
+                        .fontSize(11)
+                        .fontColor(ACCENT)
+                        .padding({ left: 8, right: 2, top: 4, bottom: 4 })
+                        .onClick(() => {
+                          this.testOneNode(node);
+                        })
+                    }
+                  }
+                  if (!this.nodeSelectMode && this.groupNow(this.pickedGroup) === node) {
+                    Text('✓').fontSize(15).fontColor(ACCENT)
+                  }
+                }
+                .width('100%')
+                .height(52)
+                .padding({ left: 14, right: 14 })
+                .borderRadius(12)
+                .backgroundColor(this.nodeSelectMode
+                  ? (this.selectedNodes.indexOf(node) >= 0 ? $r('app.color.selected_bg') : CARD_INNER)
+                  : (this.groupNow(this.pickedGroup) === node ? $r('app.color.selected_bg') : CARD_INNER))
+                .onClick(() => {
+                  if (this.nodeSelectMode) {
+                    this.toggleNodeSelect(node);
+                  } else {
+                    this.applySelection(this.pickedGroup, node);
+                    this.showGroups = false;
+                  }
+                })
+              }
+            }, (node: string) => node)
+          }
+          .constraintSize({ maxHeight: 380 })
+          .scrollBar(BarState.Off)
+        }
+      }
+      .width('90%')
+      .padding(16)
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
+
+  // ---------------- 工具子页面 ----------------
+  private openSubPage(page: string): void {
+    this.subPage = page;
+    if (page === 'crash') {
+      this.loadCrashReport();
+    } else if (page === 'app') {
+      this.loadAppVersion();
+      this.computeCacheSize();
+    } else if (page === 'memtop') {
+      this.loadMemTop();
+    } else if (page === 'core') {
+      this.computeDataSize();
+      try {
+        const v: string = nativeProbe.sbVersion();
+        if (v.length > 0 && v !== 'unknown') {
+          this.coreVersion = v;
+        }
+      } catch (e) {
+        // 用默认版本
+      }
+    }
+  }
+
+  private closeSubPage(): void {
+    this.subPage = '';
+  }
+
+  private subPageTitle(): string {
+    if (this.subPage === 'override') {
+      return '配置覆盖';
+    }
+    if (this.subPage === 'remote') {
+      return '远程控制';
+    }
+    if (this.subPage === 'privilege') {
+      return '特权增强';
+    }
+    if (this.subPage === 'app') {
+      return '应用';
+    }
+    if (this.subPage === 'core') {
+      return '核心';
+    }
+    if (this.subPage === 'service') {
+      return '服务';
+    }
+    if (this.subPage === 'quality') {
+      return '网络质量';
+    }
+    if (this.subPage === 'stun') {
+      return 'STUN 测试';
+    }
+    if (this.subPage === 'crash') {
+      return '崩溃报告';
+    }
+    if (this.subPage === 'mem') {
+      return '内存不足报告';
+    }
+    if (this.subPage === 'power') {
+      return '电源报告';
+    }
+    if (this.subPage === 'subscriptions') {
+      return '订阅链接';
+    }
+    if (this.subPage === 'memtop') {
+      return '内存详情';
+    }
+    return '';
+  }
+
+  private crashTime(ts: number): string {
+    const d: Date = new Date(ts);
+    const p = (n: number): string => (n < 10 ? '0' + n : '' + n);
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+      p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+
+  private async loadCrashReport(): Promise<void> {
+    if (this.crashLoading) {
+      return;
+    }
+    this.crashLoading = true;
+    this.crashText = '查询中…';
+    const lines: string[] = [];
+    try {
+      const js: FaultLogger.FaultLogInfo[] = await FaultLogger.query(FaultLogger.FaultType.JS_CRASH);
+      const cpp: FaultLogger.FaultLogInfo[] = await FaultLogger.query(FaultLogger.FaultType.CPP_CRASH);
+      const all: FaultLogger.FaultLogInfo[] = js.concat(cpp);
+      for (let i = 0; i < all.length && i < 20; i++) {
+        const it: FaultLogger.FaultLogInfo = all[i];
+        lines.push(this.crashTime(it.timestamp) + ' · ' + it.reason);
+        if (it.summary !== undefined && it.summary.length > 0) {
+          lines.push('  ' + it.summary);
+        }
+      }
+      this.crashText = lines.length > 0 ? lines.join('\n') : '空';
+    } catch (e) {
+      this.crashText = '查询失败：' + (e as Error).message;
+    } finally {
+      this.crashLoading = false;
+    }
+  }
+
+  @Builder
+  SubPage() {
+    Column() {
+      Row({ space: 8 }) {
+        Text('‹')
+          .fontSize(28)
+          .fontColor(TEXT)
+          .width(34)
+          .textAlign(TextAlign.Center)
+          .onClick(() => {
+            this.closeSubPage();
+          })
+        Text(this.subPageTitle())
+          .fontSize(20)
+          .fontColor(TEXT)
+          .layoutWeight(1)
+      }
+      .width('100%')
+      .padding({ left: 12, right: 20, top: 16, bottom: 12 })
+
+      if (this.subPage === 'quality') {
+        this.QualityPage()
+      } else if (this.subPage === 'stun') {
+        this.StunPage()
+      } else if (this.subPage === 'app') {
+        this.AppPage()
+      } else if (this.subPage === 'core') {
+        this.CorePage()
+      } else if (this.subPage === 'service') {
+        this.ServicePage()
+      } else if (this.subPage === 'override') {
+        this.OverridePage()
+      } else if (this.subPage === 'remote') {
+        this.RemotePage()
+      } else if (this.subPage === 'privilege') {
+        this.PrivilegePage()
+      } else if (this.subPage === 'crash') {
+        this.CrashReportPage()
+      } else if (this.subPage === 'mem') {
+        this.MemReportPage()
+      } else if (this.subPage === 'subscriptions') {
+        this.SubscriptionsPage()
+      } else if (this.subPage === 'memtop') {
+        this.MemTopPage()
+      } else {
+        this.PowerReportPage()
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(BG)
+  }
+
+  @Builder
+  SubValueRow(label: string, value: string) {
+    Row({ space: 10 }) {
+      Text(label).fontSize(15).fontColor(TEXT)
+      Blank()
+      Text(value).fontSize(14).fontColor(TEXT_DIM)
+    }
+    .width('100%')
+    .height(54)
+    .padding({ left: 14, right: 14 })
+  }
+
+  @Builder
+  SubActionRow(label: string, action: string) {
+    Row({ space: 10 }) {
+      Text(label).fontSize(15).fontColor(TEXT)
+      Blank()
+      this.Icon($r('app.media.ic_chevron'), 14, 0.35)
+    }
+    .width('100%')
+    .height(54)
+    .padding({ left: 14, right: 14 })
+    .onClick(() => {
+      this.handleAction(action);
+    })
+  }
+
+  @Builder
+  SubActionValue(label: string, value: string, action: string) {
+    Row({ space: 8 }) {
+      Text(label).fontSize(15).fontColor(TEXT)
+      Blank()
+      Text(value).fontSize(13).fontColor(TEXT_DIM)
+      this.Icon($r('app.media.ic_chevron'), 14, 0.35)
+    }
+    .width('100%')
+    .height(56)
+    .padding({ left: 14, right: 14 })
+    .onClick(() => {
+      this.handleAction(action);
+    })
+  }
+
+  private handleAction(action: string): void {
+    if (action === 'clearCache') {
+      this.clearAppCache();
+    } else if (action === 'browse') {
+      try {
+        const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+        toast(ctx.filesDir);
+      } catch (e) {
+        toast('无法获取工作目录');
+      }
+    } else if (action === 'wipe') {
+      this.wipeCoreData();
+    } else if (action === 'update') {
+      toast('当前 ' + (this.appVersion.length > 0 ? this.appVersion : '1.0.0') +
+        ' · ' + this.updateChannel + ' 通道，请通过应用市场更新');
+    } else if (action === 'ghostty') {
+      toast('HarmonyOS 版暂不支持 Tailscale / Ghostty 配置');
+    } else if (action === 'source') {
+      this.updateSource = this.updateSource === '应用市场' ? 'GitHub' : '应用市场';
+      this.saveUiSettings();
+    } else if (action === 'channel') {
+      this.updateChannel = this.updateChannel === 'Beta' ? '稳定' : 'Beta';
+      this.saveUiSettings();
+    } else if (action === 'token') {
+      this.tokenDraft = this.ghToken;
+      this.showTokenDialog = true;
+    } else if (action === 'addremote') {
+      this.remoteNameDraft = '';
+      this.remoteAddrDraft = '';
+      this.remoteTokenDraft = '';
+      this.showRemoteDialog = true;
+    } else if (action === 'vpndetect') {
+      this.privilegeText = this.vpnOn ? '已检测到 VPN 连接（内核隧道在运行）' : '未检测到 VPN（服务未启动）';
+    }
+  }
+
+  @Builder
+  SubToggle(label: string, desc: string, key: string) {
+    Row({ space: 12 }) {
+      Column({ space: 3 }) {
+        Text(label).fontSize(15).fontColor(TEXT)
+        if (desc.length > 0) {
+          Text(desc).fontSize(11).fontColor(TEXT_DIM)
+        }
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+      Toggle({ type: ToggleType.Switch, isOn: this.toggleValue(key) })
+        .selectedColor(ACCENT)
+        .onChange((v: boolean) => {
+          this.setToggle(key, v);
+        })
+    }
+    .width('100%')
+    .padding(14)
+  }
+
+  @Builder
+  SubToggleOff(label: string, desc: string) {
+    Row({ space: 12 }) {
+      Column({ space: 3 }) {
+        Text(label).fontSize(15).fontColor(TEXT_DIM)
+        if (desc.length > 0) {
+          Text(desc).fontSize(11).fontColor(TEXT_DIM)
+        }
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+      Toggle({ type: ToggleType.Switch, isOn: false })
+        .enabled(false)
+        .opacity(0.4)
+    }
+    .width('100%')
+    .padding(14)
+  }
+
+  private toggleValue(key: string): boolean {
+    if (key === 'notify') {
+      return this.notifications;
+    }
+    if (key === 'speed') {
+      return this.notifySpeed;
+    }
+    if (key === 'warn') {
+      return this.deprecatedWarn;
+    }
+    if (key === 'bypass') {
+      return this.allowBypass;
+    }
+    if (key === 'mem') {
+      return this.memLimit;
+    }
+    if (key === 'autocheck') {
+      return this.autoCheckUpdate;
+    }
+    if (key === 'autoredirect') {
+      return this.autoRedirect;
+    }
+    if (key === 'perapp') {
+      return this.perAppProxy;
+    }
+    if (key === 'hidevpn') {
+      return this.hideVpn;
+    }
+    if (key === 'rename') {
+      return this.renameIfaces;
+    }
+    return this.powerReport;
+  }
+
+  private setToggle(key: string, v: boolean): void {
+    if (key === 'notify') {
+      this.notifications = v;
+    } else if (key === 'speed') {
+      this.notifySpeed = v;
+    } else if (key === 'warn') {
+      this.deprecatedWarn = v;
+    } else if (key === 'bypass') {
+      this.allowBypass = v;
+    } else if (key === 'mem') {
+      this.memLimit = v;
+    } else if (key === 'autocheck') {
+      this.autoCheckUpdate = v;
+    } else if (key === 'autoredirect') {
+      this.autoRedirect = v;
+    } else if (key === 'perapp') {
+      this.perAppProxy = v;
+    } else if (key === 'hidevpn') {
+      this.hideVpn = v;
+    } else if (key === 'rename') {
+      this.renameIfaces = v;
+    } else {
+      this.powerReport = v;
+    }
+    this.saveUiSettings();
+  }
+
+  private loadUiSettings(): void {
+    try {
+      const text: string = fs.readTextSync(this.ctxDir() + '/ui-settings.json');
+      const o: Record<string, Object> = JSON.parse(text) as Record<string, Object>;
+      if (o['notifications'] !== undefined) {
+        this.notifications = o['notifications'] === true;
+      }
+      if (o['notifySpeed'] !== undefined) {
+        this.notifySpeed = o['notifySpeed'] === true;
+      }
+      if (o['deprecatedWarn'] !== undefined) {
+        this.deprecatedWarn = o['deprecatedWarn'] === true;
+      }
+      if (o['allowBypass'] !== undefined) {
+        this.allowBypass = o['allowBypass'] === true;
+      }
+      if (o['memLimit'] !== undefined) {
+        this.memLimit = o['memLimit'] === true;
+      }
+      if (o['powerReport'] !== undefined) {
+        this.powerReport = o['powerReport'] === true;
+      }
+      if (o['updateSource'] !== undefined) {
+        this.updateSource = o['updateSource'].toString();
+      }
+      if (o['updateChannel'] !== undefined) {
+        this.updateChannel = o['updateChannel'].toString();
+      }
+      if (o['ghToken'] !== undefined) {
+        this.ghToken = o['ghToken'].toString();
+      }
+      if (o['autoCheckUpdate'] !== undefined) {
+        this.autoCheckUpdate = o['autoCheckUpdate'] === true;
+      }
+      if (o['autoRedirect'] !== undefined) {
+        this.autoRedirect = o['autoRedirect'] === true;
+      }
+      if (o['perAppProxy'] !== undefined) {
+        this.perAppProxy = o['perAppProxy'] === true;
+      }
+      if (o['hideVpn'] !== undefined) {
+        this.hideVpn = o['hideVpn'] === true;
+      }
+      if (o['renameIfaces'] !== undefined) {
+        this.renameIfaces = o['renameIfaces'] === true;
+      }
+      if (o['activeConfig'] !== undefined) {
+        const saved: string = o['activeConfig'].toString();
+        if (saved.length > 0 && this.listConfigs().includes(saved)) {
+          this.activeConfig = saved;
+          this.configName = saved;
+        }
+      }
+      if (o['remoteJson'] !== undefined) {
+        try {
+          this.remoteServers = JSON.parse(o['remoteJson'].toString()) as RemoteServer[];
+        } catch (e) {
+          this.remoteServers = [];
+        }
+      }
+    } catch (e) {
+      // 没存过就用默认值
+    }
+  }
+
+  private saveUiSettings(): void {
+    const o: Record<string, Object> = {};
+    o['notifications'] = this.notifications;
+    o['notifySpeed'] = this.notifySpeed;
+    o['deprecatedWarn'] = this.deprecatedWarn;
+    o['allowBypass'] = this.allowBypass;
+    o['memLimit'] = this.memLimit;
+    o['powerReport'] = this.powerReport;
+    o['updateSource'] = this.updateSource;
+    o['updateChannel'] = this.updateChannel;
+    o['ghToken'] = this.ghToken;
+    o['autoCheckUpdate'] = this.autoCheckUpdate;
+    o['autoRedirect'] = this.autoRedirect;
+    o['perAppProxy'] = this.perAppProxy;
+    o['hideVpn'] = this.hideVpn;
+    o['renameIfaces'] = this.renameIfaces;
+    o['activeConfig'] = this.activeConfig;
+    o['remoteJson'] = JSON.stringify(this.remoteServers);
+    try {
+      this.writeTo('ui-settings.json', JSON.stringify(o));
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  private loadAppVersion(): void {
+    try {
+      const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      this.appVersion = info.versionName;
+    } catch (e) {
+      this.appVersion = '1.0.0';
+    }
+  }
+
+  private dirSize(path: string): number {
+    let total: number = 0;
+    try {
+      const names: string[] = fs.listFileSync(path);
+      for (let i = 0; i < names.length; i++) {
+        const p: string = path + '/' + names[i];
+        try {
+          const st = fs.statSync(p);
+          if (st.isDirectory()) {
+            total += this.dirSize(p);
+          } else {
+            total += st.size;
+          }
+        } catch (e) {
+          // skip
+        }
+      }
+    } catch (e) {
+      // skip
+    }
+    return total;
+  }
+
+  private computeCacheSize(): void {
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      this.cacheText = this.formatSize(this.dirSize(ctx.cacheDir));
+    } catch (e) {
+      this.cacheText = '—';
+    }
+  }
+
+  private computeDataSize(): void {
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      this.dataText = this.formatSize(this.dirSize(ctx.filesDir));
+    } catch (e) {
+      this.dataText = '—';
+    }
+  }
+
+  private clearAppCache(): void {
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      const names: string[] = fs.listFileSync(ctx.cacheDir);
+      for (let i = 0; i < names.length; i++) {
+        const p: string = ctx.cacheDir + '/' + names[i];
+        try {
+          if (fs.statSync(p).isDirectory()) {
+            fs.rmdirSync(p);
+          } else {
+            fs.unlinkSync(p);
+          }
+        } catch (e) {
+          // skip
+        }
+      }
+      this.computeCacheSize();
+      toast('缓存已清理');
+    } catch (e) {
+      toast('清理失败：' + (e as Error).message);
+    }
+  }
+
+  private wipeCoreData(): void {
+    const names: string[] = ['kernel.log', 'go-stderr.log', 'traffic.json', 'cache.db',
+      'vpn-test.log', 'log-level.json'];
+    for (let i = 0; i < names.length; i++) {
+      try {
+        fs.unlinkSync(this.ctxDir() + '/' + names[i]);
+      } catch (e) {
+        // 不存在就跳过
+      }
+    }
+    this.computeDataSize();
+    toast('已清理内核数据');
+  }
+
+  @Builder
+  OverridePage() {
+    Scroll() {
+      Column({ space: 14 }) {
+        Text('覆盖项').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column({ space: 0 }) {
+          this.SubToggle('自动重定向',
+            '需要 ROOT 权限；HarmonyOS 不支持自动重定向，仅保存偏好。', 'autoredirect')
+          this.Hairline()
+          this.SubToggle('分应用代理',
+            '只代理选中的应用；HarmonyOS 需要系统级 VPN 应用白名单，当前版本仅保存偏好。', 'perapp')
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+
+        Text('说明').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column() {
+          Text('这两项在桌面版 sing-box 分别用 iptables 重定向和 Android VpnService 的 allowedApplications 实现。\n' +
+            'HarmonyOS 的 VpnExtensionAbility 没有开放对应的应用选择/重定向接口，因此这里只做配置展示与保存。')
+            .fontSize(12)
+            .fontColor(TEXT_DIM)
+            .padding(14)
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+      }
+      .padding({ left: 20, right: 20, bottom: 20 })
+    }
+    .layoutWeight(1)
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
+  }
+
+  @Builder
+  RemotePage() {
+    Scroll() {
+      Column({ space: 14 }) {
+        Text('服务器').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column({ space: 0 }) {
+          if (this.remoteServers.length === 0) {
+            Text('无服务器')
+              .fontSize(13)
+              .fontColor(TEXT_DIM)
+              .width('100%')
+              .padding(14)
+          } else {
+            ForEach(this.remoteServers, (s: RemoteServer, idx: number) => {
+              Row({ space: 10 }) {
+                Column({ space: 3 }) {
+                  Text(s.name).fontSize(15).fontColor(TEXT)
+                  if (s.name !== s.address) {
+                    Text(s.address + (s.token.length > 0 ? ' · Token 已设置' : ''))
+                      .fontSize(11)
+                      .fontColor(TEXT_DIM)
+                  } else if (s.token.length > 0) {
+                    Text('Token 已设置')
+                      .fontSize(11)
+                      .fontColor(TEXT_DIM)
+                  }
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
+                Text('删除')
+                  .fontSize(12)
+                  .fontColor(ACCENT)
+                  .onClick(() => {
+                    this.removeRemoteServer(idx);
+                  })
+              }
+              .width('100%')
+              .padding(14)
+
+              this.Hairline()
+            }, (s: RemoteServer, idx: number) => s.address + '|' + idx.toString())
+          }
+          this.SubActionRow('添加服务器', 'addremote')
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+
+        Text('说明').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column() {
+          Text('服务器信息保存在本机，用于记录远程 sing-box 的 Clash API 地址；\n' +
+            '远程控制协议尚未接入，当前不会发起连接。')
+            .fontSize(12)
+            .fontColor(TEXT_DIM)
+            .padding(14)
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+      }
+      .padding({ left: 20, right: 20, bottom: 20 })
+    }
+    .layoutWeight(1)
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
+  }
+
+  @Builder
+  PrivilegePage() {
+    Scroll() {
+      Column({ space: 14 }) {
+        Column({ space: 0 }) {
+          this.SubValueRow('LSPosed 模块', '未激活')
+          this.Hairline()
+          this.SubValueRow('运行环境', 'HarmonyOS（无 ROOT / LSPosed）')
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+
+        Text('隐藏设置').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column({ space: 0 }) {
+          this.SubToggleOff('隐藏设置', '抵抗 VPN 检测；HarmonyOS 不支持，仅展示')
+          this.Hairline()
+          this.SubToggleOff('接口重命名', 'HarmonyOS 不支持，仅展示')
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+
+        Text('VPN 检测').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column({ space: 0 }) {
+          this.SubActionRow('运行测试', 'vpndetect')
+          if (this.privilegeText.length > 0) {
+            Text(this.privilegeText)
+              .fontSize(12)
+              .fontColor(TEXT_DIM)
+              .width('100%')
+              .padding({ left: 14, right: 14, bottom: 14 })
+          }
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+
+        Text('HarmonyOS 没有 LSPosed / ROOT 层，隐藏设置、接口重命名等增强项不可用。')
+          .fontSize(12)
+          .fontColor(TEXT_DIM)
+          .width('100%')
+      }
+      .padding({ left: 20, right: 20, bottom: 20 })
+    }
+    .layoutWeight(1)
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
+  }
+
+  @Builder
+  RemoteDialog() {
+    Column() {
+      Scroll() {
+        Column({ space: 12 }) {
+        Text('添加远程服务器').fontSize(17).fontColor(TEXT)
+        TextInput({ text: this.remoteNameDraft, placeholder: '名称（可选）' })
+          .height(44)
+          .fontSize(13)
+          .fontColor(TEXT)
+          .backgroundColor(CARD_INNER)
+          .borderRadius(10)
+          .onChange((v: string) => {
+            this.remoteNameDraft = v;
+          })
+        TextInput({ text: this.remoteAddrDraft, placeholder: '地址，如 http://192.168.1.2:9090' })
+          .height(44)
+          .fontSize(13)
+          .fontColor(TEXT)
+          .backgroundColor(CARD_INNER)
+          .borderRadius(10)
+          .onChange((v: string) => {
+            this.remoteAddrDraft = v;
+          })
+        TextInput({ text: this.remoteTokenDraft, placeholder: 'Token（可选）' })
+          .height(44)
+          .fontSize(13)
+          .fontColor(TEXT)
+          .backgroundColor(CARD_INNER)
+          .borderRadius(10)
+          .onChange((v: string) => {
+            this.remoteTokenDraft = v;
+          })
+        Row({ space: 10 }) {
+          Button('取消')
+            .layoutWeight(1)
+            .height(44)
+            .backgroundColor(CARD_BTN)
+            .fontColor(TEXT)
+            .onClick(() => {
+              this.showRemoteDialog = false;
+            })
+          Button('保存')
+            .layoutWeight(1)
+            .height(44)
+            .backgroundColor(ACCENT)
+            .fontColor(Color.White)
+            .onClick(() => {
+              this.addRemoteServer();
+            })
+        }
+        .width('100%')
+      }
+      }
+      .width('88%')
+      .constraintSize({ maxHeight: '70%' })
+      .scrollBar(BarState.Off)
+      .padding(16)
+      .backgroundColor(CARD)
+      .borderRadius(20)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
+
+  private addRemoteServer(): void {
+    const addr: string = this.remoteAddrDraft.trim();
+    if (addr.length === 0) {
+      toast('请填写服务器地址');
+      return;
+    }
+    const name: string = this.remoteNameDraft.trim();
+    const s: RemoteServer = {
+      name: name.length > 0 ? name : '远程 ' + (this.remoteServers.length + 1),
+      address: addr,
+      token: this.remoteTokenDraft.trim()
+    };
+    this.remoteServers = this.remoteServers.concat([s]);
+    this.saveUiSettings();
+    this.showRemoteDialog = false;
+    this.remoteNameDraft = '';
+    this.remoteAddrDraft = '';
+    this.remoteTokenDraft = '';
+    toast('已添加');
+  }
+
+  private removeRemoteServer(idx: number): void {
+    this.remoteServers = this.remoteServers.filter((v: RemoteServer, i: number) => i !== idx);
+    this.saveUiSettings();
+  }
+
+  @Builder
+  TokenDialog() {
+    Column() {
+      Scroll() {
+        Column({ space: 12 }) {
+        Text('GitHub Token').fontSize(17).fontColor(TEXT)
+        Text('用于提高 GitHub API 速率限制，留空表示不设置')
+          .fontSize(11)
+          .fontColor(TEXT_DIM)
+        TextInput({ text: this.tokenDraft, placeholder: 'ghp_…' })
+          .height(44)
+          .fontSize(13)
+          .fontColor(TEXT)
+          .backgroundColor(CARD_INNER)
+          .borderRadius(10)
+          .onChange((v: string) => {
+            this.tokenDraft = v;
+          })
+        Row({ space: 10 }) {
+          Button('取消')
+            .layoutWeight(1)
+            .height(44)
+            .backgroundColor(CARD_BTN)
+            .fontColor(TEXT)
+            .onClick(() => {
+              this.showTokenDialog = false;
+            })
+          Button('保存')
+            .layoutWeight(1)
+            .height(44)
+            .backgroundColor(ACCENT)
+            .fontColor(Color.White)
+            .onClick(() => {
+              this.ghToken = this.tokenDraft.trim();
+              this.saveUiSettings();
+              this.showTokenDialog = false;
+              toast(this.ghToken.length > 0 ? 'Token 已保存' : 'Token 已清空');
+            })
+        }
+        .width('100%')
+      }
+      }
+      .width('88%')
+      .constraintSize({ maxHeight: '70%' })
+      .scrollBar(BarState.Off)
+      .padding(16)
+      .backgroundColor(CARD)
+      .borderRadius(20)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
+
+  @Builder
+  AppPage() {
+    Scroll() {
+      Column({ space: 14 }) {
+        Column({ space: 0 }) {
+          this.SubValueRow('应用版本', this.appVersion.length > 0 ? this.appVersion : '—')
+          this.Hairline()
+          this.SubValueRow('语言', '跟随系统')
+          this.Hairline()
+          this.SubValueRow('缓存大小', this.cacheText)
+          this.Hairline()
+          this.SubActionRow('清除缓存', 'clearCache')
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+
+        Text('通知').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column({ space: 0 }) {
+          this.SubToggle('启用通知', '', 'notify')
+          this.Hairline()
+          this.SubToggle('在通知中显示实时网速', '', 'speed')
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+
+        Text('Tailscale').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column({ space: 0 }) {
+          this.SubActionRow('Ghostty 配置', 'ghostty')
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+
+        Text('更新设置').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column({ space: 0 }) {
+          this.SubActionValue('更新来源', this.updateSource, 'source')
+          this.Hairline()
+          this.SubActionValue('更新通道', this.updateChannel, 'channel')
+          this.Hairline()
+          this.SubActionValue('GitHub Token', this.ghToken.length > 0 ? '已设置' : '未设置', 'token')
+          this.Hairline()
+          this.SubToggle('自动检查更新', '', 'autocheck')
+          this.Hairline()
+          this.SubToggleOff('静默安装', 'HarmonyOS 不支持静默安装')
+          this.Hairline()
+          this.SubToggleOff('自动更新', 'HarmonyOS 不支持后台安装')
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+
+        Text('操作').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column({ space: 0 }) {
+          this.SubActionRow('检查更新', 'update')
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+      }
+      .padding({ left: 20, right: 20, bottom: 20 })
+    }
+    .layoutWeight(1)
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
+  }
+
+  @Builder
+  CorePage() {
+    Scroll() {
+      Column({ space: 14 }) {
+        Column({ space: 0 }) {
+          this.SubValueRow('核心版本', this.coreVersion)
+          this.Hairline()
+          this.SubValueRow('数据大小', this.dataText)
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+
+        Text('Beta 版设置').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column({ space: 0 }) {
+          this.SubToggle('禁用弃用警告', '', 'warn')
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+
+        Text('工作目录').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column({ space: 0 }) {
+          this.SubActionRow('浏览', 'browse')
+          this.Hairline()
+          this.SubActionRow('销毁', 'wipe')
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+      }
+      .padding({ left: 20, right: 20, bottom: 20 })
+    }
+    .layoutWeight(1)
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
+  }
+
+  @Builder
+  ServicePage() {
+    Scroll() {
+      Column({ space: 14 }) {
+        Column({ space: 0 }) {
+          this.SubValueRow('服务状态', this.statusText)
+          this.Hairline()
+          this.SubValueRow('VPN', this.vpnOn ? '已启用' : '未启用')
+          this.Hairline()
+          this.SubValueRow('节点延迟', this.delayLabel(this.currentNodeDelay()))
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+
+        Text('VPN').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column({ space: 0 }) {
+          this.SubToggle('允许绕过 VPN',
+            '启用后，应用可以绕过此 VPN 连接，直接使用底层网络。HarmonyOS 上仅保存偏好，系统不提供逐应用绕过接口。',
+            'bypass')
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+      }
+      .padding({ left: 20, right: 20, bottom: 20 })
+    }
+    .layoutWeight(1)
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
+  }
+
+  @Builder
+  QualityPage() {
+    Scroll() {
+      Column({ space: 14 }) {
+        Text('配置').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column({ space: 0 }) {
+          Row({ space: 10 }) {
+            Text('URL').fontSize(14).fontColor(TEXT_DIM).width(56)
+            TextInput({ text: this.qUrl, placeholder: 'https://…' })
+              .layoutWeight(1)
+              .height(44)
+              .fontSize(12)
+              .fontColor(TEXT)
+              .backgroundColor(Color.Transparent)
+              .caretColor(ACCENT)
+              .onChange((v: string) => {
+                this.qUrl = v;
+              })
+          }
+          .width('100%')
+          .padding({ left: 14, right: 14, top: 6, bottom: 6 })
+
+          this.Hairline()
+
+          Row({ space: 10 }) {
+            Column({ space: 2 }) {
+              Text('串行').fontSize(15).fontColor(TEXT)
+              Text('逐个测试，延迟更稳定').fontSize(11).fontColor(TEXT_DIM)
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+            Toggle({ type: ToggleType.Switch, isOn: this.qSerial })
+              .selectedColor(ACCENT)
+              .onChange((v: boolean) => {
+                this.qSerial = v;
+              })
+          }
+          .padding(14)
+
+          this.Hairline()
+
+          Row({ space: 10 }) {
+            Column({ space: 2 }) {
+              Text('HTTP/3').fontSize(15).fontColor(TEXT)
+              Text('直连 QUIC（需 HTTPS，HTTP 代理无法承载）').fontSize(11).fontColor(TEXT_DIM)
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+            Toggle({ type: ToggleType.Switch, isOn: this.qHttp3 })
+              .selectedColor(ACCENT)
+              .onChange((v: boolean) => {
+                this.qHttp3 = v;
+              })
+          }
+          .padding(14)
+
+          this.Hairline()
+
+          Row({ space: 10 }) {
+            Text('最大运行时间').fontSize(15).fontColor(TEXT)
+            Blank()
+            Text(this.qMax + 's').fontSize(14).fontColor(TEXT_DIM)
+            this.Icon($r('app.media.ic_chevron'), 14, 0.35)
+          }
+          .width('100%')
+          .height(56)
+          .padding({ left: 14, right: 14 })
+          .onClick(() => {
+            this.qMax = this.qMax === 15 ? 30 : (this.qMax === 30 ? 60 : 15);
+          })
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+
+        Button(this.qRunning ? '测试中…' : '开始测试')
+          .width('100%')
+          .height(48)
+          .fontSize(16)
+          .fontColor(Color.White)
+          .backgroundColor(ACCENT)
+          .borderRadius(14)
+          .enabled(!this.qRunning)
+          .onClick(() => {
+            this.runQualityPage();
+          })
+
+        if (this.qResult.length > 0) {
+          Text(this.qResult)
+            .fontSize(13)
+            .fontColor(TEXT)
+            .width('100%')
+            .padding(14)
+            .backgroundColor(CARD)
+            .borderRadius(14)
+        }
+      }
+      .padding({ left: 20, right: 20, bottom: 20 })
+    }
+    .layoutWeight(1)
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
+  }
+
+  @Builder
+  StunPage() {
+    Scroll() {
+      Column({ space: 14 }) {
+        Text('配置').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column({ space: 0 }) {
+          Row({ space: 10 }) {
+            Text('服务器').fontSize(14).fontColor(TEXT_DIM).width(56)
+            TextInput({ text: this.stunServer, placeholder: 'stun.example.com:3478' })
+              .layoutWeight(1)
+              .height(48)
+              .fontSize(14)
+              .fontColor(TEXT)
+              .backgroundColor(Color.Transparent)
+              .caretColor(ACCENT)
+              .onChange((v: string) => {
+                this.stunServer = v;
+              })
+          }
+          .width('100%')
+          .padding({ left: 14, right: 14 })
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+
+        Button(this.stunRunning ? '测试中…' : '开始测试')
+          .width('100%')
+          .height(48)
+          .fontSize(16)
+          .fontColor(Color.White)
+          .backgroundColor(ACCENT)
+          .borderRadius(14)
+          .enabled(!this.stunRunning)
+          .onClick(() => {
+            this.runStunTest();
+          })
+
+        if (this.stunText.length > 0) {
+          Text(this.stunText)
+            .fontSize(13)
+            .fontColor(TEXT)
+            .width('100%')
+            .padding(14)
+            .backgroundColor(CARD)
+            .borderRadius(14)
+        }
+      }
+      .padding({ left: 20, right: 20, bottom: 20 })
+    }
+    .layoutWeight(1)
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
+  }
+
+  private async runQualityPage(): Promise<void> {
+    if (this.qRunning) {
+      return;
+    }
+    this.qRunning = true;
+    this.qResult = '测试中…';
+    const url: string = this.qUrl.trim().length > 0 ? this.qUrl.trim() : 'http://www.gstatic.com/generate_204';
+    if (this.qHttp3 && !url.startsWith('https://')) {
+      this.qResult = 'HTTP/3 只能用于 HTTPS 地址，请改用 https:// 开头的 URL';
+      this.qRunning = false;
+      return;
+    }
+    const direct: boolean = this.qHttp3;
+    const deadline: number = Date.now() + this.qMax * 1000;
+    const lines: string[] = [];
+    const samples: number[] = [];
+    try {
+      await this.proxyFetch(url, 10000, direct);
+      let round: number = 0;
+      while (Date.now() < deadline && round < 12) {
+        round++;
+        if (this.qSerial) {
+          const t0: number = Date.now();
+          const n: number = await this.proxyFetch(url, 8000, direct);
+          const dt: number = Date.now() - t0;
+          if (n >= 0) {
+            samples.push(dt);
+            lines.push('第 ' + round + ' 次：' + dt + ' ms');
+          } else {
+            lines.push('第 ' + round + ' 次：失败');
+          }
+        } else {
+          const t0: number = Date.now();
+          const tasks: Promise<number>[] = [];
+          for (let i = 0; i < 3; i++) {
+            tasks.push(this.proxyFetch(url, 8000, direct));
+          }
+          const res: number[] = await Promise.all(tasks);
+          const dt: number = Date.now() - t0;
+          let ok: number = 0;
+          for (let i = 0; i < res.length; i++) {
+            if (res[i] >= 0) {
+              ok++;
+            }
+          }
+          if (ok > 0) {
+            samples.push(dt);
+            lines.push('第 ' + round + ' 轮（3 并发）：' + dt + ' ms，成功 ' + ok + '/3');
+          } else {
+            lines.push('第 ' + round + ' 轮（3 并发）：失败');
+          }
+        }
+        this.qResult = lines.join('\n');
+      }
+      if (samples.length > 0) {
+        let min: number = samples[0];
+        let max: number = samples[0];
+        let sum: number = 0;
+        for (let i = 0; i < samples.length; i++) {
+          min = Math.min(min, samples[i]);
+          max = Math.max(max, samples[i]);
+          sum += samples[i];
+        }
+        lines.push('');
+        lines.push('延迟 ' + min + ' / ' + Math.round(sum / samples.length) + ' / ' + max +
+          ' ms（最小 / 平均 / 最大）');
+        lines.push('URL：' + url);
+      } else {
+        lines.push('全部失败，请检查 URL 或代理状态');
+      }
+      this.qResult = lines.join('\n');
+    } catch (e) {
+      this.qResult = '测试失败：' + (e as Error).message;
+    } finally {
+      this.qRunning = false;
+    }
+  }
+
+  private parseStunAddress(res: Uint8Array): string {
+    if (res.length < 20) {
+      return '';
+    }
+    let off: number = 20;
+    while (off + 4 <= res.length) {
+      const type: number = (res[off] << 8) | res[off + 1];
+      const len: number = (res[off + 2] << 8) | res[off + 3];
+      const val: number = off + 4;
+      if (val + len > res.length) {
+        break;
+      }
+      if ((type === 0x0020 || type === 0x0001) && len >= 8) {
+        const family: number = res[val + 1];
+        if (family === 0x01) {
+          let port: number = (res[val + 2] << 8) | res[val + 3];
+          let ip0: number = res[val + 4];
+          let ip1: number = res[val + 5];
+          let ip2: number = res[val + 6];
+          let ip3: number = res[val + 7];
+          if (type === 0x0020) {
+            port = port ^ 0x2112;
+            ip0 = ip0 ^ 0x21;
+            ip1 = ip1 ^ 0x12;
+            ip2 = ip2 ^ 0xA4;
+            ip3 = ip3 ^ 0x42;
+          }
+          return ip0 + '.' + ip1 + '.' + ip2 + '.' + ip3 + ':' + port;
+        }
+      }
+      off = val + len + ((4 - (len % 4)) % 4);
+    }
+    return '';
+  }
+
+  private async stunQuery(host: string, port: number): Promise<string> {
+    const addrs: connection.NetAddress[] = await connection.getAddressesByName(host);
+    let ip: string = '';
+    for (let i = 0; i < addrs.length; i++) {
+      if (addrs[i].family === 1) {
+        ip = addrs[i].address;
+        break;
+      }
+    }
+    if (ip.length === 0) {
+      throw new Error('没有可用的 IPv4 地址');
+    }
+    const sock: socket.UDPSocket = socket.constructUDPSocketInstance();
+    try {
+      await sock.bind({ address: '0.0.0.0', port: 0, family: 1 });
+      const req: ArrayBuffer = new ArrayBuffer(20);
+      const b: Uint8Array = new Uint8Array(req);
+      b[0] = 0x00;
+      b[1] = 0x01;
+      b[2] = 0x00;
+      b[3] = 0x00;
+      b[4] = 0x21;
+      b[5] = 0x12;
+      b[6] = 0xA4;
+      b[7] = 0x42;
+      for (let i = 8; i < 20; i++) {
+        b[i] = Math.floor(Math.random() * 256);
+      }
+      const t0: number = Date.now();
+      const reply: Promise<Uint8Array> = new Promise<Uint8Array>(
+        (resolve: (v: Uint8Array) => void, reject: (e: Error) => void) => {
+          const timer = setTimeout(() => {
+            reject(new Error('超时'));
+          }, 4000);
+          sock.on('message', (info: socket.SocketMessageInfo) => {
+            clearTimeout(timer);
+            resolve(new Uint8Array(info.message));
+          });
+        });
+      await sock.send({ data: req, address: { address: ip, port: port, family: 1 } });
+      const res: Uint8Array = await reply;
+      const rtt: number = Date.now() - t0;
+      const mapped: string = this.parseStunAddress(res);
+      if (mapped.length === 0) {
+        throw new Error('响应无法解析');
+      }
+      return mapped + '|' + rtt;
+    } finally {
+      try {
+        sock.close();
+      } catch (e) {
+        // ignore
+      }
+    }
+  }
+
+  private async runStunTest(): Promise<void> {
+    if (this.stunRunning) {
+      return;
+    }
+    this.stunRunning = true;
+    this.stunText = '测试中…';
+    const raw: string = this.stunServer.trim().length > 0 ? this.stunServer.trim() : 'stun.voipgate.com:3478';
+    const list: string[] = [raw];
+    const extra: string[] = ['stun.cloudflare.com:3478', 'stun.nextcloud.com:443', 'stun.qq.com:3478'];
+    for (let i = 0; i < extra.length; i++) {
+      if (list.indexOf(extra[i]) < 0) {
+        list.push(extra[i]);
+      }
+    }
+    const errors: string[] = [];
+    try {
+      for (let i = 0; i < list.length; i++) {
+        const one: string = list[i];
+        const idx: number = one.lastIndexOf(':');
+        const host: string = idx > 0 ? one.substring(0, idx) : one;
+        const port: number = idx > 0 ? Number(one.substring(idx + 1)) : 3478;
+        this.stunText = '测试中…（' + host + '）';
+        try {
+          const r: string = await this.stunQuery(host, port);
+          const parts: string[] = r.split('|');
+          this.stunText = '公网地址：' + parts[0] + '\n延迟：' + parts[1] +
+            ' ms\n服务器：' + host + ':' + port;
+          return;
+        } catch (e) {
+          errors.push(host + '：' + (e as Error).message);
+        }
+      }
+      this.stunText = '全部失败：\n' + errors.join('\n');
+    } finally {
+      this.stunRunning = false;
+    }
+  }
+
+  @Builder
+  CrashReportPage() {
+    Scroll() {
+      Column({ space: 12 }) {
+        Text('报告').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Text(this.crashText.length === 0 ? '空' : this.crashText)
+          .fontSize(13)
+          .fontColor(TEXT)
+          .width('100%')
+          .padding(14)
+          .backgroundColor(CARD)
+          .borderRadius(14)
+        Text('当遇到崩溃时，您将会收到报告。')
+          .fontSize(12)
+          .fontColor(TEXT_DIM)
+          .width('100%')
+      }
+      .padding({ left: 20, right: 20, bottom: 20 })
+    }
+    .layoutWeight(1)
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
+  }
+
+  @Builder
+  MemReportPage() {
+    Scroll() {
+      Column({ space: 12 }) {
+        Text('报告').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Text('空')
+          .fontSize(13)
+          .fontColor(TEXT)
+          .width('100%')
+          .padding(14)
+          .backgroundColor(CARD)
+          .borderRadius(14)
+        Text('启用内存限制后，当服务内存超出限制时，您将会收到报告。\n您也可以手动触发收集报告。')
+          .fontSize(12)
+          .fontColor(TEXT_DIM)
+          .width('100%')
+
+        Text('设置').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column() {
+          this.SubToggle('启用内存限制',
+            '为服务提供软内存限制。服务将采取多种措施，尽量将内存保持在此限制内。', 'mem')
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(14)
+      }
+      .padding({ left: 20, right: 20, bottom: 20 })
+    }
+    .layoutWeight(1)
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
+  }
+
+  @Builder
+  PowerReportPage() {
+    Scroll() {
+      Column({ space: 12 }) {
+        Text('设置').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column() {
+          this.SubToggle('启用电源报告', '每次运行服务都会保存一份报告', 'power')
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(14)
+
+        Text('报告').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Text('空')
+          .fontSize(13)
+          .fontColor(TEXT)
+          .width('100%')
+          .padding(14)
+          .backgroundColor(CARD)
+          .borderRadius(14)
+      }
+      .padding({ left: 20, right: 20, bottom: 20 })
+    }
+    .layoutWeight(1)
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
+  }
+
+  @Builder
+  Quality() {
+    Stack() {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor($r('app.color.scrim'))
+        .onClick(() => {
+          this.showQuality = false;
+        })
+      Column({ space: 14 }) {
+        Row() {
+          Text('网络质量').fontSize(17).fontColor(TEXT)
+          Blank()
+          Button('关闭')
+            .height(32)
+            .padding({ left: 14, right: 14 })
+            .fontSize(13)
+            .backgroundColor(CARD_BTN)
+            .fontColor(TEXT)
+            .onClick(() => {
+              this.showQuality = false;
+            })
+        }
+        .width('100%')
+
+        Text(this.qualityText)
+          .fontSize(13)
+          .fontColor($r('app.color.text_soft'))
+          .lineHeight(22)
+          .width('100%')
+          .padding(12)
+          .backgroundColor(CARD_INNER)
+          .borderRadius(12)
+
+        Button(this.qualityRunning ? '测试中…' : '重新测试')
+          .width('100%')
+          .height(44)
+          .backgroundColor(ACCENT)
+          .enabled(!this.qualityRunning)
+          .onClick(() => {
+            this.runQuality();
+          })
+      }
+      .width('88%')
+      .padding(18)
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .alignContent(Alignment.Center)
+  }
+
+  @Builder
+  CreateConfig() {
+    Column() {
+      Column({ space: 14 }) {
+        Text('新建配置').fontSize(17).fontColor(TEXT).width('100%')
+
+        TextInput({ text: this.newConfigName, placeholder: '配置名称' })
+          .width('100%')
+          .height(48)
+          .fontSize(15)
+          .fontColor(TEXT)
+          .placeholderColor(TEXT_DIM)
+          .backgroundColor(CARD_INNER)
+          .borderRadius(12)
+          .onChange((v: string) => {
+            this.newConfigName = v;
+            this.createError = '';
+          })
+
+        if (this.createError !== '') {
+          Text(this.createError).fontSize(12).fontColor($r('app.color.danger')).width('100%')
+        }
+
+        Text('新文件默认为空白，创建后在编辑器里填写内容。')
+          .fontSize(11)
+          .fontColor(TEXT_DIM)
+          .width('100%')
+
+        Row({ space: 12 }) {
+          Button('取消')
+            .layoutWeight(1)
+            .height(44)
+            .backgroundColor(CARD_BTN)
+            .fontColor(TEXT)
+            .onClick(() => {
+              this.showCreateDialog = false;
+            })
+          Button('创建')
+            .layoutWeight(1)
+            .height(44)
+            .backgroundColor(ACCENT)
+            .onClick(() => {
+              this.doCreateConfig();
+            })
+        }
+        .width('100%')
+      }
+      .width('88%')
+      .padding(18)
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
+
+  @Builder
+  DashSettings() {
+    Column() {
+      Column({ space: 6 }) {
+        Row() {
+          Text('仪表项').fontSize(17).fontColor(TEXT)
+          Blank()
+          Text('完成').fontSize(14).fontColor(ACCENT).onClick(() => {
+            this.showDashSettings = false;
+            this.saveDash();
+          })
+        }
+        .width('100%')
+        .padding({ bottom: 6 })
+
+        Row({ space: 14 }) {
+          this.Icon($r('app.media.ic_config_a'), 19, 1)
+          Text('配置').fontSize(16).fontColor(TEXT)
+          Blank()
+          Text('始终显示').fontSize(12).fontColor(TEXT_DIM)
+        }
+        .width('100%')
+        .height(52)
+        .padding({ left: 14, right: 14 })
+        .borderRadius(12)
+        .backgroundColor(CARD_INNER)
+
+        this.DashToggle($r('app.media.ic_upload_a'), '上传', 1)
+        this.DashToggle($r('app.media.ic_download_a'), '下载', 2)
+        this.DashToggle($r('app.media.ic_debug_a'), '调试', 3)
+        this.DashToggle($r('app.media.ic_link_a'), '连接', 4)
+        this.DashToggle($r('app.media.ic_mode_a'), 'Clash 模式', 5)
+      }
+      .width('92%')
+      .padding(16)
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
+
+  @Builder
+  DashToggle(img: Resource, label: string, key: number) {
+    Row({ space: 14 }) {
+      this.Icon(img, 19, 1)
+      Text(label).fontSize(16).fontColor(TEXT)
+      Blank()
+      this.SwitchDot(key)
+    }
+    .width('100%')
+    .height(52)
+    .padding({ left: 14, right: 14 })
+    .borderRadius(12)
+    .backgroundColor(CARD_INNER)
+  }
+
+  @Builder
+  ConfigList() {
+    Column() {
+      Column({ space: 10 }) {
+        Row() {
+          Text('配置（' + this.configs.length + '）').fontSize(17).fontColor(TEXT)
+          Blank()
+          Text('关闭').fontSize(14).fontColor(TEXT_DIM).onClick(() => {
+            this.showConfigList = false;
+          })
+        }
+        .width('100%')
+
+        if (this.configs.length === 0) {
+          Text('暂无配置文件').fontSize(14).fontColor(TEXT_DIM).height(120).width('100%').textAlign(TextAlign.Center)
+        }
+
+        List({ space: 8 }) {
+          ForEach(this.configs, (name: string) => {
+            ListItem() {
+              Row({ space: 10 }) {
+                Image(this.activeConfig === name ? $r('app.media.ic_config_a') : $r('app.media.ic_doc'))
+                  .width(19)
+                  .height(19)
+                  .opacity(this.activeConfig === name ? 1 : 0.55)
+                Text(name.replace('.json', ''))
+                  .fontSize(15)
+                  .fontColor(this.activeConfig === name ? TEXT : $r('app.color.text_soft'))
+                  .layoutWeight(1)
+                  .maxLines(1)
+                Image($r('app.media.ic_edit')).width(18).height(18).opacity(0.85)
+                  .margin({ right: 14 })
+                  .onClick(() => {
+                    this.editConfigFile(name);
+                  })
+                Image($r('app.media.ic_share')).width(18).height(18).opacity(0.85)
+                  .margin({ right: 14 })
+                  .onClick(() => {
+                    this.shareConfigFile(name);
+                  })
+                Image($r('app.media.ic_trash')).width(18).height(18).opacity(0.85)
+                  .onClick(() => {
+                    this.deleteConfigFile(name);
+                  })
+              }
+              .width('100%')
+              .height(56)
+              .padding({ left: 14, right: 14 })
+              .borderRadius(12)
+              .backgroundColor(this.activeConfig === name ? $r('app.color.selected_bg') : CARD_INNER)
+              .onClick(() => {
+                this.selectConfig(name);
+              })
+            }
+          }, (name: string) => name)
+        }
+        .constraintSize({ maxHeight: 320 })
+        .scrollBar(BarState.Off)
+
+        Button('取消')
+          .width('100%')
+          .height(46)
+          .margin({ top: 4 })
+          .backgroundColor(CARD_BTN)
+          .fontColor(TEXT)
+          .onClick(() => {
+            this.showConfigList = false;
+          })
+      }
+      .width('92%')
+      .padding(16)
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
+
+  @Builder
+  DeleteConfirm() {
+    Column() {
+      Column({ space: 14 }) {
+        Text('删除配置').fontSize(17).fontColor(TEXT)
+        Text('确定要删除「' + this.pendingDelete.replace('.json', '') + '」吗？删除后不可恢复。')
+          .fontSize(13)
+          .fontColor(TEXT_DIM)
+          .width('100%')
+        Row({ space: 12 }) {
+          Button('取消')
+            .layoutWeight(1)
+            .height(44)
+            .backgroundColor(CARD_BTN)
+            .fontColor(TEXT)
+            .onClick(() => {
+              this.pendingDelete = '';
+            })
+          Button('删除')
+            .layoutWeight(1)
+            .height(44)
+            .backgroundColor($r('app.color.danger'))
+            .onClick(() => {
+              this.confirmDelete();
+            })
+        }
+        .width('100%')
+      }
+      .width('88%')
+      .padding(18)
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
+
+  @Builder
+  ConfigMenu() {
+    Column() {
+      Column({ space: 0 }) {
+        Text('配置')
+          .fontSize(17)
+          .fontColor(TEXT)
+          .padding({ top: 18, bottom: 14 })
+
+        Row({ space: 14 }) {
+          Image($r('app.media.ic_share')).width(19).height(19).rotate({ angle: 180 }).opacity(0.9)
+          Column({ space: 3 }) {
+            Text('导入配置文件').fontSize(16).fontColor(TEXT)
+            Text('从文件管理器选择 .json').fontSize(11).fontColor(TEXT_DIM)
+          }
+          .alignItems(HorizontalAlign.Start)
+          Blank()
+          Image($r('app.media.ic_chevron')).width(15).height(15).opacity(0.35)
+        }
+        .width('100%')
+        .height(64)
+        .padding({ left: 16, right: 16 })
+        .borderRadius(14)
+        .backgroundColor(CARD_INNER)
+        .onClick(() => {
+          this.showConfigPanel = false;
+          this.importConfig();
+        })
+
+        Row({ space: 14 }) {
+          Image($r('app.media.ic_edit')).width(19).height(19).opacity(0.9)
+          Column({ space: 3 }) {
+            Text('手动创建').fontSize(16).fontColor(TEXT)
+            Text('从空白模板开始编辑').fontSize(11).fontColor(TEXT_DIM)
+          }
+          .alignItems(HorizontalAlign.Start)
+          Blank()
+          Image($r('app.media.ic_chevron')).width(15).height(15).opacity(0.35)
+        }
+        .width('100%')
+        .height(64)
+        .padding({ left: 16, right: 16 })
+        .borderRadius(14)
+        .backgroundColor(CARD_INNER)
+        .margin({ top: 8 })
+        .onClick(() => {
+          this.showConfigPanel = false;
+          this.createConfig();
+        })
+
+        Row({ space: 14 }) {
+          Image($r('app.media.ic_link_a')).width(19).height(19).opacity(0.9)
+          Column({ space: 3 }) {
+            Text('订阅链接').fontSize(16).fontColor(TEXT)
+            Text('粘贴机场订阅，内核自动拉取并更新').fontSize(11).fontColor(TEXT_DIM)
+          }
+          .alignItems(HorizontalAlign.Start)
+          Blank()
+          Image($r('app.media.ic_chevron')).width(15).height(15).opacity(0.35)
+        }
+        .width('100%')
+        .height(64)
+        .padding({ left: 16, right: 16 })
+        .borderRadius(14)
+        .backgroundColor(CARD_INNER)
+        .margin({ top: 8 })
+        .onClick(() => {
+          this.showConfigPanel = false;
+          this.openSubscriptions();
+        })
+
+        Button('取消')
+          .width('100%')
+          .height(46)
+          .margin({ top: 14 })
+          .backgroundColor(CARD_BTN)
+          .fontColor(TEXT)
+          .onClick(() => {
+            this.showConfigPanel = false;
+          })
+      }
+      .width('92%')
+      .padding({ left: 16, right: 16, bottom: 16 })
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
+
+  // ---------------- 内存详情 ----------------
+  private mbText(kb: number): string {
+    if (kb <= 0) {
+      return '—';
+    }
+    const mb: number = kb / 1024;
+    return mb >= 100 ? mb.toFixed(0) + ' MB' : mb.toFixed(1) + ' MB';
+  }
+
+  private memShare(rssKb: number): number {
+    if (this.memTotalKb <= 0) {
+      return 0;
+    }
+    const pct: number = (rssKb / this.memTotalKb) * 100;
+    return pct > 100 ? 100 : pct;
+  }
+
+  private loadMemTop(): void {
+    this.memTopLoading = true;
+    try {
+      this.selfPssKb = Number(hidebug.getPss());
+      const text: string = nativeProbe.sbMemTop();
+      const lines: string[] = text.split('\n');
+      const procs: MemProc[] = [];
+      for (let i = 0; i < lines.length; i++) {
+        const line: string = lines[i].trim();
+        if (line.length === 0) {
+          continue;
+        }
+        const parts: string[] = line.split('\t');
+        if (parts.length < 2) {
+          continue;
+        }
+        const key: string = parts[0];
+        const val: number = Number(parts[1]);
+        if (key === 'total') {
+          this.memTotalKb = val;
+        } else if (key === 'free') {
+          this.memFreeKb = val;
+        } else if (key === 'avail') {
+          this.memAvailKb = val;
+        } else if (key === 'cached') {
+          this.memCachedKb = val;
+        } else if (key === 'swapTotal') {
+          this.memSwapTotalKb = val;
+        } else if (key === 'swapFree') {
+          this.memSwapFreeKb = val;
+        } else if (key === 'scanned') {
+          this.memScanned = val;
+        } else if (key === 'readable') {
+          this.memReadable = val;
+        } else if (key === 'proc' && parts.length >= 4) {
+          procs.push({ name: parts[3], pid: Number(parts[2]), rssKb: val });
+        }
+      }
+      this.memTopProcs = procs;
+    } catch (e) {
+      toast('读取内存失败：' + (e as Error).message);
+    } finally {
+      this.memTopLoading = false;
+    }
+  }
+
+  @Builder
+  MemTopPage() {
+    Scroll() {
+      Column({ space: 12 }) {
+        Column() {
+          this.SubValueRow('总内存', this.mbText(this.memTotalKb))
+          this.Hairline()
+          this.SubValueRow('可用', this.mbText(this.memAvailKb))
+          this.Hairline()
+          this.SubValueRow('空闲', this.mbText(this.memFreeKb))
+          this.Hairline()
+          this.SubValueRow('页缓存（可回收）', this.mbText(this.memCachedKb))
+          this.Hairline()
+          this.SubValueRow('Swap 已用', this.mbText(this.memSwapTotalKb - this.memSwapFreeKb))
+          this.Hairline()
+          this.SubValueRow('界面进程 PSS', this.mbText(this.selfPssKb))
+          this.Hairline()
+          this.SubValueRow('内核进程 PSS', this.kernelPssMB > 0 ? this.kernelPssMB + ' MB' : '未运行')
+          this.Hairline()
+          this.SubValueRow('内核进程 RSS', this.appRssMB > 0 ? this.appRssMB + ' MB' : '未运行')
+        }
+        .width('92%')
+        .padding({ left: 6, right: 6 })
+        .backgroundColor(CARD)
+        .borderRadius(22)
+
+        Row({ space: 8 }) {
+          Text('本应用进程（RSS）').fontSize(13).fontColor(TEXT_DIM).layoutWeight(1)
+          Text(this.memTopLoading ? '读取中…' : '刷新')
+            .fontSize(13)
+            .fontColor(ACCENT)
+            .onClick(() => {
+              this.loadMemTop();
+            })
+        }
+        .width('92%')
+        .padding({ left: 4, right: 4 })
+
+
+        if (this.memTopProcs.length === 0) {
+          Text('暂无数据：系统限制了 /proc 访问')
+            .fontSize(13)
+            .fontColor(TEXT_DIM)
+            .width('92%')
+            .height(90)
+            .textAlign(TextAlign.Center)
+        }
+
+        ForEach(this.memTopProcs, (item: MemProc, index: number) => {
+          Column({ space: 5 }) {
+            Row({ space: 8 }) {
+              Text('' + (index + 1)).fontSize(12).fontColor(TEXT_DIM).width(22)
+              Text(item.name)
+                .fontSize(14)
+                .fontColor(TEXT)
+                .layoutWeight(1)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text(this.mbText(item.rssKb)).fontSize(13).fontColor(TEXT_DIM)
+            }
+            .width('100%')
+
+            Progress({ value: this.memShare(item.rssKb), total: 100, type: ProgressType.Linear })
+              .width('100%')
+              .height(4)
+              .color(ACCENT)
+          }
+          .width('92%')
+          .padding(12)
+          .borderRadius(12)
+          .backgroundColor(CARD_INNER)
+        }, (item: MemProc) => item.pid + '-' + item.name)
+      }
+      .width('100%')
+      .padding({ top: 8, bottom: 24 })
+    }
+    .width('100%')
+    .layoutWeight(1)
+    .scrollBar(BarState.Off)
+  }
+  @Builder
+  SubscriptionsPage() {
+    Scroll() {
+      Column({ space: 12 }) {
+        Column({ space: 8 }) {
+          if (this.subs.length === 0) {
+            Text('还没有订阅').fontSize(15).fontColor(TEXT).width('100%')
+            Text('添加机场订阅链接后，节点由内核拉取、按间隔自动更新。支持 base64 节点列表、Clash YAML、sing-box JSON、SIP008。')
+              .fontSize(12)
+              .fontColor(TEXT_DIM)
+              .width('100%')
+          }
+          ForEach(this.subs, (item: SubItem, index: number) => {
+            Column({ space: 8 }) {
+              Row({ space: 8 }) {
+                Text(item.name).fontSize(16).fontColor(TEXT).layoutWeight(1).maxLines(1)
+                Text(item.config === this.activeConfig ? '使用中' : '')
+                  .fontSize(11)
+                  .fontColor(ACCENT)
+              }
+              .width('100%')
+
+              Text(item.url)
+                .fontSize(11)
+                .fontColor(TEXT_DIM)
+                .width('100%')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+              if (index < this.subUsage.length && this.subUsage[index].length > 0) {
+                Text(this.subUsage[index]).fontSize(11).fontColor(TEXT_DIM).width('100%')
+              }
+
+              Row({ space: 8 }) {
+                Button('启用')
+                  .fontSize(12)
+                  .height(32)
+                  .layoutWeight(1)
+                  .backgroundColor(CARD_BTN)
+                  .fontColor(TEXT)
+                  .onClick(() => {
+                    this.applySubscription(item);
+                  })
+                Button('立即更新')
+                  .fontSize(12)
+                  .height(32)
+                  .layoutWeight(1)
+                  .backgroundColor(CARD_BTN)
+                  .fontColor(TEXT)
+                  .onClick(() => {
+                    this.updateSubscription(item);
+                  })
+                Button('删除')
+                  .fontSize(12)
+                  .height(32)
+                  .layoutWeight(1)
+                  .backgroundColor(CARD_BTN)
+                  .fontColor($r('app.color.danger'))
+                  .onClick(() => {
+                    this.removeSubscription(item);
+                  })
+              }
+              .width('100%')
+            }
+            .width('100%')
+            .padding(14)
+            .borderRadius(14)
+            .backgroundColor(CARD_INNER)
+          }, (item: SubItem) => item.name)
+        }
+        .width('92%')
+        .padding(16)
+        .borderRadius(22)
+        .backgroundColor(CARD)
+
+        Button('＋ 添加订阅')
+          .width('92%')
+          .height(46)
+          .backgroundColor(ACCENT)
+          .onClick(() => {
+            this.openSubDialog();
+          })
+      }
+      .width('100%')
+      .padding({ top: 8, bottom: 24 })
+    }
+    .width('100%')
+    .layoutWeight(1)
+    .scrollBar(BarState.Off)
+  }
+
+  @Builder
+  SubDialog() {
+    Column() {
+      Column({ space: 12 }) {
+        Text('添加订阅').fontSize(17).fontColor(TEXT).width('100%')
+
+        TextInput({ text: this.subUrl, placeholder: '订阅链接 https://…' })
+          .width('100%')
+          .height(48)
+          .fontSize(14)
+          .fontColor(TEXT)
+          .placeholderColor(TEXT_DIM)
+          .backgroundColor(CARD_INNER)
+          .borderRadius(12)
+          .onChange((v: string) => {
+            this.subUrl = v;
+            this.subError = '';
+          })
+
+        TextInput({ text: this.subName, placeholder: '名称（留空自动命名）' })
+          .width('100%')
+          .height(48)
+          .fontSize(14)
+          .fontColor(TEXT)
+          .placeholderColor(TEXT_DIM)
+          .backgroundColor(CARD_INNER)
+          .borderRadius(12)
+          .onChange((v: string) => {
+            this.subName = v;
+            this.subError = '';
+          })
+
+        if (this.subError !== '') {
+          Text(this.subError).fontSize(12).fontColor($r('app.color.danger')).width('100%')
+        }
+
+        Text('节点显示为「名称/节点名」；内核按 24h 自动更新，可在订阅页立即更新。')
+          .fontSize(11)
+          .fontColor(TEXT_DIM)
+          .width('100%')
+
+        Row({ space: 12 }) {
+          Button('取消')
+            .layoutWeight(1)
+            .height(44)
+            .backgroundColor(CARD_BTN)
+            .fontColor(TEXT)
+            .onClick(() => {
+              this.showSubDialog = false;
+            })
+          Button('添加')
+            .layoutWeight(1)
+            .height(44)
+            .backgroundColor(ACCENT)
+            .onClick(() => {
+              this.doAddSubscription();
+            })
+        }
+        .width('100%')
+      }
+      .width('88%')
+      .padding(18)
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
+
+  @Builder
+  Picker() {
+    Column() {
+      Column({ space: 0 }) {
+        Text('选择 ' + this.pickerGroup)
+          .fontSize(16)
+          .fontColor(TEXT)
+          .padding(16)
+        List({ space: 2 }) {
+          ForEach(this.pickerItems, (name: string) => {
+            ListItem() {
+              Text(name)
+                .fontSize(15)
+                .fontColor(TEXT)
+                .width('100%')
+                .padding(14)
+                .onClick(() => {
+                  this.showPicker = false;
+                  this.applySelection(this.pickerGroup, name);
+                })
+            }
+          }, (name: string) => name)
+        }
+        .height(340)
+        Button('取消')
+          .width('100%')
+          .height(44)
+          .backgroundColor(CARD_INNER)
+          .fontColor(TEXT)
+          .onClick(() => {
+            this.showPicker = false;
+          })
+      }
+      .width('86%')
+      .backgroundColor(CARD)
+      .borderRadius(20)
+      .padding({ bottom: 12 })
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
+
+  @Builder
+  Editor() {
+    Column() {
+      Column({ space: 12 }) {
+        Row() {
+          Column({ space: 3 }) {
+            Text('编辑配置').fontSize(17).fontColor(TEXT)
+            Text(this.editingFile).fontSize(11).fontColor(TEXT_DIM)
+          }
+          .alignItems(HorizontalAlign.Start)
+          Blank()
+          Text('关闭').fontSize(14).fontColor(TEXT_DIM).onClick(() => {
+            this.showEditor = false;
+          })
+        }
+        .width('100%')
+
+        TextArea({ text: this.editorText })
+          .width('100%')
+          .height(420)
+          .fontSize(11)
+          .fontColor(TEXT)
+          .backgroundColor($r('app.color.input_bg'))
+          .borderRadius(12)
+          .onChange((v: string) => {
+            this.editorText = v;
+          })
+
+        Row({ space: 12 }) {
+          Button('重置为默认')
+            .layoutWeight(1)
+            .height(44)
+            .backgroundColor(CARD_INNER)
+            .fontColor(TEXT)
+            .onClick(() => {
+              this.restoreDefaultConfig();
+            })
+          Button('保存')
+            .layoutWeight(1)
+            .height(44)
+            .backgroundColor(ACCENT)
+            .onClick(() => {
+              this.saveConfig();
+            })
+        }
+        .width('100%')
+      }
+      .width('92%')
+      .padding(16)
+      .backgroundColor(CARD)
+      .borderRadius(20)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
+
+  @Builder
+  Conns() {
+    Stack() {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor($r('app.color.scrim'))
+        .onClick(() => {
+          this.showConns = false;
+        })
+      Column({ space: 8 }) {
+        Row() {
+          Text('连接（' + this.connList.length + '）').fontSize(17).fontColor(TEXT)
+          Blank()
+          Text('刷新').fontSize(14).fontColor(ACCENT).margin({ right: 16 }).onClick(() => {
+            this.openConns();
+          })
+          Text('关闭').fontSize(14).fontColor(TEXT_DIM).onClick(() => {
+            this.showConns = false;
+          })
+        }
+        .width('100%')
+
+        Text((this.connUpdatedAt.length > 0 ? '更新 ' + this.connUpdatedAt : '') +
+          ' · 内核累计 ↑' + this.formatSize(this.tunUpTotal) + ' ↓' + this.formatSize(this.tunDownTotal))
+          .fontSize(10)
+          .fontColor(TEXT_DIM)
+          .width('100%')
+
+        if (this.connList.length === 0) {
+          Text('暂无连接\n（启动服务前已建立的长连接不会进入 TUN，仍走直连）')
+            .fontSize(14)
+            .fontColor(TEXT_DIM)
+            .height(140)
+            .width('100%')
+            .textAlign(TextAlign.Center)
+        } else {
+          List({ space: 6 }) {
+            ForEach(this.connList, (item: ConnDetail) => {
+              ListItem() {
+                Column({ space: 4 }) {
+                  Text(item.host).fontSize(13).fontColor(TEXT).maxLines(1)
+                  Row() {
+                    Text(item.chain).fontSize(11).fontColor(TEXT_DIM).layoutWeight(1).maxLines(1)
+                    Text(this.formatSize(item.upload) + ' ↑ / ' + this.formatSize(item.download) + ' ↓')
+                      .fontSize(11)
+                      .fontColor(TEXT_DIM)
+                    Image($r('app.media.ic_chevron')).width(12).height(12).opacity(0.35).margin({ left: 4 })
+                  }
+                  .width('100%')
+                }
+                .width('100%')
+                .padding(10)
+                .backgroundColor(CARD_INNER)
+                .borderRadius(10)
+                .onClick(() => {
+                  this.connDetail = item;
+                  this.showConns = false;
+                  this.showConnDetail = true;
+                })
+              }
+            }, (item: ConnDetail) => item.host + item.chain)
+          }
+          .height(400)
+          .scrollBar(BarState.Off)
+        }
+      }
+      .width('92%')
+      .padding(16)
+      .backgroundColor(CARD)
+      .borderRadius(20)
+    }
+    .width('100%')
+    .height('100%')
+    .alignContent(Alignment.Center)
+  }
+
+  @Builder
+  ConnDetailPanel() {
+    Column() {
+      Column({ space: 12 }) {
+        Row() {
+          Text('连接详情').fontSize(17).fontColor(TEXT)
+          Blank()
+          Text('关闭').fontSize(14).fontColor(TEXT_DIM).onClick(() => {
+            this.showConnDetail = false;
+            this.showConns = true;
+          })
+        }
+        .width('100%')
+
+        Scroll() {
+          Column({ space: 10 }) {
+            this.DetailRow('主机', this.connDetail.host)
+            this.DetailRow('目标', this.addrText(this.connDetail.destIP, this.connDetail.destPort))
+            this.DetailRow('来源', this.addrText(this.connDetail.sourceIP, this.connDetail.sourcePort))
+            this.DetailRow('协议', this.connProtoText())
+            this.DetailRow('链路', this.connDetail.chain)
+            this.DetailRow('规则', this.ruleText())
+            this.DetailRow('上行', this.sizeText(this.connDetail.upload))
+            this.DetailRow('下行', this.sizeText(this.connDetail.download))
+            this.DetailRow('开始', this.startText())
+            if (this.connDetail.processPath.length > 0) {
+              this.DetailRow('进程', this.connDetail.processPath)
+            }
+            this.DetailRow('ID', this.connDetail.id)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+        }
+        .constraintSize({ maxHeight: 520 })
+        .scrollBar(BarState.Off)
+
+        Button('关闭')
+          .width('100%')
+          .height(44)
+          .backgroundColor(CARD_BTN)
+          .fontColor(TEXT)
+          .onClick(() => {
+            this.showConnDetail = false;
+            this.showConns = true;
+          })
+      }
+      .width('90%')
+      .padding(16)
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
+
+  @Builder
+  MemoryDetail() {
+    Column() {
+      Column({ space: 10 }) {
+        Row() {
+          Text('内存详情').fontSize(17).fontColor(TEXT)
+          Blank()
+          Text('关闭').fontSize(14).fontColor(TEXT_DIM).onClick(() => {
+            this.showMemDetail = false;
+          })
+        }
+        .width('100%')
+
+        Text('实时刷新 · ' + (this.memUpdatedAt.length > 0 ? this.memUpdatedAt : '—'))
+          .fontSize(11)
+          .fontColor(TEXT_DIM)
+          .width('100%')
+
+        Text('系统').fontSize(12).fontColor(TEXT_DIM).width('100%')
+        Column({ space: 8 }) {
+          this.DetailRow('总内存', this.gbText(this.sysTotalMB))
+          this.DetailRow('已用', this.gbText(this.sysUsedMB) + ' · ' + this.memPercent() + '%')
+          this.DetailRow('可用', this.gbText(this.sysAvailMB))
+          this.DetailRow('空闲', this.gbText(this.sysFreeMB))
+          this.DetailRow('可回收', this.gbText(this.sysCachedMB))
+          if (this.swapTotalMB > 0) {
+            this.DetailRow('Swap', this.swapText())
+          }
+        }
+        .width('100%')
+
+        Text('进程').fontSize(12).fontColor(TEXT_DIM).width('100%')
+        Column({ space: 8 }) {
+          this.DetailRow('内核', this.memLine(this.memMB, this.kernelPssMB))
+          this.DetailRow('应用', this.memLine(this.appRssMB, this.appPssMB))
+          this.DetailRow('合计', this.memLine(this.totalRssMB(), this.totalPssMB()))
+          this.DetailRow('Go 堆', this.heapMB > 0 ? this.heapMB + ' MB' : '—')
+          this.DetailRow('协程', this.goroutineText())
+        }
+        .width('100%')
+
+        Button('关闭')
+          .width('100%')
+          .height(44)
+          .backgroundColor(CARD_BTN)
+          .fontColor(TEXT)
+          .onClick(() => {
+            this.showMemDetail = false;
+          })
+      }
+      .width('90%')
+      .padding(16)
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
+
+  @Builder
+  DetailRow(label: string, value: string) {
+    Row({ space: 10 }) {
+      Text(label)
+        .fontSize(12)
+        .fontColor(TEXT_DIM)
+        .width(52)
+      Text(value === '' ? '—' : value)
+        .fontSize(13)
+        .fontColor(TEXT)
+        .layoutWeight(1)
+        .copyOption(CopyOptions.LocalDevice)
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Top)
+  }
+
+  private addrText(ip: string, port: string): string {
+    if (ip.length === 0) {
+      return '';
+    }
+    return port.length > 0 ? ip + ':' + port : ip;
+  }
+
+  private connProtoText(): string {
+    const n: string = this.connDetail.network;
+    const t: string = this.connDetail.type;
+    if (n.length > 0 && t.length > 0) {
+      return n + ' / ' + t;
+    }
+    return n.length > 0 ? n : t;
+  }
+
+  private ruleText(): string {
+    const r: string = this.connDetail.rule;
+    const p: string = this.connDetail.rulePayload;
+    if (r.length === 0) {
+      return '';
+    }
+    return p.length > 0 ? r + ' · ' + p : r;
+  }
+
+  private sizeText(bytes: number): string {
+    if (bytes < 1024) {
+      return bytes + ' B';
+    }
+    return this.formatSize(bytes) + ' · ' + bytes + ' B';
+  }
+
+  private startText(): string {
+    const raw: string = this.connDetail.start;
+    if (raw.length === 0) {
+      return '';
+    }
+    const t: number = new Date(raw).getTime();
+    if (t <= 0) {
+      return raw;
+    }
+    const d: Date = new Date(t);
+    const p = (n: number): string => (n < 10 ? '0' + n : '' + n);
+    const dur: number = Math.max(0, Math.round((Date.now() - t) / 1000));
+    return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds()) + ' · 已持续 ' + dur + ' 秒';
+  }
+
+  @Builder
+  Service() {
+    Column() {
+      Column({ space: 14 }) {
+        Row() {
+          Text('服务').fontSize(17).fontColor(TEXT)
+          Blank()
+          Text('关闭').fontSize(14).fontColor(TEXT_DIM).onClick(() => {
+            this.showService = false;
+          })
+        }
+        .width('100%')
+
+        Row() {
+          Column({ space: 4 }) {
+            Text('系统代理（VPN）').fontSize(15).fontColor(TEXT)
+            Text(this.serviceMsg).fontSize(11).fontColor(TEXT_DIM)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+          this.SwitchDot(6)
+        }
+        .width('100%')
+        .padding(12)
+        .backgroundColor(CARD_INNER)
+        .borderRadius(12)
+
+        Text('说明：启动服务时会自动开启系统代理，也可在这里手动开关；开启后所有应用的流量交给本机内核处理（需要系统授权）。')
+          .fontSize(11)
+          .fontColor(TEXT_DIM)
+          .width('100%')
+      }
+      .width('92%')
+      .padding(16)
+      .backgroundColor(CARD)
+      .borderRadius(20)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
+
+  // ---------------- 逻辑 ----------------
+  private proxyOptions(timeoutMs: number): http.HttpRequestOptions {
+    const opts: http.HttpRequestOptions = {
+      method: http.RequestMethod.GET,
+      connectTimeout: 8000,
+      readTimeout: timeoutMs,
+      usingProxy: { host: '127.0.0.1', port: 7890, exclusionList: [] },
+      expectDataType: http.HttpDataType.ARRAY_BUFFER
+    };
+    return opts;
+  }
+
+  private http3Options(timeoutMs: number): http.HttpRequestOptions {
+    const opts: http.HttpRequestOptions = {
+      method: http.RequestMethod.GET,
+      connectTimeout: 8000,
+      readTimeout: timeoutMs,
+      usingProtocol: http.HttpProtocol.HTTP3,
+      expectDataType: http.HttpDataType.ARRAY_BUFFER
+    };
+    return opts;
+  }
+
+  private async proxyFetch(url: string, timeoutMs: number, directHttp3: boolean = false): Promise<number> {    const client = http.createHttp();
+    try {
+      const opts: http.HttpRequestOptions = directHttp3 ? this.http3Options(timeoutMs) : this.proxyOptions(timeoutMs);
+      const resp = await client.request(url, opts);
+      if (resp.responseCode !== 200 && resp.responseCode !== 204) {
+        return -1;
+      }
+      if (resp.responseCode === 204 || resp.result === undefined || resp.result === null) {
+        return 0;
+      }
+      if (typeof resp.result === 'string') {
+        return resp.result.length;
+      }
+      const buf: ArrayBuffer = resp.result as ArrayBuffer;
+      return buf.byteLength;
+    } catch (e) {
+      return -1;
+    } finally {
+      client.destroy();
+    }
+  }
+
+  private async runQuality(): Promise<void> {
+    if (this.qualityRunning) {
+      return;
+    }
+    this.qualityRunning = true;
+    const lines: string[] = [];
+    this.qualityText = '延迟测试中…';
+    // 第一次请求要建连 + 握手，先空跑一次，避免把冷启动算进延迟
+    await this.proxyFetch('http://www.gstatic.com/generate_204', 10000);
+    const samples: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      const t0: number = Date.now();
+      const n: number = await this.proxyFetch('http://www.gstatic.com/generate_204', 8000);
+      const dt: number = Date.now() - t0;
+      if (n >= 0) {
+        samples.push(dt);
+        lines.push('第 ' + (i + 1) + ' 次：' + dt + ' ms');
+      } else {
+        lines.push('第 ' + (i + 1) + ' 次：失败');
+      }
+      this.qualityText = lines.join('\n');
+    }
+    if (samples.length > 0) {
+      let min: number = samples[0];
+      let max: number = samples[0];
+      let sum: number = 0;
+      for (let i = 0; i < samples.length; i++) {
+        min = Math.min(min, samples[i]);
+        max = Math.max(max, samples[i]);
+        sum += samples[i];
+      }
+      lines.push('延迟 ' + min + ' / ' + Math.round(sum / samples.length) + ' / ' + max +
+        ' ms（最小 / 平均 / 最大）');
+      this.qualityText = lines.join('\n') + '\n\n下载测速中…';
+      // 走 CONNECT 隧道下大文件在 HarmonyOS 的 http 代理实现里会拿不到响应体，
+      // 这里做一次限时尝试，失败也只是给提示，不再卡住界面。
+      const bytes: number = await this.measureDownload();
+      if (bytes > 0) {
+        lines.push('下载 ' + (bytes / 1048576).toFixed(2) + ' MB，' +
+          this.lastDownloadRate.toFixed(2) + ' MB/s');
+      } else {
+        lines.push('下载测速暂不可用（代理大文件下载受限，延迟数据仍然有效）');
+      }
+    }
+    this.qualityText = lines.join('\n');
+    this.qualityRunning = false;
+  }
+
+  private async measureDownload(): Promise<number> {
+    const sources: string[] = [
+      'https://speed.cloudflare.com/__down?bytes=2000000',
+      'http://speedtest.tele2.net/5MB.zip'
+    ];
+    for (let i = 0; i < sources.length; i++) {
+      const t0: number = Date.now();
+      const bytes: number = await this.proxyFetch(sources[i], 12000);
+      const dt: number = Date.now() - t0;
+      // 小于 200 KB 多半是 404/登录页，不算有效测速
+      if (bytes >= 200 * 1024 && dt > 0) {
+        this.lastDownloadRate = bytes / 1024 / 1024 / (dt / 1000);
+        return bytes;
+      }
+    }
+    return -1;
+  }
+
+  private async loadGroups(): Promise<void> {
+    try {
+      const snap = await this.api.snapshot();
+      this.groups = snap.groups;
+      this.nodes = snap.nodes;
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  private groupNow(name: string): string {
+    for (let i = 0; i < this.groups.length; i++) {
+      if (this.groups[i].name === name) {
+        return this.groups[i].now;
+      }
+    }
+    return '';
+  }
+
+  private groupItems(name: string): string[] {
+    for (let i = 0; i < this.groups.length; i++) {
+      if (this.groups[i].name === name) {
+        return this.groups[i].all;
+      }
+    }
+    return [];
+  }
+
+  /** 顺着选择链跟到真正的叶子节点（不截断，用于查延迟） */
+  private currentLeaf(): string {
+    if (this.groups.length === 0) {
+      return '';
+    }
+    let start: ProxyEntry = this.groups[0];
+    for (let i = 0; i < this.groups.length; i++) {
+      const n: string = this.groups[i].name;
+      if (n === 'sing-box' || n.includes('选择') || n.includes('Proxy')) {
+        start = this.groups[i];
+        break;
+      }
+    }
+    let label: string = start.now.length > 0 ? start.now : start.name;
+    for (let depth = 0; depth < 5; depth++) {
+      let next: string = '';
+      for (let i = 0; i < this.groups.length; i++) {
+        if (this.groups[i].name === label) {
+          next = this.groups[i].now;
+          break;
+        }
+      }
+      if (next.length === 0 || next === label) {
+        break;
+      }
+      label = next;
+    }
+    return label;
+  }
+
+  private groupLabel(): string {
+    const label: string = this.currentLeaf();
+    if (label.length === 0) {
+      return '默认';
+    }
+    return label.length > 10 ? label.substring(0, 10) + '…' : label;
+  }
+
+  private nodeDelay(name: string): number {
+    for (let i = 0; i < this.nodes.length; i++) {
+      if (this.nodes[i].name === name) {
+        return this.nodes[i].delay;
+      }
+    }
+    return 0;
+  }
+
+  private currentNodeDelay(): number {
+    const leaf: string = this.currentLeaf();
+    if (leaf.length === 0) {
+      return 0;
+    }
+    return this.nodeDelay(leaf);
+  }
+
+  private delayLabel(ms: number): string {
+    return ms > 0 ? ms + ' ms' : '—';
+  }
+
+  private delayColor(ms: number): ResourceColor {
+    if (ms <= 0) {
+      return TEXT_DIM;
+    }
+    if (ms < 150) {
+      return $r('app.color.delay_good');
+    }
+    if (ms < 350) {
+      return $r('app.color.log_warn');
+    }
+    return $r('app.color.log_error');
+  }
+
+  /** 并发测试当前策略组里的所有节点，结果写回 this.nodes */
+  private async testGroupDelays(): Promise<void> {
+    const targets: string[] = this.groupItems(this.pickedGroup);
+    if (targets.length === 0) {
+      return;
+    }
+    await this.testNodes(targets);
+  }
+
+  private enterNodeSelect(): void {
+    this.nodeSelectMode = true;
+    this.selectedNodes = [];
+  }
+
+  private exitNodeSelect(): void {
+    this.nodeSelectMode = false;
+    this.selectedNodes = [];
+  }
+
+  private toggleNodeSelect(name: string): void {
+    const arr: string[] = this.selectedNodes.slice();
+    const i: number = arr.indexOf(name);
+    if (i >= 0) {
+      arr.splice(i, 1);
+    } else {
+      arr.push(name);
+    }
+    this.selectedNodes = arr;
+  }
+
+  private selectAllNodes(): void {
+    const items: string[] = this.groupItems(this.pickedGroup);
+    this.selectedNodes = this.selectedNodes.length === items.length ? [] : items.slice();
+  }
+
+  private testSelected(): void {
+    const targets: string[] = this.selectedNodes.slice();
+    if (targets.length === 0) {
+      toast('先选择节点');
+      return;
+    }
+    this.testNodes(targets);
+  }
+
+  private async testOneNode(name: string): Promise<void> {
+    if (this.testingDelay) {
+      return;
+    }
+    this.testingDelay = true;
+    this.testingNode = name;
+    try {
+      let delay: number = -1;
+      try {
+        delay = await this.api.testDelay(name);
+      } catch (e) {
+        delay = -1;
+      }
+      if (delay > 0) {
+        this.updateNodeDelay(name, delay);
+        toast(name + '：' + delay + ' ms');
+      } else {
+        toast(name + '：测试失败');
+      }
+    } finally {
+      this.testingNode = '';
+      this.testingDelay = false;
+    }
+  }
+
+  private async testNodes(targets: string[]): Promise<void> {
+    if (this.testingDelay || targets.length === 0) {
+      return;
+    }
+    this.testingDelay = true;
+    toast('正在测速 ' + targets.length + ' 个节点…');
+    try {
+      // 串行测速：并发测试会把出口带宽打满，延迟反而虚高
+      for (let i = 0; i < targets.length; i++) {
+        let delay: number = -1;
+        try {
+          delay = await this.api.testDelay(targets[i]);
+        } catch (e) {
+          delay = -1;
+        }
+        if (delay > 0) {
+          this.updateNodeDelay(targets[i], delay);
+        }
+      }
+      toast('测速完成');
+    } finally {
+      this.testingDelay = false;
+    }
+  }
+
+  private updateNodeDelay(name: string, delay: number): void {
+    const updated: ProxyEntry[] = [];
+    for (let i = 0; i < this.nodes.length; i++) {
+      const item: ProxyEntry = this.nodes[i];
+      if (item.name === name) {
+        updated.push({
+          name: item.name, type: item.type, now: item.now, all: item.all, delay: delay
+        });
+      } else {
+        updated.push(item);
+      }
+    }
+    this.nodes = updated;
+  }
+
+  private loadDash(): void {
+    try {
+      const raw: string = fs.readTextSync(this.ctxDir() + '/dashboard.json');
+      const obj: Record<string, boolean> = JSON.parse(raw) as Record<string, boolean>;
+      if (obj['upload'] !== undefined) {
+        this.showUpload = obj['upload'];
+      }
+      if (obj['download'] !== undefined) {
+        this.showDownload = obj['download'];
+      }
+      if (obj['debug'] !== undefined) {
+        this.showDebug = obj['debug'];
+      }
+      if (obj['conn'] !== undefined) {
+        this.showConn = obj['conn'];
+      }
+      if (obj['mode'] !== undefined) {
+        this.showMode = obj['mode'];
+      }
+    } catch (e) {
+      // 首次运行没有该文件
+    }
+  }
+
+  private saveDash(): void {
+    try {
+      const obj: Record<string, boolean> = {
+        'upload': this.showUpload,
+        'download': this.showDownload,
+        'debug': this.showDebug,
+        'conn': this.showConn,
+        'mode': this.showMode
+      };
+      const file = fs.openSync(this.ctxDir() + '/dashboard.json',
+        fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(file.fd, JSON.stringify(obj));
+      } finally {
+        fs.closeSync(file);
+      }
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  private ctxDir(): string {
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    return ctx.filesDir;
+  }
+
+  private showConfigMenu(): void {
+    this.showConfigPanel = true;
+  }
+
+  private listConfigs(): string[] {
+    try {
+      const names: string[] = fs.listFileSync(this.ctxDir(), {
+        filter: { suffix: ['.json'] }
+      });
+      const out: string[] = [];
+      for (let i = 0; i < names.length; i++) {
+        const n: string = names[i];
+        if (n === 'traffic.json' || n === 'vpn-config.json' || n === 'kernel-config.json'
+          || n === 'dashboard.json' || n === 'subscriptions.json' || n === 'vpn-active.json') {
+          continue;
+        }
+        try {
+          if (!fs.statSync(this.ctxDir() + '/' + n).isFile()) {
+            continue;
+          }
+        } catch (e) {
+          continue;
+        }
+        out.push(n);
+      }
+      out.sort();
+      return out;
+    } catch (e) {
+      return [];
+    }
+  }
+
+  private refreshConfigs(): void {
+    this.configs = this.listConfigs();
+    if (this.configs.length === 0) {
+      this.writeDefaultTo('config.json');
+      this.configs = this.listConfigs();
+    }
+    if (!this.configs.includes(this.activeConfig)) {
+      this.activeConfig = this.configs.length > 0 ? this.configs[0] : 'config.json';
+    }
+    this.configName = this.activeConfig;
+  }
+
+  private nextConfigName(prefix: string): string {
+    const files: string[] = this.listConfigs();
+    let i: number = 1;
+    while (files.includes(prefix + ' ' + i + '.json')) {
+      i++;
+    }
+    return prefix + ' ' + i + '.json';
+  }
+
+  private openConfigList(): void {
+    this.refreshConfigs();
+    this.showConfigList = true;
+  }
+
+  private selectConfig(name: string): void {
+    this.activeConfig = name;
+    this.configName = name;
+    this.showConfigList = false;
+    this.saveUiSettings();
+    toast('已切换到 ' + name.replace('.json', ''));
+  }
+
+  private editConfigFile(name: string): void {
+    this.showConfigList = false;
+    this.editingFile = name;
+    this.openEditor();
+  }
+
+  private deleteConfigFile(name: string): void {
+    this.showConfigList = false;
+    this.pendingDelete = name;
+  }
+
+  private confirmDelete(): void {
+    const name: string = this.pendingDelete;
+    this.pendingDelete = '';
+    try {
+      fs.unlinkSync(this.ctxDir() + '/' + name);
+    } catch (e) {
+      toast('删除失败：' + (e as Error).message);
+      return;
+    }
+    this.refreshConfigs();
+    toast('已删除 ' + name.replace('.json', ''));
+  }
+
+  private async importConfig(): Promise<void> {
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      const dp: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
+      const opts: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
+      opts.maxSelectNumber = 1;
+      opts.fileSuffixFilters = ['.json'];
+      const uris: string[] = await dp.select(opts);
+      if (uris.length === 0) {
+        return;
+      }
+      const content: string = this.readUriText(uris[0]);
+      JSON.parse(content);
+      const name: string = this.nextConfigName('导入');
+      this.writeTo(name, content);
+      this.activeConfig = name;
+      this.editingFile = name;
+      this.refreshConfigs();
+      toast('已导入 ' + name.replace('.json', ''));
+    } catch (e) {
+      toast('导入失败：' + (e as Error).message);
+    }
+  }
+
+  private createConfig(): void {
+    this.newConfigName = this.nextConfigName('配置').replace('.json', '');
+    this.createError = '';
+    this.showCreateDialog = true;
+  }
+
+  private doCreateConfig(): void {
+    let name: string = this.newConfigName.trim();
+    if (name.length === 0) {
+      this.createError = '请输入配置名称';
+      return;
+    }
+    if (!name.endsWith('.json')) {
+      name = name + '.json';
+    }
+    if (this.listConfigs().includes(name)) {
+      this.createError = '同名配置已存在';
+      return;
+    }
+    try {
+      this.writeTo(name, '');
+    } catch (e) {
+      this.createError = '创建失败：' + (e as Error).message;
+      return;
+    }
+    this.showCreateDialog = false;
+    this.editingFile = name;
+    this.editorText = '';
+    this.activeConfig = name;
+    this.refreshConfigs();
+    this.showEditor = true;
+  }
+
+  private shareConfig(): void {
+    this.shareConfigFile(this.activeConfig);
+  }
+
+  // ---------------- 订阅 ----------------
+  private async openSubscriptions(): Promise<void> {
+    this.subs = loadSubscriptions(this.ctxDir());
+    await this.ensureProviderFiles();
+    this.rebuildSubscriptionConfigs();
+    this.subUsage = [];
+    this.subUsageLoaded = false;
+    this.openSubPage('subscriptions');
+    this.loadSubUsage();
+  }
+
+  /** 订阅原文缺失时补下载（local provider 必须有文件，否则内核启动会失败） */
+  private async ensureProviderFiles(): Promise<void> {
+    for (let i = 0; i < this.subs.length; i++) {
+      const item: SubItem = this.subs[i];
+      let path: string = '';
+      try {
+        path = providerFilePath(this.ctxDir(), item);
+        if (fs.accessSync(path)) {
+          continue;
+        }
+      } catch (e) {
+        // 没文件，往下补
+      }
+      try {
+        const content: string = await downloadSubscription(item.url);
+        writeProviderFile(this.ctxDir(), item, content);
+      } catch (e) {
+        this.writeTo('sub-error.log', 'fail ' + item.name + ' url=' + item.url + ' err=' + (e as Error).message);
+        toast(item.name + ' 订阅下载失败：' + (e as Error).message);
+      }
+    }
+  }
+
+  /** 订阅配置是派生产物：每次进订阅页按当前模板重建，保证内核/模板升级后旧订阅也生效 */
+  private rebuildSubscriptionConfigs(): void {
+    if (this.subs.length === 0) {
+      return;
+    }
+    try {
+      const filesDir: string = this.ctxDir();
+      const template: string = this.subConfigTemplate();
+      for (let i = 0; i < this.subs.length; i++) {
+        const item: SubItem = this.subs[i];
+        try {
+          const text: string = buildSubscriptionConfig(template, filesDir, item);
+          this.writeTo(item.config, text);
+        } catch (e) {
+          // 单条失败不影响其他订阅
+        }
+      }
+    } catch (e) {
+      // 模板读不到就保留原配置
+    }
+  }
+
+  private subConfigTemplate(): string {
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    const raw: Uint8Array = ctx.resourceManager.getRawFileContentSync('config.json');
+    const text: string = util.TextDecoder.create('utf-8').decodeToString(raw);
+    return text.split('__RULES_DIR__').join(this.ctxDir() + '/abc')
+      .split('__FILES_DIR__').join(this.ctxDir());
+  }
+
+  private async loadSubUsage(): Promise<void> {
+    if (!this.running && !this.vpnOn) {
+      return;
+    }
+    if (this.apiBase.length === 0) {
+      return;
+    }
+    const out: string[] = [];
+    for (let i = 0; i < this.subs.length; i++) {
+      const u: SubUsage | null = await fetchSubscriptionUsage(this.apiBase, this.subs[i].tag);
+      if (u === null) {
+        out.push('');
+        continue;
+      }
+      const used: number = u.upload + u.download;
+      let s: string = '已用 ' + formatBytes(used) + ' / ' + formatBytes(u.total);
+      if (u.expire > 0) {
+        const d: Date = new Date(u.expire * 1000);
+        s += ' · ' + d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate() + ' 到期';
+      }
+      out.push(s);
+    }
+    this.subUsage = out;
+    this.subUsageLoaded = true;
+  }
+
+  private openSubDialog(): void {
+    this.subUrl = '';
+    this.subName = '';
+    this.subError = '';
+    this.showSubDialog = true;
+  }
+
+  private uniqueSubName(base: string): string {
+    const names: string[] = [];
+    for (let i = 0; i < this.subs.length; i++) {
+      names.push(this.subs[i].name);
+    }
+    let name: string = base;
+    let n: number = 2;
+    while (names.indexOf(name) >= 0) {
+      name = base + ' ' + n;
+      n++;
+    }
+    return name;
+  }
+
+  private async doAddSubscription(): Promise<void> {
+    if (this.subBusy) {
+      return;
+    }
+    const url: string = this.subUrl.trim();
+    if (!url.startsWith('http://') && !url.startsWith('https://')) {
+      this.subError = '请填写 http:// 或 https:// 开头的订阅地址';
+      return;
+    }
+    this.subBusy = true;
+    try {
+      const filesDir: string = this.ctxDir();
+      const template: string = this.subConfigTemplate();
+
+      let name: string = this.subName.trim();
+      if (name.length === 0) {
+        name = this.uniqueSubName('订阅');
+      }
+      const cfgName: string = name + '.json';
+      if (this.listConfigs().includes(cfgName)) {
+        this.subError = '同名配置已存在，换个名称';
+        return;
+      }
+
+      const item: SubItem = {
+        name: name,
+        url: url,
+        tag: name,
+        config: cfgName,
+        interval: '24h'
+      };
+      this.subError = '正在下载订阅…';
+      const content: string = await downloadSubscription(url);
+      writeProviderFile(filesDir, item, content);
+
+      const text: string = buildSubscriptionConfig(template, filesDir, item);
+      JSON.parse(text); // 生成结果自检，避免写出坏配置
+      try {
+        fs.mkdirSync(filesDir + '/providers', true);
+      } catch (e) {
+        // 目录已存在
+      }
+      this.writeTo(cfgName, text);
+
+      const items: SubItem[] = this.subs.slice(0);
+      items.push(item);
+      saveSubscriptions(filesDir, items);
+      this.subs = items;
+      this.showSubDialog = false;
+      this.activeConfig = cfgName;
+      this.configName = cfgName;
+      this.refreshConfigs();
+      this.activeConfig = cfgName;
+      this.configName = cfgName;
+      toast('已添加订阅，启动服务后由内核拉取节点');
+    } catch (e) {
+      this.subError = '生成配置失败：' + (e as Error).message;
+    } finally {
+      this.subBusy = false;
+    }
+  }
+
+  private applySubscription(item: SubItem): void {
+    this.activeConfig = item.config;
+    this.configName = item.config;
+    this.refreshConfigs();
+    this.activeConfig = item.config;
+    this.configName = item.config;
+    this.saveUiSettings();
+    toast('已切换到「' + item.name + '」，重启服务后生效');
+  }
+
+  private removeSubscription(item: SubItem): void {
+    try {
+      fs.unlinkSync(this.ctxDir() + '/' + item.config);
+    } catch (e) {
+      // 配置已被手工删除
+    }
+    const items: SubItem[] = this.subs.filter((s: SubItem) => s.name !== item.name);
+    saveSubscriptions(this.ctxDir(), items);
+    this.subs = items;
+    this.subUsage = [];
+    this.refreshConfigs();
+    toast('已删除订阅 ' + item.name);
+  }
+
+  private async updateSubscription(item: SubItem): Promise<void> {
+    toast('正在更新 ' + item.name + '…');
+    try {
+      const content: string = await downloadSubscription(item.url);
+      writeProviderFile(this.ctxDir(), item, content);
+      toast('已更新 ' + item.name + '，内核会自动重载（不生效就重启服务）');
+      this.loadSubUsage();
+    } catch (e) {
+      toast('更新失败：' + (e as Error).message);
+    }
+  }
+
+  private async shareConfigFile(name: string): Promise<void> {
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      const content: string = fs.readTextSync(ctx.filesDir + '/' + name);
+      const dp: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
+      const opts: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
+      opts.newFileNames = [name];
+      const uris: string[] = await dp.save(opts);
+      if (uris.length === 0) {
+        return;
+      }
+      const out = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(out.fd, content);
+      } finally {
+        fs.closeSync(out);
+      }
+      toast('已导出到所选位置');
+    } catch (e) {
+      toast('导出失败：' + (e as Error).message);
+    }
+  }
+
+  private readUriText(uri: string): string {
+    const file = fs.openSync(uri, fs.OpenMode.READ_ONLY);
+    try {
+      const stat = fs.statSync(file.fd);
+      const buf: ArrayBuffer = new ArrayBuffer(stat.size);
+      fs.readSync(file.fd, buf);
+      return util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf));
+    } finally {
+      fs.closeSync(file);
+    }
+  }
+
+  private writeTo(name: string, content: string): void {
+    const file = fs.openSync(this.ctxDir() + '/' + name,
+      fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+    try {
+      fs.writeSync(file.fd, content);
+    } finally {
+      fs.closeSync(file);
+    }
+  }
+
+  private writeDefaultTo(name: string): void {
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      const raw: Uint8Array = ctx.resourceManager.getRawFileContentSync('config.json');
+      const text: string = util.TextDecoder.create('utf-8').decodeToString(raw);
+      const filled: string = text.split('__RULES_DIR__').join(ctx.filesDir + '/abc')
+        .split('__FILES_DIR__').join(ctx.filesDir);
+      this.writeTo(name, filled);
+    } catch (e) {
+      toast('写入默认配置失败：' + (e as Error).message);
+    }
+  }
+
+  private openEditor(): void {
+    try {
+      this.editorText = fs.readTextSync(this.ctxDir() + '/' + this.editingFile);
+      this.showEditor = true;
+    } catch (e) {
+      toast('读取配置失败：' + (e as Error).message);
+    }
+  }
+
+  private saveConfig(): void {
+    try {
+      this.writeTo(this.editingFile, this.editorText);
+      this.activeConfig = this.editingFile;
+      this.refreshConfigs();
+      this.showEditor = false;
+      toast('已保存，重启内核后生效');
+    } catch (e) {
+      toast('保存失败：' + (e as Error).message);
+    }
+  }
+
+  private restoreDefaultConfig(): void {
+    this.writeDefaultTo(this.editingFile.length > 0 ? this.editingFile : this.activeConfig);
+    this.openEditor();
+    toast('已恢复默认内容');
+  }
+
+  /**
+   * 把「节点名 → 服务器地址」记下来，用于在连接面板里显示"隧道"入口。
+   * 静态节点直接从配置的 outbounds 里取；
+   * 订阅节点在配置文件里是没有 server 字段的（内核从 provider 动态加载），
+   * 所以还要读 provider 文件，并按内核的命名规则加上「订阅名/」前缀。
+   */
+  private loadNodeServers(): void {
+    const list: NodeServer[] = [];
+    let cfg: Record<string, Object> | undefined = undefined;
+    try {
+      const text: string = fs.readTextSync(this.ctxDir() + '/' + this.activeConfig);
+      cfg = JSON.parse(text) as Record<string, Object>;
+    } catch (e) {
+      cfg = undefined;
+    }
+    if (cfg !== undefined) {
+      const arr: Object[] = (cfg['outbounds'] as Object[]) ?? [];
+      this.collectNodeServers(arr, '', list);
+
+      const provs: Object[] = (cfg['providers'] as Object[]) ?? [];
+      for (let i = 0; i < provs.length; i++) {
+        const prov: Record<string, Object> = provs[i] as Record<string, Object>;
+        const ptag: string = prov['tag'] !== undefined ? prov['tag'].toString() : '';
+        const path: string = prov['path'] !== undefined ? prov['path'].toString() : '';
+        if (ptag.length === 0 || path.length === 0) {
+          continue;
+        }
+        try {
+          const ptext: string = fs.readTextSync(path);
+          const pobj: Record<string, Object> = JSON.parse(ptext) as Record<string, Object>;
+          const parr: Object[] = (pobj['outbounds'] as Object[]) ?? [];
+          this.collectNodeServers(parr, ptag + '/', list);
+        } catch (e) {
+          // provider 内容还没落盘就跳过
+        }
+      }
+    }
+    this.nodeServers = list;
+  }
+
+  private collectNodeServers(arr: Object[], prefix: string, list: NodeServer[]): void {
+    for (let i = 0; i < arr.length; i++) {
+      const rec: Record<string, Object> = arr[i] as Record<string, Object>;
+      const tag: string = rec['tag'] !== undefined ? rec['tag'].toString() : '';
+      const server: string = rec['server'] !== undefined ? rec['server'].toString() : '';
+      const port: string = rec['server_port'] !== undefined ? rec['server_port'].toString() : '';
+      if (tag.length > 0 && server.length > 0 && port.length > 0) {
+        list.push({ name: prefix + tag, addr: server + ':' + port });
+      }
+    }
+  }
+
+  // ---------------- 流量详情 ----------------
+  private async openTraffic(isUp: boolean): Promise<void> {
+    this.trafficMode = isUp ? 1 : 0;
+    this.showTraffic = true;
+    this.trafficRows = [];
+    await this.openConns(true);
+    this.buildTrafficRows();
+  }
+
+  private async refreshTraffic(): Promise<void> {
+    await this.openConns(true);
+    this.buildTrafficRows();
+  }
+
+  /** 按目标主机（没有 host 就用 IP:端口）聚合内核连接的上/下行 */
+  private buildTrafficRows(): void {
+    const map: Map<string, TrafficRow> = new Map();
+    for (let i = 0; i < this.connList.length; i++) {
+      const c: ConnDetail = this.connList[i];
+      if (c.type === 'tunnel') {
+        continue;
+      }
+      let key: string = c.host;
+      if (key.length === 0) {
+        key = c.destIP.length > 0 ? c.destIP + ':' + c.destPort : c.chain;
+      }
+      if (key.length === 0) {
+        continue;
+      }
+      const cur: TrafficRow | undefined = map.get(key);
+      if (cur === undefined) {
+        map.set(key, { label: key, up: c.upload, down: c.download, count: 1 });
+      } else {
+        cur.up += c.upload;
+        cur.down += c.download;
+        cur.count += 1;
+      }
+    }
+    const rows: TrafficRow[] = [];
+    map.forEach((v: TrafficRow) => {
+      rows.push(v);
+    });
+    const up: boolean = this.trafficMode === 1;
+    rows.sort((a: TrafficRow, b: TrafficRow) => up ? (b.up - a.up) : (b.down - a.down));
+    this.trafficRows = rows.slice(0, 12);
+  }
+
+  @Builder
+  TrafficChip(label: string, mode: number) {
+    Text(label)
+      .fontSize(13)
+      .fontColor(this.trafficMode === mode ? TEXT : TEXT_DIM)
+      .backgroundColor(this.trafficMode === mode ? CARD_BTN : CARD_INNER)
+      .height(32)
+      .layoutWeight(1)
+      .textAlign(TextAlign.Center)
+      .borderRadius(10)
+      .onClick(() => {
+        this.trafficMode = mode;
+        this.buildTrafficRows();
+      })
+  }
+
+  @Builder
+  TrafficPanel() {
+    Column() {
+      Column({ space: 10 }) {
+        Row({ space: 10 }) {
+          Text('流量详情').fontSize(17).fontColor(TEXT)
+          Blank()
+          Text('刷新').fontSize(13).fontColor(ACCENT).onClick(() => {
+            this.refreshTraffic();
+          })
+          Text('关闭').fontSize(13).fontColor(TEXT_DIM).onClick(() => {
+            this.showTraffic = false;
+          })
+        }
+        .width('100%')
+
+        Row({ space: 8 }) {
+          this.TrafficChip('按下载', 0)
+          this.TrafficChip('按上传', 1)
+        }
+        .width('100%')
+
+        Text('本次已用 ' + formatBytes(this.upTotal + this.downTotal) +
+          ' · 当前 ' + this.formatSpeed(this.upSpeed) + ' ↑ / ' + this.formatSpeed(this.downSpeed) + ' ↓')
+          .fontSize(11)
+          .fontColor(TEXT_DIM)
+          .width('100%')
+
+
+        Text('连接（按目标聚合）').fontSize(12).fontColor(TEXT_DIM).width('100%').margin({ top: 4 })
+
+        if (this.trafficRows.length === 0) {
+          Text('暂无连接').fontSize(13).fontColor(TEXT_DIM).width('100%').height(90)
+            .textAlign(TextAlign.Center)
+        }
+
+        List({ space: 6 }) {
+          ForEach(this.trafficRows, (r: TrafficRow) => {
+            ListItem() {
+              Row({ space: 8 }) {
+                Text(r.label).fontSize(13).fontColor(TEXT).layoutWeight(1).maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(r.count + ' 条').fontSize(11).fontColor(TEXT_DIM)
+                Text(this.trafficMode === 1 ? formatBytes(r.up) : formatBytes(r.down))
+                  .fontSize(12)
+                  .fontColor(TEXT_DIM)
+                  .width(78)
+                  .textAlign(TextAlign.End)
+              }
+              .width('100%')
+              .height(40)
+              .padding({ left: 10, right: 10 })
+              .borderRadius(10)
+              .backgroundColor(CARD_INNER)
+            }
+          }, (r: TrafficRow) => r.label)
+        }
+        .constraintSize({ maxHeight: 260 })
+        .scrollBar(BarState.Off)
+
+        Button('关闭')
+          .width('100%')
+          .height(44)
+          .margin({ top: 4 })
+          .backgroundColor(CARD_BTN)
+          .fontColor(TEXT)
+          .onClick(() => {
+            this.showTraffic = false;
+          })
+      }
+      .width('92%')
+      .padding(16)
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
+  private async openConns(silent: boolean = false): Promise<void> {
+    this.loadNodeServers();
+    if (!silent) {
+      this.showConns = true;
+    }
+    if (this.vpnOn) {
+      // VPN 模式下主进程连不上 9090，直接读扩展写的 traffic.json，别让面板先空 2.5 秒
+      this.refreshConnsFromFile();
+      return;
+    }
+    let raw: string = '';
+    try {
+      const client = http.createHttp();
+      const resp = await client.request(this.apiBase + '/connections', {
+        method: http.RequestMethod.GET,
+        connectTimeout: 2500,
+        readTimeout: 2500
+      });
+      client.destroy();
+      if (resp.responseCode === 200) {
+        raw = resp.result.toString();
+      }
+    } catch (e) {
+      raw = '';
+    }
+    if (raw === '') {
+      try {
+        raw = fs.readTextSync(this.ctxDir() + '/traffic.json');
+      } catch (e) {
+        raw = '';
+      }
+    }
+    this.buildConnList(raw);
+  }
+
+  private refreshConnsFromFile(): void {
+    let raw: string = '';
+    try {
+      raw = fs.readTextSync(this.ctxDir() + '/traffic.json');
+    } catch (e) {
+      raw = '';
+    }
+    this.buildConnList(raw);
+  }
+
+  private buildConnList(raw: string): void {
+    const list: ConnDetail[] = [];
+    if (raw !== '') {
+      try {
+        const obj: ConnResp = JSON.parse(raw) as ConnResp;
+        this.tunUpTotal = obj.uploadTotal ?? 0;
+        this.tunDownTotal = obj.downloadTotal ?? 0;
+        const arr: ConnItem[] = obj.connections ?? [];
+        for (let i = 0; i < arr.length && i < 200; i++) {
+          const item: ConnItem = arr[i];
+          const meta: ConnMeta = item.metadata ?? {} as ConnMeta;
+          const destIP: string = meta.destinationIP ?? '';
+          const destPort: string = meta.destinationPort ?? '';
+          const host: string = meta.host !== undefined && meta.host !== ''
+            ? meta.host : (destIP + ':' + destPort);
+          const chain: string[] = item.chains ?? [];
+          list.push({
+            id: item.id ?? '',
+            host: host,
+            chain: chain.join(' → '),
+            upload: item.upload ?? 0,
+            download: item.download ?? 0,
+            network: meta.network ?? '',
+            type: meta.type ?? '',
+            sourceIP: meta.sourceIP ?? '',
+            sourcePort: meta.sourcePort ?? '',
+            destIP: destIP,
+            destPort: destPort,
+            rule: item.rule ?? '',
+            rulePayload: item.rulePayload ?? '',
+            start: item.start ?? '',
+            processPath: meta.processPath ?? ''
+          });
+        }
+        const tunnelRows: ConnDetail[] = [];
+        const names: string[] = [];
+        const leaf: string = this.currentLeaf();
+        if (leaf.length > 0) {
+          names.push(leaf);
+        }
+        for (let i = 0; i < list.length; i++) {
+          const parts: string[] = list[i].chain.split(' → ');
+          for (let j = 0; j < parts.length; j++) {
+            if (names.indexOf(parts[j]) < 0) {
+              names.push(parts[j]);
+            }
+          }
+        }
+        const added: string[] = [];
+        for (let i = 0; i < this.nodeServers.length; i++) {
+          const ns: NodeServer = this.nodeServers[i];
+          if (names.indexOf(ns.name) < 0 || added.indexOf(ns.addr) >= 0) {
+            continue;
+          }
+          added.push(ns.addr);
+          tunnelRows.push(this.makeTunnelRow(ns.addr, ns.name));
+        }
+        if (tunnelRows.length === 0) {
+          tunnelRows.push(this.makeTunnelRow('—', ''));
+        }
+        this.connList = tunnelRows.concat(list);
+      } catch (e) {
+        // ignore
+      }
+    }
+    if (raw === '') {
+      this.connList = [this.makeTunnelRow('—', '')];
+    }
+    this.connUpdatedAt = this.hms();
+  }
+
+  private makeTunnelRow(addr: string, node: string): ConnDetail {
+    const c: number = addr.lastIndexOf(':');
+    const ip: string = c > 0 ? addr.substring(0, c) : addr;
+    const port: string = c > 0 ? addr.substring(c + 1) : '';
+    const chain: string = node.length > 0
+      ? '内核隧道 · ' + node + '（受保护，绕过 TUN）'
+      : '内核隧道（受保护，绕过 TUN）';
+    return {
+      id: 'tunnel:' + addr + ':' + node,
+      host: addr === '—' ? '隧道 → —' : '隧道 → ' + addr,
+      chain: chain,
+      upload: 0,
+      download: 0,
+      network: 'tcp',
+      type: 'tunnel',
+      sourceIP: '',
+      sourcePort: '',
+      destIP: ip,
+      destPort: port,
+      rule: 'protectProcessNet',
+      rulePayload: '',
+      start: '',
+      processPath: ''
+    };
+  }
+
+  /**
+   * 启动系统代理（VPN 扩展里的内核）。
+   * auto = true 时用于"启动服务"：失败会自动退回本机代理，不让服务起不来。
+   */
+  /** VPN 扩展在同一个 bundle 里，bundleName 从系统读取，避免换包名后启动失败 */
+  private vpnWant(): Want {
+    let name: string = 'com.singuedene.singbox';
+    try {
+      const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      if (info.name !== undefined && info.name.length > 0) {
+        name = info.name;
+      }
+    } catch (e) {
+      // 兜底用默认包名
+    }
+    return { bundleName: name, abilityName: 'VpnExtAbility' };
+  }
+
+  private startVpn(auto: boolean = false): void {
+    if (this.vpnOn || (this.starting && !auto)) {
+      return;
+    }
+    this.resetIface();
+    try {
+      // 用「当前激活的配置 + tun 入站」派生 VPN 配置，切配置/订阅在 VPN 模式下同样生效
+      const vctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      buildVpnConfigFromActive(vctx.filesDir, vctx.resourceManager, this.activeConfig);
+    } catch (e) {
+      // 派生失败时扩展会退回随包的 vpn-config.json
+    }
+    try {
+      // 本地内核和 VPN 扩展共用 cache.db，先停本地内核，避免扩展进程初始化缓存时等锁超时
+      if (this.running) {
+        nativeProbe.sbStop();
+        this.running = false;
+      }
+      this.vpnFailNotified = false;
+      this.statusText = '启动中…';
+      this.serviceMsg = '正在请求系统授权…';
+      try {
+        this.vpnLogOffset = fs.statSync(this.ctxDir() + '/vpn-test.log').size;
+      } catch (e) {
+        this.vpnLogOffset = 0;
+      }
+      const want: Want = this.vpnWant();
+      vpnExtension.startVpnExtensionAbility(want).then(() => {
+        this.vpnOn = true;
+        this.running = true;
+        this.statusText = '启动中…';
+        this.serviceMsg = '已启动，内核在 VPN 扩展进程内运行';
+      }).catch((e: Object) => {
+        this.vpnOn = false;
+        this.running = false;
+        this.starting = false;
+        if (auto) {
+          toast('VPN 启动失败，改用本机代理');
+          this.startLocalKernel();
+        } else {
+          this.statusText = '启动失败';
+          this.serviceMsg = '启动失败：' + JSON.stringify(e);
+        }
+      });
+    } catch (e) {
+      this.vpnOn = false;
+      this.running = false;
+      this.starting = false;
+      if (auto) {
+        toast('VPN 启动异常，改用本机代理');
+        this.startLocalKernel();
+      } else {
+        this.statusText = '启动失败';
+        this.serviceMsg = '异常：' + (e as Error).message;
+      }
+    }
+  }
+
+  private stopVpn(failed: boolean = false): void {
+    try {
+      const want: Want = this.vpnWant();
+      vpnExtension.stopVpnExtensionAbility(want).then(() => {
+        this.vpnOn = false;
+        this.running = false;
+        this.starting = false;
+        this.resetIface();
+        this.statusText = failed ? '启动失败' : '未启动';
+        if (!failed) {
+          this.serviceMsg = '已停止';
+        }
+      }).catch((e: Object) => {
+        this.starting = false;
+        this.serviceMsg = '停止失败：' + JSON.stringify(e);
+      });
+    } catch (e) {
+      this.starting = false;
+      this.serviceMsg = '异常：' + (e as Error).message;
+    }
+  }
+
+  /** 读取扩展进程写的 vpn-test.log，确认 tun 内核是真的起来了，而不是"开关已打开但没网" */
+  private checkVpnKernel(): void {
+    if (!this.vpnOn) {
+      return;
+    }
+    let raw: string = '';
+    try {
+      raw = fs.readTextSync(this.ctxDir() + '/vpn-test.log');
+    } catch (e) {
+      return;
+    }
+    if (raw.length <= this.vpnLogOffset) {
+      return;
+    }
+    const chunk: string = raw.substring(this.vpnLogOffset);
+    const idx: number = chunk.lastIndexOf('kernel state:');
+    if (idx < 0) {
+      return;
+    }
+    const rest: string = chunk.substring(idx);
+    const nl: number = rest.indexOf('\n');
+    const line: string = nl >= 0 ? rest.substring(0, nl) : rest;
+    if (line.includes('running')) {
+      if (this.statusText !== '已启动') {
+        this.statusText = '已启动';
+        this.serviceMsg = 'VPN 通道已建立，内核运行中';
+      }
+      this.starting = false;
+    } else if (line.includes('failed')) {
+      if (this.vpnFailNotified) {
+        return;
+      }
+      this.vpnFailNotified = true;
+      this.starting = false;
+      const reason: string = line.replace('kernel state: failed, ', '');
+      this.statusText = '启动失败';
+      this.serviceMsg = '内核启动失败：' + reason;
+      toast('VPN 内核启动失败：' + reason);
+      // 保留一个空转的 VPN 会直接断网，失败就立刻收掉
+      this.stopVpn(true);
+    }
+  }
+
+  private refreshState(): void {
+    this.running = nativeProbe.sbIsRunning() === 1;
+    this.statusText = this.running ? '已启动' : '未启动';
+    if (!this.running) {
+      this.logText = '服务未启动';
+    }
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      nativeProbe.sbSetLogDir(ctx.filesDir);
+    } catch (e) {
+      // ignore
+    }
+    this.api.setBase(this.apiBase);
+  }
+
+  private tick(): void {
+    this.tickCount = (this.tickCount + 1) % 4;
+    if (this.tickCount === 0 && (this.running || this.vpnOn)) {
+      this.loadGroups();
+    }
+    if (this.tickCount === 0 && this.vpnOn) {
+      this.checkVpnKernel();
+    }
+    if (!this.running && !this.vpnOn) {
+      this.memMB = 0;
+      this.heapMB = 0;
+      this.goroutines = 0;
+      return;
+    }
+    if (this.tickCount === 0) {
+      this.loadMemoryInfo();
+    }
+    if (this.tickCount === 0 && (this.showConns || this.showTraffic) && this.vpnOn) {
+      this.refreshConnsFromFile();
+    }
+    // 系统网卡计数：和状态栏右上角的速率同源，不受"只统计代理流量"影响
+    if (!this.ifaceInFlight) {
+      this.loadIfaceStats();
+    }
+    if (this.tab === 1 && !this.logPaused) {
+      this.loadLog();
+    }
+    // 上一次请求还没回来、或者正处于退避窗口内，就不再堆积新请求
+    if (this.statsInFlight || Date.now() < this.nextStatsAt) {
+      return;
+    }
+    this.loadStats();
+  }
+
+  private async loadStats(): Promise<void> {
+    this.statsInFlight = true;
+    const now: number = Date.now();
+    try {
+      if (this.vpnOn) {
+        // VPN 模式下内核跑在扩展进程，127.0.0.1:9090 从主进程不可达，
+        // 直接读扩展每秒写出的 traffic.json，避免每 500ms 发一次注定超时的请求。
+        this.applyConnFile();
+        this.nextStatsAt = now + 900;
+        return;
+      }
+      let ok: boolean = false;
+      const client = http.createHttp();
+      try {
+        const resp = await client.request(this.apiBase + '/connections', {
+          method: http.RequestMethod.GET,
+          connectTimeout: 1500,
+          readTimeout: 1500
+        });
+        if (resp.responseCode === 200) {
+          this.applyConnJson(resp.result.toString());
+          ok = true;
+        }
+      } catch (e) {
+        ok = false;
+      } finally {
+        client.destroy();
+      }
+      if (ok) {
+        this.apiFailCount = 0;
+        this.nextStatsAt = now + 500;
+      } else {
+        this.applyConnFile();
+        this.backoff(now);
+      }
+      try {
+        const stats: string = nativeProbe.sbStats();
+        const sobj: StatsJson = JSON.parse(stats) as StatsJson;
+        this.heapMB = sobj.mem;
+        this.goroutines = sobj.goroutines;
+      } catch (e) {
+        // ignore
+      }
+    } catch (e) {
+      this.applyConnFile();
+      this.backoff(now);
+    } finally {
+      this.statsInFlight = false;
+    }
+  }
+
+  /** 内核 API 连不上时逐步退避（1s / 1.5s / 2s），避免持续堆积超时请求 */
+  private backoff(now: number): void {
+    this.apiFailCount = Math.min(this.apiFailCount + 1, 3);
+    this.nextStatsAt = now + 500 * (this.apiFailCount + 1);
+  }
+
+  private applyConnFile(): void {
+    try {
+      const raw: string = fs.readTextSync(this.ctxDir() + '/traffic.json');
+      this.applyConnJson(raw);
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  private applyConnJson(raw: string): void {
+    try {
+      const obj: ConnResp = JSON.parse(raw) as ConnResp;
+      if (this.vpnOn && obj.memory !== undefined && obj.memory > 0) {
+        this.heapMB = Math.round(obj.memory / 1048576);
+      }
+      if (this.vpnOn && obj.pssKb !== undefined && obj.pssKb > 0) {
+        this.kernelPssMB = Math.round(obj.pssKb / 1024);
+      }
+      if (this.vpnOn && obj.rssKb !== undefined && obj.rssKb > 0) {
+        this.memMB = Math.round(obj.rssKb / 1024);
+      }
+      if (this.vpnOn && obj.goroutines !== undefined && obj.goroutines > 0) {
+        this.goroutines = obj.goroutines;
+      }
+      const up: number = obj.uploadTotal;
+      const down: number = obj.downloadTotal;
+      const conns: ConnItem[] = obj.connections ?? [];
+      // 代理流量：只统计经过内核的连接，和上面的系统流量区分开
+      const pNow: number = Date.now();
+      if (this.lastProxyUp >= 0) {
+        let pDt: number = pNow - this.lastProxyMs;
+        if (pDt <= 0 || pDt > 5000) {
+          pDt = 500;
+        }
+        const pUp: number = Math.max(0, (up - this.lastProxyUp) * 1000 / pDt);
+        const pDown: number = Math.max(0, (down - this.lastProxyDown) * 1000 / pDt);
+        this.proxyUp = Math.round(this.proxyUp * 0.35 + pUp * 0.65);
+        this.proxyDown = Math.round(this.proxyDown * 0.35 + pDown * 0.65);
+      }
+      this.lastProxyUp = up;
+      this.lastProxyDown = down;
+      this.lastProxyMs = pNow;
+      if (!this.ifaceStatsReady) {
+        // 拿不到系统网卡计数时，退回用 Clash 的累计值估算速度
+        const nowMs: number = Date.now();
+        let dtMs: number = nowMs - this.lastSampleMs;
+        if (dtMs <= 0 || dtMs > 5000) {
+          dtMs = 500;
+        }
+        const instUp: number = Math.max(0, (up - this.lastUp) * 1000 / dtMs);
+        const instDown: number = Math.max(0, (down - this.lastDown) * 1000 / dtMs);
+        this.upSpeed = Math.round(this.upSpeed * 0.35 + instUp * 0.65);
+        this.downSpeed = Math.round(this.downSpeed * 0.35 + instDown * 0.65);
+        this.lastSampleMs = nowMs;
+        this.lastUp = up;
+        this.lastDown = down;
+        this.upTotal = up;
+        this.downTotal = down;
+        this.pushHistory(this.upSpeed, this.downSpeed);
+      }
+      let outboundCount: number = 0;
+      const seen: string[] = [];
+      for (let i = 0; i < conns.length; i++) {
+        const chain: string[] = conns[i].chains ?? [];
+        if (chain.length > 0) {
+          const name: string = chain[0];
+          if (!seen.includes(name)) {
+            seen.push(name);
+            outboundCount++;
+          }
+        }
+      }
+      this.inboundCount = conns.length;
+      this.outboundCount = outboundCount;
+    } catch (e) {
+      // 忽略
+    }
+  }
+
+  /** 系统网卡流量清零，准备从 0 开始统计本次服务会话 */
+  private resetIface(): void {
+    this.ifaceStatsReady = false;
+    this.ifaceName = '';
+    this.ifaceRefreshAt = 0;
+    this.lastIfaceRx = -1;
+    this.lastIfaceTx = -1;
+    this.lastIfaceMs = 0;
+    this.ifaceBaseRx = -1;
+    this.ifaceBaseTx = -1;
+    this.ifaceHistMs = [];
+    this.ifaceHistRx = [];
+    this.ifaceHistTx = [];
+    this.upSpeed = 0;
+    this.downSpeed = 0;
+    this.upTotal = 0;
+    this.downTotal = 0;
+    this.proxyUp = 0;
+    this.proxyDown = 0;
+    this.lastProxyUp = -1;
+    this.lastProxyDown = -1;
+    this.lastProxyMs = 0;
+  }
+
+  private async tryIface(net: connection.NetHandle): Promise<string> {
+    try {
+      const props: connection.ConnectionProperties = await connection.getConnectionProperties(net);
+      const nic: string = props.interfaceName;
+      if (nic !== undefined && nic.length > 0) {
+        await statistics.getIfaceRxBytes(nic);
+        return nic;
+      }
+    } catch (e) {
+      // 该网卡不可查询，换下一个
+    }
+    return '';
+  }
+
+  /** 优先默认网卡；VPN 下默认网卡可能是 tun，枚举所有网卡找一个能读计数的 */
+  private async resolveIface(): Promise<string> {
+    try {
+      const def: connection.NetHandle = connection.getDefaultNetSync();
+      if (def !== undefined && def.netId !== 0) {
+        const nic: string = await this.tryIface(def);
+        if (nic.length > 0) {
+          return nic;
+        }
+      }
+    } catch (e) {
+      // 忽略，继续枚举
+    }
+    try {
+      const nets: connection.NetHandle[] = await connection.getAllNets();
+      for (let i = 0; i < nets.length; i++) {
+        const nic: string = await this.tryIface(nets[i]);
+        if (nic.length > 0) {
+          return nic;
+        }
+      }
+    } catch (e) {
+      // 忽略
+    }
+    return '';
+  }
+
+  /** 用系统网卡累计字节算实时速率，和状态栏右上角的口径一致 */
+  private async loadIfaceStats(): Promise<void> {
+    this.ifaceInFlight = true;
+    try {
+      const now: number = Date.now();
+      if (this.ifaceName.length === 0 || now >= this.ifaceRefreshAt) {
+        this.ifaceRefreshAt = now + 15000;
+        const nic: string = await this.resolveIface();
+        if (nic.length > 0 && nic !== this.ifaceName) {
+          this.ifaceName = nic;
+          this.lastIfaceRx = -1;
+          this.lastIfaceTx = -1;
+          this.ifaceHistMs = [];
+          this.ifaceHistRx = [];
+          this.ifaceHistTx = [];
+        }
+      }
+      if (this.ifaceName.length === 0) {
+        return;
+      }
+      const rx: number = await statistics.getIfaceRxBytes(this.ifaceName);
+      const tx: number = await statistics.getIfaceTxBytes(this.ifaceName);
+      const ms: number = Date.now();
+      if (this.lastIfaceRx < 0 || rx < this.lastIfaceRx || tx < this.lastIfaceTx) {
+        // 第一次采样，或网卡计数被清零：重新设基线
+        this.ifaceBaseRx = rx;
+        this.ifaceBaseTx = tx;
+        this.lastIfaceRx = rx;
+        this.lastIfaceTx = tx;
+        this.lastIfaceMs = ms;
+        this.ifaceHistMs = [];
+        this.ifaceHistRx = [];
+        this.ifaceHistTx = [];
+        this.ifaceStatsReady = true;
+        return;
+      }
+      this.lastIfaceRx = rx;
+      this.lastIfaceTx = tx;
+      this.lastIfaceMs = ms;
+      this.downTotal = Math.max(0, rx - this.ifaceBaseRx);
+      this.upTotal = Math.max(0, tx - this.ifaceBaseTx);
+      this.ifaceStatsReady = true;
+      // 保留最近 8 个采样（约 4 秒），用约 1.5 秒前的采样算平均速率，
+      // 抵消网卡计数 1 秒一跳的粒度，数值更接近状态栏
+      this.ifaceHistMs.push(ms);
+      this.ifaceHistRx.push(rx);
+      this.ifaceHistTx.push(tx);
+      while (this.ifaceHistMs.length > 8) {
+        this.ifaceHistMs.shift();
+        this.ifaceHistRx.shift();
+        this.ifaceHistTx.shift();
+      }
+      for (let i = 0; i < this.ifaceHistMs.length - 1; i++) {
+        const ageMs: number = ms - this.ifaceHistMs[i];
+        if (ageMs < 1200 || ageMs > 3000) {
+          continue;
+        }
+        const instDown: number = Math.max(0, (rx - this.ifaceHistRx[i]) * 1000 / ageMs);
+        const instUp: number = Math.max(0, (tx - this.ifaceHistTx[i]) * 1000 / ageMs);
+        this.downSpeed = Math.round(this.downSpeed * 0.4 + instDown * 0.6);
+        this.upSpeed = Math.round(this.upSpeed * 0.4 + instUp * 0.6);
+        this.pushHistory(this.upSpeed, this.downSpeed);
+        break;
+      }
+    } catch (e) {
+      this.ifaceStatsReady = false;
+      this.lastIfaceRx = -1;
+      this.lastIfaceTx = -1;
+    } finally {
+      this.ifaceInFlight = false;
+    }
+  }
+
+  private pushHistory(up: number, down: number): void {
+    const u: number[] = this.upHistory.slice();
+    const d: number[] = this.downHistory.slice();
+    u.push(up);
+    d.push(down);
+    while (u.length > 40) {
+      u.shift();
+      d.shift();
+    }
+    this.upHistory = u;
+    this.downHistory = d;
+  }
+
+  private barHeight(v: number): number {
+    const max: number = 36;
+    const peak: number = this.peak();
+    if (peak <= 0) {
+      return 2;
+    }
+    return Math.max(2, Math.round(v / peak * max));
+  }
+
+  private peak(): number {
+    let p: number = 0;
+    for (let i = 0; i < this.upHistory.length; i++) {
+      p = Math.max(p, this.upHistory[i]);
+    }
+    for (let i = 0; i < this.downHistory.length; i++) {
+      p = Math.max(p, this.downHistory[i]);
+    }
+    return p;
+  }
+
+  private formatSpeed(bytesPerSec: number): string {
+    if (bytesPerSec < 1024) {
+      return bytesPerSec + ' B/s';
+    }
+    if (bytesPerSec < 1024 * 1024) {
+      return (bytesPerSec / 1024).toFixed(1) + ' KB/s';
+    }
+    return (bytesPerSec / 1024 / 1024).toFixed(2) + ' MB/s';
+  }
+
+  private formatSize(bytes: number): string {
+    if (bytes < 1024) {
+      return bytes + ' B';
+    }
+    if (bytes < 1024 * 1024) {
+      return (bytes / 1024).toFixed(1) + ' KB';
+    }
+    return (bytes / 1024 / 1024).toFixed(1) + ' MB';
+  }
+
+  private async setMode(value: string): Promise<void> {
+    this.mode = value;
+    try {
+      const client = http.createHttp();
+      await client.request(this.apiBase + '/configs?mode=' + value, {
+        method: http.RequestMethod.PATCH,
+        connectTimeout: 3000,
+        readTimeout: 3000
+      });
+      client.destroy();
+      toast('模式已切换：' + value);
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  private loadLog(): void {
+    let raw: string = '';
+    try {
+      raw = this.readKernelLog();
+    } catch (e) {
+      raw = '';
+    }
+    if (raw === this.lastLogRaw) {
+      return;
+    }
+    this.lastLogRaw = raw;
+    const text: string = raw.replace(/\u001b\[[0-9;]*m/g, '');
+    const pieces: string[] = text.split('\n');
+    const lines: string[] = [];
+    for (let i = 0; i < pieces.length; i++) {
+      const l: string = pieces[i].trimEnd();
+      if (l.length > 0) {
+        lines.push(l);
+      }
+    }
+    this.allLogLines = lines.length > 400 ? lines.slice(lines.length - 400) : lines;
+    this.logUpdatedAt = this.hms();
+    this.rebuildLogLines();
+  }
+
+  private hms(): string {
+    const d: Date = new Date();
+    const p = (n: number): string => (n < 10 ? '0' + n : '' + n);
+    return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  }
+
+  /** 只读 kernel.log 的尾部 48 KB，避免把几百 MB 的老日志整个读进内存 */
+  private readKernelLog(): string {
+    const path: string = this.ctxDir() + '/kernel.log';
+    const stat = fs.statSync(path);
+    const maxBytes: number = 48 * 1024;
+    const start: number = stat.size > maxBytes ? stat.size - maxBytes : 0;
+    const len: number = stat.size - start;
+    if (len <= 0) {
+      return '';
+    }
+    const file = fs.openSync(path, fs.OpenMode.READ_ONLY);
+    try {
+      const buf: ArrayBuffer = new ArrayBuffer(len);
+      fs.readSync(file.fd, buf, { offset: start, length: len });
+      let text: string = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf));
+      if (start > 0) {
+        const nl: number = text.indexOf('\n');
+        if (nl >= 0) {
+          text = text.substring(nl + 1);
+        }
+      }
+      return text;
+    } finally {
+      fs.closeSync(file);
+    }
+  }
+
+  private rebuildLogLines(): void {
+    const out: string[] = [];
+    const q: string = this.logQuery.trim().toLowerCase();
+    for (let i = 0; i < this.allLogLines.length; i++) {
+      const l: string = this.allLogLines[i];
+      const lvl: number = this.lineLevel(l);
+      if (this.logLevel > 0 && lvl > 0 && lvl < this.logLevel) {
+        continue;
+      }
+      if (q.length > 0 && !l.toLowerCase().includes(q)) {
+        continue;
+      }
+      out.push(l);
+    }
+    this.logTotal = this.allLogLines.length;
+    this.logLines = out;
+    if (this.logFollow && !this.logPaused) {
+      this.scrollLogToEnd();
+    }
+  }
+
+  /** 从日志行里猜级别：0 未知 / 1 DEBUG / 2 INFO / 3 WARN / 4 ERROR */
+  private lineLevel(line: string): number {
+    if (line.includes('FATAL') || line.includes('ERROR')) {
+      return 4;
+    }
+    if (line.includes('WARN')) {
+      return 3;
+    }
+    if (line.includes('INFO')) {
+      return 2;
+    }
+    if (line.includes('DEBUG') || line.includes('TRACE')) {
+      return 1;
+    }
+    return 0;
+  }
+
+  private logLevelOptions(): string[] {
+    return ['全部', '调试及以上', '信息及以上', '警告及以上', '错误'];
+  }
+
+  private logLevelLabel(): string {
+    const opts: string[] = this.logLevelOptions();
+    if (this.logLevel >= 0 && this.logLevel < opts.length) {
+      return opts[this.logLevel];
+    }
+    return '全部';
+  }
+
+  private toggleLogPause(): void {
+    this.logPaused = !this.logPaused;
+    if (this.logPaused) {
+      toast('已停止刷新日志');
+      return;
+    }
+    this.logFollow = true;
+    this.loadLog();
+    this.scrollLogToEnd();
+    toast('已恢复日志');
+  }
+
+  private logStamp(): string {
+    const d: Date = new Date();
+    const p = (n: number): string => (n < 10 ? '0' + n : '' + n);
+    return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' +
+      p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+  }
+
+  private async saveLog(): Promise<void> {
+    if (this.logLines.length === 0) {
+      toast('暂无日志');
+      return;
+    }
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      const dp: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
+      const opts: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
+      opts.newFileNames = ['sing-box-log-' + this.logStamp() + '.txt'];
+      const uris: string[] = await dp.save(opts);
+      if (uris.length === 0) {
+        return;
+      }
+      const out = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(out.fd, this.logLines.join('\n'));
+      } finally {
+        fs.closeSync(out);
+      }
+      toast('已保存 ' + this.logLines.length + ' 行到所选位置');
+    } catch (e) {
+      toast('保存失败：' + (e as Error).message);
+    }
+  }
+
+  private deleteLogs(): void {
+    this.allLogLines = [];
+    this.logLines = [];
+    this.logTotal = 0;
+    this.lastLogRaw = '';
+    try {
+      const f = fs.openSync(this.ctxDir() + '/kernel.log',
+        fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      fs.closeSync(f);
+    } catch (e) {
+      // 文件不存在或无权限时只清空界面缓存
+    }
+    toast('日志已删除');
+  }
+
+  private logColor(line: string): ResourceColor {
+    if (line.includes('ERROR') || line.includes('FATAL')) {
+      return $r('app.color.log_error');
+    }
+    if (line.includes('WARN')) {
+      return $r('app.color.log_warn');
+    }
+    if (line.includes('DEBUG')) {
+      return $r('app.color.log_debug');
+    }
+    return $r('app.color.log_info');
+  }
+
+  private scrollLogToEnd(): void {
+    const scroll = (): void => {
+      try {
+        this.logScroller.scrollEdge(Edge.Bottom);
+      } catch (e) {
+        // scroll 未挂载时忽略
+      }
+    };
+    // 页面刚切换时 Scroll 可能还没完成布局，隔两档时间各滚一次
+    setTimeout(scroll, 120);
+    setTimeout(scroll, 420);
+  }
+
+  private memText(): string {
+    return this.memMB < 0 ? '—' : this.memMB + ' MB';
+  }
+
+  private totalRssMB(): number {
+    if (this.vpnOn) {
+      return this.memMB + this.appRssMB;
+    }
+    // 本地模式内核和 UI 在同一个进程里，不能重复相加
+    return this.memMB;
+  }
+
+  private totalPssMB(): number {
+    if (this.vpnOn) {
+      return this.kernelPssMB + this.appPssMB;
+    }
+    return this.kernelPssMB;
+  }
+
+  private memLine(rss: number, pss: number): string {
+    if (rss <= 0 && pss <= 0) {
+      return '—';
+    }
+    let out: string = '';
+    if (rss > 0) {
+      out = 'RSS ' + rss + ' MB';
+    }
+    if (pss > 0) {
+      out = out.length > 0 ? out + ' · PSS ' + pss + ' MB' : 'PSS ' + pss + ' MB';
+    }
+    return out;
+  }
+
+  /** 完整的内存实时数据：优先读 /proc/meminfo，读不到退回 hidebug.getSystemMemInfo */
+  private loadMemoryInfo(): void {
+    let ok: boolean = false;
+    try {
+      const text: string = fs.readTextSync('/proc/meminfo');
+      if (text.length > 0) {
+        const map: Record<string, number> = {};
+        const lines: string[] = text.split('\n');
+        for (let i = 0; i < lines.length; i++) {
+          const line: string = lines[i];
+          const idx: number = line.indexOf(':');
+          if (idx <= 0) {
+            continue;
+          }
+          const key: string = line.substring(0, idx).trim();
+          const kb: number = Number(line.substring(idx + 1).replace('kB', '').trim());
+          if (!isNaN(kb)) {
+            map[key] = kb;
+          }
+        }
+        const total: number = map['MemTotal'] ?? 0;
+        if (total > 0) {
+          this.sysTotalMB = Math.round(total / 1024);
+          this.sysFreeMB = Math.round((map['MemFree'] ?? 0) / 1024);
+          this.sysAvailMB = Math.round((map['MemAvailable'] ?? map['MemFree'] ?? 0) / 1024);
+          this.sysCachedMB = Math.round(((map['Cached'] ?? 0) + (map['Buffers'] ?? 0)) / 1024);
+          this.swapTotalMB = Math.round((map['SwapTotal'] ?? 0) / 1024);
+          this.swapFreeMB = Math.round((map['SwapFree'] ?? 0) / 1024);
+          this.sysUsedMB = Math.max(0, this.sysTotalMB - this.sysAvailMB);
+          ok = true;
+        }
+      }
+    } catch (e) {
+      ok = false;
+    }
+    if (!ok) {
+      try {
+        const info = hidebug.getSystemMemInfo();
+        this.sysTotalMB = Math.round(Number(info.totalMem) / 1024);
+        this.sysFreeMB = Math.round(Number(info.freeMem) / 1024);
+        this.sysAvailMB = Math.round(Number(info.availableMem) / 1024);
+        this.sysUsedMB = Math.max(0, this.sysTotalMB - this.sysAvailMB);
+        this.sysCachedMB = Math.max(0, this.sysAvailMB - this.sysFreeMB);
+        this.swapTotalMB = 0;
+        this.swapFreeMB = 0;
+      } catch (e) {
+        // ignore
+      }
+    }
+    try {
+      const info = hidebug.getSystemMemInfo();
+      this.sysTotalMB = Math.round(Number(info.totalMem) / 1024);
+      this.sysFreeMB = Math.round(Number(info.freeMem) / 1024);
+      this.sysAvailMB = Math.round(Number(info.availableMem) / 1024);
+      this.sysUsedMB = Math.max(0, this.sysTotalMB - this.sysAvailMB);
+      this.sysCachedMB = Math.max(0, this.sysAvailMB - this.sysFreeMB);
+      this.swapTotalMB = 0;
+      this.swapFreeMB = 0;
+    } catch (e) {
+      // ignore
+    }
+    if (!this.memAsyncInFlight && Date.now() >= this.nextMemAt) {
+      this.nextMemAt = Date.now() + 5000;
+      this.memAsyncInFlight = true;
+      hidebug.getAppNativeMemInfoAsync().then((info) => {
+        this.appPssMB = Math.round(Number(info.pss) / 1024);
+        this.appRssMB = Math.round(Number(info.rss) / 1024);
+        if (!this.vpnOn) {
+          this.memMB = this.appRssMB;
+          this.kernelPssMB = this.appPssMB;
+        }
+        this.memAsyncInFlight = false;
+      }).catch(() => {
+        this.memAsyncInFlight = false;
+      });
+    }
+    this.memUpdatedAt = this.hms();
+  }
+
+  private gbText(mb: number): string {
+    if (mb <= 0) {
+      return '—';
+    }
+    return (mb / 1024).toFixed(1) + ' GB';
+  }
+
+  private memPercent(): number {
+    if (this.sysTotalMB <= 0) {
+      return 0;
+    }
+    return Math.round(this.sysUsedMB * 100 / this.sysTotalMB);
+  }
+
+  private sysSummary(): string {
+    if (this.sysTotalMB <= 0) {
+      return '';
+    }
+    return '系统 ' + this.memPercent() + '% · ' + this.gbText(this.sysUsedMB) + ' / ' + this.gbText(this.sysTotalMB);
+  }
+
+  private swapText(): string {
+    if (this.swapTotalMB <= 0) {
+      return '—';
+    }
+    return this.gbText(this.swapTotalMB - this.swapFreeMB) + ' / ' + this.gbText(this.swapTotalMB);
+  }
+
+  private badgeText(n: number): string {
+    return n > 99 ? '99+' : n + '';
+  }
+
+  private goroutineText(): string {
+    return this.goroutines < 0 ? '—' : this.goroutines + '';
+  }
+
+  /** 启动服务 = 自动开启系统代理（VPN）；VPN 不可用时退回本机代理 */
+  private startKernel(): void {
+    if (this.starting || this.running || this.vpnOn) {
+      return;
+    }
+    this.resetIface();
+    this.starting = true;
+    this.statusText = '启动中…';
+    this.startVpn(true);
+  }
+
+  private async startLocalKernel(): Promise<void> {
+    if (this.starting) {
+      return;
+    }
+    this.starting = true;
+    this.statusText = '启动中…';
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      const cfg: string = prepareKernelConfig(ctx.filesDir, ctx.resourceManager, this.activeConfig);
+      this.clearLog();
+      trimKernelLogs(ctx.filesDir);
+      nativeProbe.sbSetLogDir(ctx.filesDir);
+      const ret: string = nativeProbe.sbStart(cfg);
+      if (ret !== '' && ret !== 'ok') {
+        this.starting = false;
+        this.statusText = '启动失败';
+        toast('启动失败：' + ret);
+        return;
+      }
+      for (let i = 0; i < 60; i++) {
+        await this.sleep(500);
+        const st: number = nativeProbe.sbState();
+        if (st === 2) {
+          this.running = true;
+          this.starting = false;
+          this.statusText = '已启动';
+          this.apiBase = 'http://127.0.0.1:9090';
+          this.api.setBase(this.apiBase);
+          this.loadGroups();
+          return;
+        }
+        if (st === 3) {
+          this.starting = false;
+          this.statusText = '启动失败';
+          toast('启动失败：' + nativeProbe.sbLastError());
+          return;
+        }
+      }
+      this.starting = false;
+      this.statusText = '启动超时';
+    } catch (e) {
+      this.starting = false;
+      this.statusText = '启动异常';
+      toast('异常：' + (e as Error).message);
+    }
+  }
+
+  private async stopKernel(): Promise<void> {
+    try {
+      if (this.vpnOn) {
+        this.stopVpn();
+      }
+      nativeProbe.sbStop();
+      this.running = false;
+      this.starting = false;
+      this.statusText = '未启动';
+      this.resetIface();
+      // 停服务后保留最后一次日志，方便回看失败原因
+      this.upSpeed = 0;
+      this.downSpeed = 0;
+      this.upHistory = [];
+      this.downHistory = [];
+      this.inboundCount = 0;
+      this.outboundCount = 0;
+      this.memMB = 0;
+      this.heapMB = 0;
+      this.goroutines = 0;
+    } catch (e) {
+      toast('停止失败：' + (e as Error).message);
+    }
+  }
+
+  private clearLog(): void {
+    this.allLogLines = [];
+    this.logLines = [];
+    this.logTotal = 0;
+    this.lastLogRaw = '';
+    this.logText = '服务未启动';
+  }
+
+  private async applySelection(group: string, target: string): Promise<void> {
+    try {
+      await this.api.select(group, target);
+      toast('已切换 ' + group + ' → ' + target);
+    } catch (e) {
+      toast('切换失败：' + (e as Error).message);
+    }
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise<void>((resolve: () => void) => {
+      setTimeout(() => {
+        resolve();
+      }, ms);
+    });
+  }
+}

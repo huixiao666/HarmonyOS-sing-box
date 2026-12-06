@@ -133,7 +133,25 @@ function dropIfTooLarge(path: string, maxBytes: number): void {
  * 启动前清理过大的日志，避免界面每 500ms 读几十 MB 的老日志。
  */
 export function trimKernelLogs(filesDir: string): void {
-  dropIfTooLarge(filesDir + '/' + KERNEL_LOG_NAME, 512 * 1024);
+  // 每次启动都从干净的日志开始：上一次的留一份 kernel.prev.log，避免日志页里叠出多份"启动块"
+  const current: string = filesDir + '/' + KERNEL_LOG_NAME;
+  try {
+    if (fs.accessSync(current)) {
+      const file = fs.openSync(current, fs.OpenMode.READ_ONLY);
+      const size: number = fs.statSync(file.fd).size;
+      fs.closeSync(file);
+      if (size > 0) {
+        try {
+          fs.unlinkSync(filesDir + '/kernel.prev.log');
+        } catch (e) {
+          // 旧备份不存在
+        }
+        fs.renameSync(current, filesDir + '/kernel.prev.log');
+      }
+    }
+  } catch (e) {
+    // 清理失败不影响启动
+  }
   dropIfTooLarge(filesDir + '/go-stderr.log', 4 * 1024 * 1024);
 }
 

@@ -6086,14 +6086,18 @@ struct Index {
     if (line.includes('outbound connection to www.google.com')) {
       return true;
     }
+    // urltest 自身的每轮探测（DEBUG）
+    if (line.includes('urltest[')) {
+      return true;
+    }
     return false;
   }
 
   /** 压掉日志前缀（时区日期 + 连接ID/耗时），一行里能放下真正有用的部分 */
   private compactLog(line: string): string {
     let s: string = line;
-    // 时间：只留 HH:mm:ss
-    s = s.replace(/^[+-]\d{4} \d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2}) /, '$1 ');
+    // 时间前缀整段去掉（要看时间点一下进详情，里面是原文）
+    s = s.replace(/^[+-]\d{4} \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} /, '');
     // 连接 ID / 耗时：[4034529448 56ms]
     s = s.replace(/\[\d+ [\d.]+(?:ms|s|µs)\] ?/g, '');
     // 节点名里的机场延迟标注：[219ms]

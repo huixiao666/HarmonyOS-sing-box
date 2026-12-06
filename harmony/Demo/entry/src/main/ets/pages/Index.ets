@@ -6094,36 +6094,89 @@ struct Index {
   }
 
   /** 压掉日志前缀（时区日期 + 连接ID/耗时），一行里能放下真正有用的部分 */
+  /** rule_set 列表压缩：[microsoft-cn apple-cn games-cn cn] → [cn +3] */
+  private compactRuleSet(s: string): string {
+    let out: string = s;
+    let idx: number = out.indexOf('rule_set=[');
+    while (idx >= 0) {
+      const start: number = idx + 'rule_set=['.length;
+      const close: number = out.indexOf(']', start);
+      if (close < 0) {
+        break;
+      }
+      const body: string = out.substring(start, close);
+      const raw: string[] = body.split(' ');
+      const items: string[] = [];
+      for (let i = 0; i < raw.length; i++) {
+        if (raw[i].length > 0) {
+          items.push(raw[i]);
+        }
+      }
+      let repl: string = body;
+      if (items.length > 1) {
+        repl = items[items.length - 1] + ' +' + (items.length - 1);
+      }
+      out = out.substring(0, start) + repl + out.substring(close);
+      idx = out.indexOf('rule_set=[', start + repl.length);
+    }
+    return out;
+  }
+
+  /** 把内核日志压到「级别 + 组件 + 关键信息」一行以内；完整原文留给详情弹窗 */
   private compactLog(line: string): string {
     let s: string = line;
-    // 时间前缀整段去掉（要看时间点一下进详情，里面是原文）
+    // 时间前缀整段去掉（要点看时间就点进详情）
     s = s.replace(/^[+-]\d{4} \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} /, '');
     // 连接 ID / 耗时：[4034529448 56ms]
     s = s.replace(/\[\d+ [\d.]+(?:ms|s|µs)\] ?/g, '');
     // 节点名里的机场延迟标注：[219ms]
     s = s.replace(/\[\d+ms\]/g, '');
-    // provider 前缀：edgetunnel/JP 电信优选 → JP 电信优选
-    s = s.replace(/\[[^\/\[\]]+\//g, '[');
-    // inbound/tun[tun-in]: → tun:      outbound/vless[节点]: → vless[节点]:
+
+    // urltest 要在组件前缀被削掉之前处理
+    s = s.replace(/outbound\/urltest\[[^\]]*\]: /g, 'urltest: ');
+    s = s.replace('urltest: outbound edgetunnel/', 'urltest: ');
+    s = s.replace(/urltest: (.*?) available: /g, 'urltest: $1 ');
+    s = s.replace(/urltest: (.*?) unavailable: .*/g, 'urltest: $1 timeout');
+
+    // 组件前缀：inbound/tun[tun-in]: → tun:   outbound/vless[节点]: → vless[节点]:
     s = s.replace(/(inbound|outbound)\/([a-z0-9-]+)\[([^\[\]]*)\]: /g, '$2[$3]: ');
     s = s.replace(/\btun\[tun-in\]: /g, 'tun: ');
-    // 冗长的动词换成箭头（详情里仍是原文）
+    s = s.replace(/\[edgetunnel\//g, '[');
+
+    // router / dns 的规则命中
+    s = s.replace(/router: (pre-)?match\[\d+\] /g, 'router: ');
+    s = s.replace(/dns: (pre-)?match\[\d+\] /g, 'dns: ');
+    s = s.replace('router: inbound=tun-in => ', 'router: tun-in => ');
+    s = s.replace('router: sniffed packet protocol: ', 'router: ');
+    s = s.replace(/router: sniffed protocol: (\w+), domain: (\S+)/g, 'router: $1 $2');
+    s = s.replace('router: port=53 || protocol=dns => hijack-dns', 'router: dns => hijack-dns');
+    s = s.replace(/=> route-options\(([^)]+)\)/g, '=> $1');
+    s = s.replace(/=> route\(([^)]+)\)/g, '=> ($1)');
+    s = this.compactRuleSet(s);
+
+    // DNS 查询/应答
+    s = s.replace('dns: exchange ', 'dns: ');
+    s = s.replace(/dns: exchanged ([A-Z]+) (\S+) \d+ IN [A-Z]+ .*/g, 'dns: $2 IN $1');
+    s = s.replace(/dns: cached ([A-Z]+) (\S+) \d+ IN [A-Z]+ .*/g, 'dns: $2 IN $1 ✓');
+    s = s.replace(/dns: exchanged (\S+) NOERROR \d+/g, 'dns: $1 NOERROR');
+    s = s.replace(/dns: cached (\S+) NOERROR \d+/g, 'dns: $1 NOERROR ✓');
+
+    // 动词换箭头
     s = s.replace('outbound connection to ', '→ ');
     s = s.replace('inbound connection from ', '← ');
     s = s.replace('inbound connection to ', '→ ');
     s = s.replace('inbound DNS packet from ', 'DNS← ');
     s = s.replace('inbound packet connection from ', 'pkt← ');
     s = s.replace('inbound packet connection to ', 'pkt→ ');
-    s = s.replace('dns: exchanged ', 'DNS ');
-    s = s.replace('dns: cached ', 'DNS✓ ');
-    s = s.replace('dns: lookup ', 'DNS? ');
-    // 级别保持完整（TRACE/DEBUG/INFO/WARN/ERROR/FATAL），压缩的是后面的描述
+
+    // 其他冗长措辞
     s = s.replace('is unreferenced, closing idle connections', 'unreferenced');
+    s = s.replace('reference: ', 'ref: ');
+    s = s.replace('ref: outbound/', 'ref: ');
     s = s.replace('restful api listening at ', 'api @ ');
     s = s.replace('tcp server started at ', 'tcp @ ');
     s = s.replace('enable offload: check IFF_VNET_HDR enabled: ', 'offload: ');
     s = s.replace('tun: started at tun', 'tun: started');
-    s = s.replace('creating stack', 'creating stack');
     return s;
   }
   private rebuildLogLines(): void {

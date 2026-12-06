@@ -205,7 +205,11 @@ export function buildVpnConfigFromActive(filesDir: string, mgr: resourceManager.
   const rulesDir: string = filesDir + '/abc';
   baseText = baseText.replace(/"path":\s*"[^"]*\{tag\}\.srs"/g, '"path": "' + rulesDir + '/{tag}.srs"');
   baseText = baseText.replace(/"path":\s*"[^"]*\{tag\}\.json"/g, '"path": "' + rulesDir + '/{tag}.json"');
-  baseText = baseText.replace(/"path":\s*"[^"]*[\/\\]([^"\/\\]+\.(?:srs|json))"/g, '"path": "' + rulesDir + '/$1"');
+  // 只改「规则集」：.srs 一律归位；.json 只处理外部绝对路径（Windows 盘符），
+  // 否则会把 providers 的 xxx.nodes.json 也错改到 abc/ 下。
+  baseText = baseText.replace(/"path":\s*"[^"]*[\/\\]([^"\/\\]+\.srs)"/g, '"path": "' + rulesDir + '/$1"');
+  baseText = baseText.replace(/"path":\s*"[A-Za-z]:[\/\\][^"]*[\/\\]([^"\/\\]+\.json)"/g,
+    '"path": "' + rulesDir + '/$1"');
 
   const rawVpn: Uint8Array = mgr.getRawFileContentSync(VPN_CONFIG_NAME);
   const vpnText: string = fillPlaceholders(util.TextDecoder.create('utf-8').decodeToString(rawVpn), filesDir);

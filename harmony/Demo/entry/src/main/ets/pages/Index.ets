@@ -124,6 +124,39 @@ interface ConnResp {
   tunnels?: string[];
 }
 
+/** 日志列表数据源：2000 行用 LazyForEach 只渲染可见项，避免一次建几千个 Text 节点 */
+class LogDataSource implements IDataSource {
+  private items: string[] = [];
+  private listeners: DataChangeListener[] = [];
+
+  totalCount(): number {
+    return this.items.length;
+  }
+
+  getData(index: number): string {
+    return this.items[index];
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    if (this.listeners.indexOf(listener) < 0) {
+      this.listeners.push(listener);
+    }
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    const pos: number = this.listeners.indexOf(listener);
+    if (pos >= 0) {
+      this.listeners.splice(pos, 1);
+    }
+  }
+
+  setItems(items: string[]): void {
+    this.items = items;
+    for (let i = 0; i < this.listeners.length; i++) {
+      this.listeners[i].onDataReloaded();
+    }
+  }
+}
 @Entry
 @Component
 struct Index {
@@ -296,6 +329,7 @@ struct Index {
   private apiFailCount: number = 0;
   private nextStatsAt: number = 0;
   private logScroller: Scroller = new Scroller();
+  private logSource: LogDataSource = new LogDataSource();
   private allLogLines: string[] = [];
   private lastLogRaw: string = '';
   private vpnLogOffset: number = 0;
@@ -927,9 +961,9 @@ struct Index {
         .layoutWeight(1)
         .justifyContent(FlexAlign.Center)
       } else {
-        Scroll(this.logScroller) {
-          Column({ space: 1 }) {
-            ForEach(this.logLines, (line: string, idx: number) => {
+        List({ scroller: this.logScroller, space: 1 }) {
+          LazyForEach(this.logSource, (line: string, idx: number) => {
+            ListItem() {
               Text(line)
                 .fontSize(11)
                 .lineHeight(15)
@@ -937,17 +971,15 @@ struct Index {
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .width('100%')
+                .padding({ left: 20, right: 20 })
                 .onClick(() => {
                   this.logDetail = idx < this.logOriginals.length ? this.logOriginals[idx] : line;
                 })
-            }, (line: string, idx: number) => idx + '|' + line)
-          }
-          .alignItems(HorizontalAlign.Start)
-          .width('100%')
-          .padding({ left: 20, right: 20, bottom: 40 })
+            }
+          }, (line: string, idx: number) => idx + '|' + line)
         }
         .layoutWeight(1)
-        .align(Alignment.Top)
+        .padding({ bottom: 40 })
         .scrollBar(BarState.Off)
       }
     }
@@ -6037,7 +6069,7 @@ struct Index {
         lines.push(l);
       }
     }
-    this.allLogLines = lines.length > 400 ? lines.slice(lines.length - 400) : lines;
+    this.allLogLines = lines.length > 2000 ? lines.slice(lines.length - 2000) : lines;
     this.logUpdatedAt = this.hms();
     this.rebuildLogLines();
   }
@@ -6048,11 +6080,11 @@ struct Index {
     return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
   }
 
-  /** 只读 kernel.log 的尾部 48 KB，避免把几百 MB 的老日志整个读进内存 */
+  /** 只读 kernel.log 的尾部 512 KB（约 2000 行），避免把老日志整个读进内存 */
   private readKernelLog(): string {
     const path: string = this.ctxDir() + '/kernel.log';
     const stat = fs.statSync(path);
-    const maxBytes: number = 48 * 1024;
+    const maxBytes: number = 512 * 1024;
     const start: number = stat.size > maxBytes ? stat.size - maxBytes : 0;
     const len: number = stat.size - start;
     if (len <= 0) {
@@ -6201,6 +6233,7 @@ struct Index {
     this.logTotal = this.allLogLines.length;
     this.logLines = out;
     this.logOriginals = orig;
+    this.logSource.setItems(out);
     if (this.logFollow && !this.logPaused) {
       this.scrollLogToEnd();
     }

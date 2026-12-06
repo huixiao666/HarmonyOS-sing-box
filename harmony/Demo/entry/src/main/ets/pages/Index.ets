@@ -6117,6 +6117,13 @@ struct Index {
     s = s.replace('dns: exchanged ', 'DNS ');
     s = s.replace('dns: cached ', 'DNS✓ ');
     s = s.replace('dns: lookup ', 'DNS? ');
+    // 级别缩成单字母（颜色另行判断）
+    s = s.replace(/^TRACE /, 'T ');
+    s = s.replace(/^DEBUG /, 'D ');
+    s = s.replace(/^INFO /, 'I ');
+    s = s.replace(/^WARN /, 'W ');
+    s = s.replace(/^ERROR /, 'E ');
+    s = s.replace(/^FATAL /, 'F ');
     return s;
   }
   private rebuildLogLines(): void {
@@ -6236,13 +6243,14 @@ struct Index {
   }
 
   private logColor(line: string): ResourceColor {
-    if (line.includes('ERROR') || line.includes('FATAL')) {
+    // 显示行是压缩过的：级别是单字母前缀（E/F 错误、W 警告、D/T 调试）
+    if (line.startsWith('E ') || line.startsWith('F ')) {
       return $r('app.color.log_error');
     }
-    if (line.includes('WARN')) {
+    if (line.startsWith('W ')) {
       return $r('app.color.log_warn');
     }
-    if (line.includes('DEBUG')) {
+    if (line.startsWith('D ') || line.startsWith('T ')) {
       return $r('app.color.log_debug');
     }
     return $r('app.color.log_info');

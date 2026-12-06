@@ -200,6 +200,12 @@ export function buildVpnConfigFromActive(filesDir: string, mgr: resourceManager.
   if (parentDir.length > 0) {
     baseText = baseText.split(parentDir + '/abc').join(filesDir + '/abc');
   }
+  // 外部导入的配置（比如 Windows 版）里 rule_set 用的是本机绝对路径，
+  // 在手机上必然不存在：统一改指向当前内核目录下的 abc。
+  const rulesDir: string = filesDir + '/abc';
+  baseText = baseText.replace(/"path":\s*"[^"]*\{tag\}\.srs"/g, '"path": "' + rulesDir + '/{tag}.srs"');
+  baseText = baseText.replace(/"path":\s*"[^"]*\{tag\}\.json"/g, '"path": "' + rulesDir + '/{tag}.json"');
+  baseText = baseText.replace(/"path":\s*"[^"]*[\/\\]([^"\/\\]+\.(?:srs|json))"/g, '"path": "' + rulesDir + '/$1"');
 
   const rawVpn: Uint8Array = mgr.getRawFileContentSync(VPN_CONFIG_NAME);
   const vpnText: string = fillPlaceholders(util.TextDecoder.create('utf-8').decodeToString(rawVpn), filesDir);

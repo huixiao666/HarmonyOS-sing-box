@@ -6,6 +6,7 @@ import nativeProbe from 'libentry.so';
 import { http, vpnExtension, connection, statistics, socket } from '@kit.NetworkKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
+import { resourceManager } from '@kit.LocalizationKit';
 import { hidebug } from '@kit.PerformanceAnalysisKit';
 import { FaultLogger } from '@kit.PerformanceAnalysisKit';
 import { ClashApi, ProxyEntry, toast } from '../common/ClashApi';
@@ -2550,9 +2551,66 @@ struct Index {
     }
   }
 
+  /** 把内置 rawfile/abc 下的规则集全部写回工作目录，返回写入个数 */
+  private restoreLocalRuleSets(): number {
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    const mgr: resourceManager.ResourceManager = ctx.resourceManager;
+    const dir: string = this.ctxDir() + '/abc';
+    try {
+      fs.mkdirSync(dir);
+    } catch (e) {
+      // 已存在
+    }
+    let names: string[] = [];
+    try {
+      names = mgr.getRawFileListSync('abc');
+    } catch (e) {
+      names = [];
+    }
+    let ok: number = 0;
+    for (let i = 0; i < names.length; i++) {
+      try {
+        const raw: Uint8Array = mgr.getRawFileContentSync('abc/' + names[i]);
+        const f = fs.openSync(dir + '/' + names[i],
+          fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+        try {
+          fs.writeSync(f.fd, raw.buffer);
+          ok++;
+        } finally {
+          fs.closeSync(f);
+        }
+      } catch (e) {
+        // 单个失败不影响其它
+      }
+    }
+    return ok;
+  }
+
+  /** 销毁：清空规则集（本地 + 远程缓存）+ 缓存/日志，然后恢复内置本地规则集 */
   private wipeCoreData(): void {
-    const names: string[] = ['kernel.log', 'go-stderr.log', 'traffic.json', 'cache.db',
-      'vpn-test.log', 'log-level.json'];
+    if (this.running || this.vpnOn) {
+      toast('请先停止服务再销毁');
+      return;
+    }
+    // 1. 规则集目录：本地 srs/json 与将来下载的远程规则集都在这里
+    const rulesDir: string = this.ctxDir() + '/abc';
+    let removed: number = 0;
+    try {
+      const names: string[] = fs.listFileSync(rulesDir);
+      for (let i = 0; i < names.length; i++) {
+        try {
+          fs.unlinkSync(rulesDir + '/' + names[i]);
+          removed++;
+        } catch (e) {
+          // 跳过
+        }
+      }
+    } catch (e) {
+      // 目录不存在
+    }
+    // 2. 缓存与日志（cache.db 里有 fakeip / 远程规则集的缓存）
+    const names: string[] = ['kernel.log', 'kernel.prev.log', 'go-stderr.log', 'traffic.json',
+      'cache.db', 'vpn-test.log', 'vpn-active.json', 'sub-error.log'];
     for (let i = 0; i < names.length; i++) {
       try {
         fs.unlinkSync(this.ctxDir() + '/' + names[i]);
@@ -2560,8 +2618,10 @@ struct Index {
         // 不存在就跳过
       }
     }
+    // 3. 恢复内置本地规则集
+    const restored: number = this.restoreLocalRuleSets();
     this.computeDataSize();
-    toast('已清理内核数据');
+    toast('已清理 ' + removed + ' 个规则集并恢复 ' + restored + ' 个内置规则集');
   }
 
   @Builder

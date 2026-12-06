@@ -11,7 +11,7 @@ import { webview } from '@kit.ArkWeb';
 import { resourceManager } from '@kit.LocalizationKit';
 import { hidebug } from '@kit.PerformanceAnalysisKit';
 import { FaultLogger } from '@kit.PerformanceAnalysisKit';
-import { ClashApi, ProxyEntry, toast } from '../common/ClashApi';
+import { ClashApi, ProxyEntry, toast, parseProxies } from '../common/ClashApi';
 import { prepareKernelConfig, trimKernelLogs, getKernelLogLevel, setKernelLogLevel,
   buildVpnConfigFromActive, getActiveKernel, setActiveKernel, kernelDir, migrateLegacyLayout, fixLegacyPaths,
   KERNEL_REF1ND, KERNEL_OFFICIAL, KernelApi } from '../common/KernelConfig';
@@ -5033,6 +5033,15 @@ struct Index {
       const snap = await this.api.snapshot();
       this.groups = snap.groups;
       this.nodes = snap.nodes;
+      return;
+    } catch (e) {
+      // VPN 模式下主进程连不上 127.0.0.1:9090，回退读扩展写出的 proxies.json
+    }
+    try {
+      const raw: string = fs.readTextSync(this.ctxDir() + '/proxies.json');
+      const snap2 = parseProxies(raw);
+      this.groups = snap2.groups;
+      this.nodes = snap2.nodes;
     } catch (e) {
       // ignore
     }

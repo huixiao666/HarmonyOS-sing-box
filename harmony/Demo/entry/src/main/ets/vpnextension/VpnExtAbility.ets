@@ -124,6 +124,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       this.log('sbStart => ' + (result === '' ? 'ok(async)' : result));
       this.startNetRefresh();
       this.startStatsWriter();
+      this.startProxySnapshot();
       this.pollKernelState();
     } catch (e) {
       this.log('startKernelWithTun failed: ' + (e as Error).message);
@@ -203,6 +204,30 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     }, 1000);
   }
 
+  /** 主进程读不到 127.0.0.1:9090（跨进程），由扩展把 /proxies 结果写到文件供界面显示延迟 */
+  private startProxySnapshot(): void {
+    setInterval(() => {
+      const client = http.createHttp();
+      client.request('http://127.0.0.1:9090/proxies', {
+        method: http.RequestMethod.GET,
+        connectTimeout: 2000,
+        readTimeout: 2000
+      }).then((resp) => {
+        if (resp.responseCode === 200) {
+          const f = fs.openSync(this.dir() + '/proxies.json',
+            fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+          try {
+            fs.writeSync(f.fd, resp.result.toString());
+          } finally {
+            fs.closeSync(f);
+          }
+        }
+        client.destroy();
+      }).catch(() => {
+        client.destroy();
+      });
+    }, 3000);
+  }
   private async pollKernelState(): Promise<void> {
     for (let i = 0; i < 25; i++) {
       await this.sleep(1000);

@@ -22,7 +22,7 @@ function pad(text: string): string {
 }
 
 export class ClashApi {
-  private base: string = 'http://127.0.0.1:9090';
+  private base: string = 'http://192.168.x.x:9090';
 
   constructor(base: string) {
     this.base = base;
@@ -57,6 +57,12 @@ export class ClashApi {
   }
 
   async snapshot(): Promise<KernelSnapshot> {
+    const raw = await this.requestText('/proxies', http.RequestMethod.GET, '');
+    return parseProxies(raw);
+  }
+
+  /** 兼容旧实现 */
+  async snapshotLegacy(): Promise<KernelSnapshot> {
     const raw = await this.requestText('/proxies', http.RequestMethod.GET, '');
     const parsed: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
     const proxiesMap: Record<string, Object> =
@@ -119,4 +125,46 @@ export function describeError(e: Object): string {
 
 export function toast(msg: string): void {
   promptAction.showToast({ message: msg, duration: 2000 });
+}
+
+/** 解析 Clash /proxies 的原始 JSON（主进程和扩展进程共用） */
+export function parseProxies(raw: string): KernelSnapshot {
+  const parsed: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+  const proxiesMap: Record<string, Object> =
+    (parsed['proxies'] as Record<string, Object>) ?? {} as Record<string, Object>;
+  const names: string[] = Object.keys(proxiesMap);
+  const all: ProxyEntry[] = [];
+  for (let i = 0; i < names.length; i++) {
+    const name: string = names[i];
+    const item: Record<string, Object> = proxiesMap[name] as Record<string, Object>;
+    const type: string = item['type'] === undefined ? '' : item['type'].toString();
+    const now: string = item['now'] === undefined ? '' : item['now'].toString();
+    let options: string[] = [];
+    if (item['all'] !== undefined && item['all'] !== null) {
+      const arr: Object[] = item['all'] as Object[];
+      for (let j = 0; j < arr.length; j++) {
+        options.push(arr[j].toString());
+      }
+    }
+    let delay: number = 0;
+    if (item['history'] !== undefined && item['history'] !== null) {
+      const hist: Object[] = item['history'] as Object[];
+      if (hist.length > 0) {
+        const last: Record<string, Object> = hist[hist.length - 1] as Record<string, Object>;
+        if (last['delay'] !== undefined) {
+          delay = Number(last['delay']);
+        }
+      }
+    }
+    all.push({ name: name, type: type, now: now, all: options, delay: delay });
+  }
+  const groups: ProxyEntry[] = all.filter((p: ProxyEntry) => p.all.length > 0);
+  const nodes: ProxyEntry[] = all.filter((p: ProxyEntry) => p.all.length === 0);
+  return {
+    proxies: all,
+    groups: groups,
+    nodes: nodes,
+    connected: true,
+    message: '已连接 · ' + all.length + ' 个代理'
+  };
 }

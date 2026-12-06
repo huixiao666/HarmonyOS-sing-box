@@ -125,6 +125,12 @@ interface ConnResp {
 }
 
 /** 日志列表数据源：2000 行用 LazyForEach 只渲染可见项，避免一次建几千个 Text 节点 */
+/** 工作目录浏览项 */
+class DirItem {
+  name: string = '';
+  isDir: boolean = false;
+  size: number = 0;
+}
 class LogDataSource implements IDataSource {
   private items: string[] = [];
   private listeners: DataChangeListener[] = [];
@@ -308,6 +314,10 @@ struct Index {
   @State logFollow: boolean = true;
   @State logHideProbe: boolean = true;
   @State logDetail: string = '';
+  @State showDir: boolean = false;
+  @State dirPath: string = '';
+  @State dirItems: DirItem[] = [];
+  @State fileView: string = '';
   private logOriginals: string[] = [];
   private lastLogReadAt: number = 0;
   @State logPaused: boolean = false;
@@ -441,6 +451,12 @@ struct Index {
       }
       if (this.showDashSettings) {
         this.DashSettings()
+      }
+      if (this.showDir) {
+        this.DirBrowser()
+      }
+      if (this.fileView.length > 0) {
+        this.FileViewer()
       }
       if (this.logDetail.length > 0) {
         this.LogDetailPanel()
@@ -987,6 +1003,181 @@ struct Index {
     .layoutWeight(1)
   }
 
+  private openDir(rel: string): void {
+    const base: string = this.ctxDir();
+    const full: string = rel.length > 0 ? (base + '/' + rel) : base;
+    const items: DirItem[] = [];
+    try {
+      const names: string[] = fs.listFileSync(full);
+      for (let i = 0; i < names.length; i++) {
+        const it = new DirItem();
+        it.name = names[i];
+        try {
+          const st = fs.statSync(full + '/' + names[i]);
+          it.isDir = st.isDirectory();
+          it.size = st.size;
+        } catch (e) {
+          it.isDir = false;
+        }
+        items.push(it);
+      }
+    } catch (e) {
+      toast('无法读取目录');
+    }
+    items.sort((a: DirItem, b: DirItem) => {
+      if (a.isDir !== b.isDir) {
+        return a.isDir ? -1 : 1;
+      }
+      return a.name.localeCompare(b.name);
+    });
+    this.dirPath = rel;
+    this.dirItems = items;
+    this.showDir = true;
+  }
+
+  private openFile(rel: string, size: number): void {
+    const full: string = this.ctxDir() + '/' + rel;
+    try {
+      const st = fs.statSync(full);
+      const cap: number = 128 * 1024;
+      const len: number = st.size > cap ? cap : st.size;
+      const file = fs.openSync(full, fs.OpenMode.READ_ONLY);
+      try {
+        const buf: ArrayBuffer = new ArrayBuffer(len);
+        fs.readSync(file.fd, buf, { offset: 0, length: len });
+        let text: string = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf));
+        if (st.size > cap) {
+          text += '\n\n…（只显示前 128 KB，共 ' + this.fmtSize(st.size) + '）';
+        }
+        this.fileView = text;
+      } finally {
+        fs.closeSync(file);
+      }
+    } catch (e) {
+      toast('无法读取文件');
+    }
+  }
+
+  private fmtSize(n: number): string {
+    if (n >= 1024 * 1024) {
+      return (n / 1024 / 1024).toFixed(1) + ' MB';
+    }
+    if (n >= 1024) {
+      return (n / 1024).toFixed(1) + ' KB';
+    }
+    return n + ' B';
+  }
+
+  @Builder
+  DirBrowser() {
+    Column() {
+      Column({ space: 10 }) {
+        Row() {
+          Text('工作目录').fontSize(17).fontColor(TEXT)
+          Blank()
+          Text('关闭').fontSize(13).fontColor(TEXT_DIM).onClick(() => {
+            this.showDir = false;
+          })
+        }
+        .width('100%')
+
+        Text('/' + this.dirPath + '    ' + this.dirItems.length + ' 项')
+          .fontSize(11)
+          .fontColor(TEXT_DIM)
+          .width('100%')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+        List({ space: 1 }) {
+          if (this.dirPath.length > 0) {
+            ListItem() {
+              Text('.. 返回上级').fontSize(14).fontColor(ACCENT)
+                .width('100%')
+                .padding({ left: 4, right: 4, top: 10, bottom: 10 })
+                .onClick(() => {
+                  const parts: string[] = this.dirPath.split('/');
+                  parts.pop();
+                  this.openDir(parts.join('/'));
+                })
+            }
+          }
+          ForEach(this.dirItems, (it: DirItem) => {
+            ListItem() {
+              Row({ space: 8 }) {
+                Text(it.isDir ? '📁' : '📄').fontSize(13)
+                Text(it.name)
+                  .fontSize(13)
+                  .fontColor(TEXT)
+                  .layoutWeight(1)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                if (!it.isDir) {
+                  Text(this.fmtSize(it.size)).fontSize(11).fontColor(TEXT_DIM)
+                }
+              }
+              .width('100%')
+              .padding({ left: 4, right: 4, top: 10, bottom: 10 })
+              .onClick(() => {
+                const rel: string = this.dirPath.length > 0 ? (this.dirPath + '/' + it.name) : it.name;
+                if (it.isDir) {
+                  this.openDir(rel);
+                } else {
+                  this.openFile(rel, it.size);
+                }
+              })
+            }
+          }, (it: DirItem) => this.dirPath + '/' + it.name)
+        }
+        .width('100%')
+        .constraintSize({ maxHeight: 520 })
+        .scrollBar(BarState.Off)
+      }
+      .width('92%')
+      .padding(16)
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
+
+  @Builder
+  FileViewer() {
+    Column() {
+      Column({ space: 12 }) {
+        Row() {
+          Text('文件内容').fontSize(17).fontColor(TEXT)
+          Blank()
+          Text('关闭').fontSize(13).fontColor(TEXT_DIM).onClick(() => {
+            this.fileView = '';
+          })
+        }
+        .width('100%')
+
+        Scroll() {
+          Text(this.fileView)
+            .fontSize(11)
+            .lineHeight(16)
+            .fontColor(TEXT)
+            .width('100%')
+            .copyOption(CopyOptions.LocalDevice)
+        }
+        .width('100%')
+        .constraintSize({ maxHeight: 460 })
+        .scrollBar(BarState.Off)
+      }
+      .width('92%')
+      .padding(16)
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
   @Builder
   LogDetailPanel() {
     Column() {
@@ -2068,12 +2259,7 @@ struct Index {
     if (action === 'clearCache') {
       this.clearAppCache();
     } else if (action === 'browse') {
-      try {
-        const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
-        toast(ctx.filesDir);
-      } catch (e) {
-        toast('无法获取工作目录');
-      }
+      this.openDir('');
     } else if (action === 'wipe') {
       this.wipeCoreData();
     } else if (action === 'update') {

@@ -88,7 +88,16 @@ docs/                  构建、签名、内核说明
 
 步骤：
 
-1. 生成内核静态库（或使用 Release 里附带的 `libsbbridge.a`）：
+1. 生成内核静态库（或直接下载 Release 里的预编译库，省掉 Go + NDK）：
+
+   | 预编译内核 | 说明 |
+   | --- | --- |
+   | `libsbbridge-alpha16.a` | 官方 `1.15.0-alpha.16` 内核 |
+   | `libsbbridge-alpha16-ref1nd.a` | reF1nd 内核（带订阅 providers） |
+
+   把下载的 `.a` 放到 `harmony/Demo/entry/libs/arm64-v8a/libsbbridge.a` 即可直接构建 HAP。
+
+   想自己编（需要 Go 1.26 + OpenHarmony NDK）：
 
    ```powershell
    powershell -File tools/update-core.ps1 -Version 1.15.0-alpha.16-reF1nd.1 -Repo reF1nd/sing-box -SkipHap

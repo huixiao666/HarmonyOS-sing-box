@@ -13,7 +13,7 @@ import { hidebug } from '@kit.PerformanceAnalysisKit';
 import { FaultLogger } from '@kit.PerformanceAnalysisKit';
 import { ClashApi, ProxyEntry, toast } from '../common/ClashApi';
 import { prepareKernelConfig, trimKernelLogs, getKernelLogLevel, setKernelLogLevel,
-  buildVpnConfigFromActive, getActiveKernel, setActiveKernel, kernelDir, migrateLegacyLayout,
+  buildVpnConfigFromActive, getActiveKernel, setActiveKernel, kernelDir, migrateLegacyLayout, fixLegacyPaths,
   KERNEL_REF1ND, KERNEL_OFFICIAL, KernelApi } from '../common/KernelConfig';
 import { SubItem, loadSubscriptions, saveSubscriptions, buildSubscriptionConfig,
   downloadSubscription, writeProviderFile, providerFilePath, fetchSubscriptionUsage, SubUsage,
@@ -2293,6 +2293,7 @@ struct Index {
         this.coreVersion = '';
         this.layoutReady = false;
         this.ensureLayout();
+        this.loadUiSettings();
         try {
           const v: string = this.kb().sbVersion();
           if (v.length > 0 && v !== 'unknown') {
@@ -2507,6 +2508,29 @@ struct Index {
       }
     } catch (e) {
       // 没存过就用默认值
+    }
+    // 切换内核对目录后，旧目录里的激活配置名可能不存在：回落到订阅配置或默认配置
+    try {
+      const dir: string = this.ctxDir();
+      let ok: boolean = false;
+      try {
+        fs.accessSync(dir + '/' + this.activeConfig);
+        ok = true;
+      } catch (e) {
+        ok = false;
+      }
+      if (!ok) {
+        let hasSub: boolean = false;
+        try {
+          fs.accessSync(dir + '/订阅.json');
+          hasSub = true;
+        } catch (e) {
+          hasSub = false;
+        }
+        this.activeConfig = hasSub ? '订阅.json' : 'config.json';
+      }
+    } catch (e) {
+      // 忽略
     }
   }
 
@@ -5266,6 +5290,7 @@ struct Index {
     const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
     migrateLegacyLayout(ctx.filesDir);
     this.activeKernel = getActiveKernel(ctx.filesDir);
+    fixLegacyPaths(kernelDir(ctx.filesDir, this.activeKernel));
     this.layoutReady = true;
   }
 
@@ -6091,7 +6116,7 @@ struct Index {
     try {
       // 用「当前激活的配置 + tun 入站」派生 VPN 配置，切配置/订阅在 VPN 模式下同样生效
       const vctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
-      buildVpnConfigFromActive(vctx.filesDir, vctx.resourceManager, this.activeConfig);
+      buildVpnConfigFromActive(this.ctxDir(), vctx.resourceManager, this.activeConfig);
     } catch (e) {
       // 派生失败时扩展会退回随包的 vpn-config.json
     }

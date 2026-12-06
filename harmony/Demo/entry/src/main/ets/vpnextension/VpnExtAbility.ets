@@ -7,7 +7,7 @@ import { hidebug } from '@kit.PerformanceAnalysisKit';
 import { http } from '@kit.NetworkKit';
 import nativeProbe from 'libentry.so';
 import officialProbe from 'libkernel_official.so';
-import { prepareKernelConfig, trimKernelLogs, withKernelLog, VPN_ACTIVE_NAME, getActiveKernel, kernelDir, KERNEL_OFFICIAL, KernelApi } from '../common/KernelConfig';
+import { prepareKernelConfig, trimKernelLogs, withKernelLog, VPN_ACTIVE_NAME, getActiveKernel, kernelDir, KERNEL_OFFICIAL, KernelApi, fixLegacyPaths } from '../common/KernelConfig';
 
 const LOG_NAME: string = 'vpn-test.log';
 
@@ -98,6 +98,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.log('enter startKernelWithTun, fd=' + fd);
     try {
       const ctx: VpnExtensionContext = this.context;
+      fixLegacyPaths(this.dir());
       prepareKernelConfig(this.dir(), ctx.resourceManager);
       // 优先用界面按「当前配置」派生的 vpn-active.json（切配置/订阅都能生效），
       // 没有时退回随包的 vpn-config.json。

@@ -195,6 +195,11 @@ export function buildVpnConfigFromActive(filesDir: string, mgr: resourceManager.
     const raw: Uint8Array = mgr.getRawFileContentSync(CONFIG_NAME);
     baseText = fillPlaceholders(util.TextDecoder.create('utf-8').decodeToString(raw), filesDir);
   }
+  // 兼容旧版本生成的配置：规则集路径还在 files/abc，迁移到 files/<kernel>/abc 后要改过来
+  const parentDir: string = filesDir.substring(0, filesDir.lastIndexOf('/'));
+  if (parentDir.length > 0) {
+    baseText = baseText.split(parentDir + '/abc').join(filesDir + '/abc');
+  }
 
   const rawVpn: Uint8Array = mgr.getRawFileContentSync(VPN_CONFIG_NAME);
   const vpnText: string = fillPlaceholders(util.TextDecoder.create('utf-8').decodeToString(rawVpn), filesDir);
@@ -336,6 +341,14 @@ export function migrateLegacyLayout(filesDir: string): void {
     }
     try {
       fs.renameSync(filesDir + '/' + n, target + '/' + n);
+      if (n === VPN_ACTIVE_NAME) {
+        // 旧文件里的规则集路径指向迁移前的目录，删掉让启动时重新派生
+        try {
+          fs.unlinkSync(target + '/' + n);
+        } catch (e) {
+          // 忽略
+        }
+      }
     } catch (e) {
       // 单个失败跳过
     }
@@ -360,4 +373,46 @@ export interface KernelApi {
   sbVersion(): string;
   sbTunnels(): string;
   sbMemTop(): string;
+}
+
+/**
+ * 迁移/切内核后修一次旧路径：旧版本配置里写死的是 files/abc、files/providers、files/cache.db，
+ * 现在数据在 files/<kernel>/ 下，不改就会「找不到规则集 / 找不到节点文件」。
+ */
+export function fixLegacyPaths(filesDir: string): void {
+  const idx: number = filesDir.lastIndexOf('/');
+  if (idx <= 0) {
+    return;
+  }
+  const parent: string = filesDir.substring(0, idx);
+  const legacy: string[] = [parent + '/abc', parent + '/providers', parent + '/cache.db'];
+  const current: string[] = [filesDir + '/abc', filesDir + '/providers', filesDir + '/cache.db'];
+  let names: string[] = [];
+  try {
+    names = fs.listFileSync(filesDir);
+  } catch (e) {
+    return;
+  }
+  for (let i = 0; i < names.length; i++) {
+    const n: string = names[i];
+    if (!n.endsWith('.json')) {
+      continue;
+    }
+    try {
+      const p: string = filesDir + '/' + n;
+      let text: string = fs.readTextSync(p);
+      let changed: boolean = false;
+      for (let k = 0; k < legacy.length; k++) {
+        if (text.includes(legacy[k])) {
+          text = text.split(legacy[k]).join(current[k]);
+          changed = true;
+        }
+      }
+      if (changed) {
+        writeText(p, text);
+      }
+    } catch (e) {
+      // 单个文件失败跳过
+    }
+  }
 }

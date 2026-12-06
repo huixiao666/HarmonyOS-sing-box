@@ -316,6 +316,7 @@ struct Index {
   @State logHideProbe: boolean = true;
   @State logDetail: string = '';
   @State showDir: boolean = false;
+  @State showFactory: boolean = false;
   @State dirPath: string = '';
   @State dirItems: DirItem[] = [];
   @State fileView: string = '';
@@ -452,6 +453,9 @@ struct Index {
       }
       if (this.showDashSettings) {
         this.DashSettings()
+      }
+      if (this.showFactory) {
+        this.FactoryConfirm()
       }
       if (this.showDir) {
         this.DirBrowser()
@@ -2263,6 +2267,12 @@ struct Index {
       this.openDir('');
     } else if (action === 'wipe') {
       this.wipeCoreData();
+    } else if (action === 'factory') {
+      if (this.running || this.vpnOn) {
+        toast('请先停止服务再恢复出厂');
+        return;
+      }
+      this.showFactory = true;
     } else if (action === 'update') {
       toast('当前 ' + (this.appVersion.length > 0 ? this.appVersion : '1.0.0') +
         ' · ' + this.updateChannel + ' 通道，请通过应用市场更新');
@@ -2624,6 +2634,109 @@ struct Index {
     toast('已清理 ' + removed + ' 个规则集并恢复 ' + restored + ' 个内置规则集');
   }
 
+  /** 恢复出厂：删除工作目录下所有文件，再从内置 rawfile 还原配置与本地规则集 */
+  private factoryReset(): void {
+    const dir: string = this.ctxDir();
+    // 递归删除所有内容
+    const purge = (d: string): void => {
+      let names: string[] = [];
+      try {
+        names = fs.listFileSync(d);
+      } catch (e) {
+        return;
+      }
+      for (let i = 0; i < names.length; i++) {
+        const full: string = d + '/' + names[i];
+        try {
+          if (fs.statSync(full).isDirectory()) {
+            purge(full);
+            fs.rmdirSync(full);
+          } else {
+            fs.unlinkSync(full);
+          }
+        } catch (e) {
+          // 单个删不掉就跳过
+        }
+      }
+    };
+    purge(dir);
+
+    // 还原内置配置与规则集
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      const mgr: resourceManager.ResourceManager = ctx.resourceManager;
+      const cfgRaw: Uint8Array = mgr.getRawFileContentSync('config.json');
+      const cfgText: string = util.TextDecoder.create('utf-8').decodeToString(cfgRaw)
+        .split('__RULES_DIR__').join(dir + '/abc')
+        .split('__FILES_DIR__').join(dir);
+      const f = fs.openSync(dir + '/config.json',
+        fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(f.fd, cfgText);
+      } finally {
+        fs.closeSync(f);
+      }
+    } catch (e) {
+      // 模板异常时保留空目录
+    }
+    const restored: number = this.restoreLocalRuleSets();
+
+    // 界面状态复位
+    this.subs = [];
+    this.activeConfig = 'config.json';
+    this.showFactory = false;
+    this.memMB = 0;
+    this.heapMB = 0;
+    this.goroutines = 0;
+    this.logLines = [];
+    this.logOriginals = [];
+    this.logSource.setItems([]);
+    this.rebuildLogLines();
+    this.computeDataSize();
+    toast('已恢复出厂：' + restored + ' 个内置规则集');
+  }
+
+  @Builder
+  FactoryConfirm() {
+    Column() {
+      Column({ space: 12 }) {
+        Text('恢复出厂设置？').fontSize(17).fontColor(TEXT).width('100%')
+        Text('将删除工作目录下的全部内容：配置、订阅、节点缓存、规则集、日志。\n' +
+          '随后从安装包内置数据还原 config.json 与 ' + '21 个本地规则集。\n' +
+          '此操作不可撤销。')
+          .fontSize(12)
+          .fontColor(TEXT_DIM)
+          .width('100%')
+        Row({ space: 10 }) {
+          Button('取消')
+            .layoutWeight(1)
+            .height(44)
+            .backgroundColor(CARD_BTN)
+            .fontColor(TEXT)
+            .onClick(() => {
+              this.showFactory = false;
+            })
+          Button('确定恢复')
+            .layoutWeight(1)
+            .height(44)
+            .backgroundColor($r('app.color.log_error'))
+            .fontColor(Color.White)
+            .onClick(() => {
+              this.factoryReset();
+            })
+        }
+        .width('100%')
+      }
+      .width('92%')
+      .padding(16)
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+  }
   @Builder
   OverridePage() {
     Scroll() {
@@ -3018,6 +3131,8 @@ struct Index {
           this.SubActionRow('浏览', 'browse')
           this.Hairline()
           this.SubActionRow('销毁', 'wipe')
+          this.Hairline()
+          this.SubActionRow('恢复出厂', 'factory')
         }
         .width('100%')
         .backgroundColor(CARD)

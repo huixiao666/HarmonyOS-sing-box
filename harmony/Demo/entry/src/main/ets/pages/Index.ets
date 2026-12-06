@@ -2797,7 +2797,7 @@ struct Index {
           .onClick(() => {
             this.showChat = false;
           })
-        Text('Chat 演示').fontSize(18).fontColor(TEXT)
+        Text('deepseek-chat-api').fontSize(18).fontColor(TEXT)
         Blank()
         Text('关闭').fontSize(13).fontColor(TEXT_DIM)
           .padding({ right: 16 })
@@ -3182,7 +3182,7 @@ struct Index {
 
         Text('附加').fontSize(13).fontColor(TEXT_DIM).width('100%')
         Column({ space: 0 }) {
-          this.SubActionRow('Chat 演示页', 'chat')
+          this.SubActionRow('deepseek-chat-api', 'chat')
         }
         .width('100%')
         .backgroundColor(CARD)

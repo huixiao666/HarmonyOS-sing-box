@@ -13,19 +13,17 @@
 - 官方内核不支持订阅的 `providers` 字段，所以在官方模式下添加订阅会自动把节点展开成静态配置；
 - 升级时旧数据会自动迁移到 `files/ref1nd/`。
 
-详见 [docs/WHATS-NEW-1.0.2.md](docs/WHATS-NEW-1.0.2.md)。
+详见 [docs/WHATS-NEW-1.0.2.md](docs/WHATS-NEW-1.0.2.md)；1.0.3 的后台保活、防崩溃、数据体积、聊天页主题、鸿蒙化改动见 [docs/WHATS-NEW-1.0.3.md](docs/WHATS-NEW-1.0.3.md)。
 
 ## 下载
 
 | 安装包 | 内核 | 订阅 |
 | --- | --- | --- |
-| `HarmonyOS-sing-box-1.15.0-alpha.16-ref1nd-unsigned.hap` | [reF1nd/sing-box](https://github.com/reF1nd/sing-box) `1.15.0-alpha.16-reF1nd.1` | ✅ providers（订阅链接） |
-| `HarmonyOS-sing-box-1.15.0-alpha.16-official-unsigned.hap` | 官方 `SagerNet/sing-box` `1.15.0-alpha.16` | ❌ 无（上游没有 providers） |
+| `HarmonyOS-sing-box-1.0.3-alpha16-dual-unsigned.hap` | 官方 `1.15.0-alpha.16` + [reF1nd](https://github.com/reF1nd/sing-box) `1.15.0-alpha.16-reF1nd.1` 双内核 | ✅（reF1nd 模式支持 providers） |
 
-两个包都**未签名**，需用 DevEco 自动签名后再装，见 [docs/SIGNING.md](docs/SIGNING.md)。
+包**未签名**，需用 DevEco 自动签名后再装，见 [docs/SIGNING.md](docs/SIGNING.md)。
 
-> 为什么是两个包：Go 内核是**静态链接**进 `libentry.so` 的（`-buildmode=c-archive` + `--whole-archive`），
-> 一个 HAP 只能带一套内核，符号会冲突。所以官方版和 reF1nd 版各出一个包，按需安装。
+> 1.0.2 起改为**双内核单包**：两套 Go 内核各编成一个独立 NAPI 模块，都能静态链进同一个 HAP；切换内核等于换一整套数据目录。
 ## 功能
 
 - **仪表盘**：上传/下载曲线、内存/协程、入站/出站/隧道连接数、Clash 模式切换、配置切换；

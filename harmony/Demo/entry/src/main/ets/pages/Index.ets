@@ -14,10 +14,13 @@ import { FaultLogger } from '@kit.PerformanceAnalysisKit';
 import { ClashApi, ProxyEntry, toast, parseProxies } from '../common/ClashApi';
 import { prepareKernelConfig, trimKernelLogs, getKernelLogLevel, setKernelLogLevel,
   buildVpnConfigFromActive, getActiveKernel, setActiveKernel, kernelDir, migrateLegacyLayout, fixLegacyPaths,
+  trimRuntimeLog, trimCacheFile,
   KERNEL_REF1ND, KERNEL_OFFICIAL, KernelApi } from '../common/KernelConfig';
 import { SubItem, loadSubscriptions, saveSubscriptions, buildSubscriptionConfig,
   downloadSubscription, writeProviderFile, providerFilePath, fetchSubscriptionUsage, SubUsage,
   formatBytes, parseNodeLinks, buildStaticSubscriptionConfig } from '../common/Subscriptions';
+import { VpnStateInfo, readVpnState, isVpnDesired, writeVpnDesired, isUiBackground,
+  VPN_PHASE_STARTING, VPN_PHASE_RUNNING, VPN_PHASE_FAILED, VPN_PHASE_STOPPED } from '../common/VpnState';
 
 // 语义色全部走资源（base 为浅色、dark 为深色），跟随系统深浅色自动切换
 const BG: ResourceColor = $r('app.color.bg');
@@ -95,6 +98,7 @@ interface UiSettings {
   hideVpn: boolean;
   renameIfaces: boolean;
   remoteJson: string;
+  chatTheme?: string;
   activeConfig?: string;
 }
 
@@ -258,6 +262,7 @@ struct Index {
   @State allowBypass: boolean = true;
   @State cacheText: string = '—';
   @State dataText: string = '—';
+  @State logSizeText: string = '—';
   @State appVersion: string = '';
   @State coreVersion: string = '1.15.0-alpha.12';
   @State updateSource: string = '应用市场';
@@ -321,6 +326,8 @@ struct Index {
   @State showDir: boolean = false;
   @State showFactory: boolean = false;
   @State showChat: boolean = false;
+  @State chatTheme: string = 'system';
+  private chatThemeSyncPending: boolean = false;
   private twoKernelTested: boolean = false;
   @State activeKernel: string = 'ref1nd';
   private layoutReady: boolean = false;
@@ -328,8 +335,13 @@ struct Index {
   @State dirPath: string = '';
   @State dirItems: DirItem[] = [];
   @State fileView: string = '';
+  @State fileViewRel: string = '';
   private logOriginals: string[] = [];
   private lastLogReadAt: number = 0;
+  private lastLogSize: number = -1;
+  private lastIfaceCallAt: number = 0;
+  private ctxDirCache: string = '';
+  private filesRootCache: string = '';
   @State logPaused: boolean = false;
   @State logQuery: string = '';
   @State searchActive: boolean = false;
@@ -352,8 +364,16 @@ struct Index {
   private logSource: LogDataSource = new LogDataSource();
   private allLogLines: string[] = [];
   private lastLogRaw: string = '';
-  private vpnLogOffset: number = 0;
   private vpnFailNotified: boolean = false;
+  // VPN 扩展心跳/看门狗
+  private vpnStartedAt: number = 0;
+  private vpnLostCount: number = 0;
+  private vpnRestartCount: number = 0;
+  private vpnRestartAt: number = 0;
+  private vpnRestarting: boolean = false;
+  private resumePending: boolean = false;
+  private uiBg: boolean = false;
+  private lastLogTrimAt: number = 0;
   private lastDownloadRate: number = 0;
   // 系统网卡流量（与状态栏右上角的速率同源）
   private ifaceName: string = '';
@@ -514,6 +534,8 @@ struct Index {
         // 旧版本 SDK 没有该接口时忽略
       }
       this.refreshState();
+      this.restoreVpnState();
+      this.startupTrim();
       this.refreshConfigs();
       this.loadNodeServers();
       this.loadUiSettings();
@@ -1066,6 +1088,7 @@ struct Index {
           text += '\n\n…（只显示前 128 KB，共 ' + this.fmtSize(st.size) + '）';
         }
         this.fileView = text;
+        this.fileViewRel = rel;
       } finally {
         fs.closeSync(file);
       }
@@ -1159,6 +1182,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
   @Builder
@@ -1168,8 +1192,14 @@ struct Index {
         Row() {
           Text('文件内容').fontSize(17).fontColor(TEXT)
           Blank()
+          Text('导出').fontSize(13).fontColor(ACCENT)
+            .padding({ right: 14 })
+            .onClick(() => {
+              this.exportFile(this.fileViewRel);
+            })
           Text('关闭').fontSize(13).fontColor(TEXT_DIM).onClick(() => {
             this.fileView = '';
+            this.fileViewRel = '';
           })
         }
         .width('100%')
@@ -1195,6 +1225,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
   @Builder
   LogDetailPanel() {
@@ -1239,6 +1270,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
   @Builder
   LogMenu() {
@@ -1336,6 +1368,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
   @Builder
@@ -1396,6 +1429,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
   @Builder
@@ -1458,6 +1492,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
   private kernelLevelValues(): string[] {
@@ -1741,6 +1776,7 @@ struct Index {
       .onClick(() => {
         this.openConns();
       })
+      .clickEffect({ level: ClickEffectLevel.LIGHT })
 
       Row({ space: 5 }) {
         this.Icon($r('app.media.ic_swap_a'), 17, 1)
@@ -1758,6 +1794,7 @@ struct Index {
         this.showGroups = true;
         this.loadGroups();
       })
+      .clickEffect({ level: ClickEffectLevel.LIGHT })
 
       Row() {
         this.Icon($r('app.media.ic_stop'), 16, 1)
@@ -1770,6 +1807,7 @@ struct Index {
       .onClick(() => {
         this.stopKernel();
       })
+      .clickEffect({ level: ClickEffectLevel.MIDDLE })
     }
     .width('100%')
     .height(62)
@@ -1786,6 +1824,7 @@ struct Index {
     }
     .width('100%')
     .height(74)
+    .border({ width: { top: 0.5 }, color: HAIRLINE })
     .backgroundColor($r('app.color.bar_bg'))
     .padding({ left: 8, right: 8, bottom: 8 })
   }
@@ -1810,34 +1849,16 @@ struct Index {
         this.scrollLogToEnd();
       }
     })
+    .clickEffect({ level: ClickEffectLevel.LIGHT })
   }
 
   @Builder
   SwitchDot(key: number) {
-    Column() {
-      Stack({ alignContent: Alignment.Start }) {
-        Row()
-          .width(50)
-          .height(30)
-          .borderRadius(15)
-          .backgroundColor(this.switchValue(key) ? ACCENT : $r('app.color.switch_off'))
-          .animation({ duration: 160, curve: Curve.EaseOut })
-        Row()
-          .width(24)
-          .height(24)
-          .borderRadius(12)
-          .backgroundColor($r('app.color.knob'))
-          .margin({ left: this.switchValue(key) ? 23 : 3, top: 3 })
-          .animation({ duration: 160, curve: Curve.EaseOut })
-      }
-      .width(50)
-      .height(30)
-    }
-    .height(44)
-    .justifyContent(FlexAlign.Center)
-    .onClick(() => {
-      this.flipSwitch(key, !this.switchValue(key));
-    })
+    Toggle({ type: ToggleType.Switch, isOn: this.switchValue(key) })
+      .selectedColor(ACCENT)
+      .onChange((v: boolean) => {
+        this.flipSwitch(key, v);
+      })
   }
 
   /** 开关状态统一从这里读，保证 @Builder 内部直接依赖 @State，切换后会重绘 */
@@ -2072,6 +2093,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
   // ---------------- 工具子页面 ----------------
@@ -2255,6 +2277,7 @@ struct Index {
     .onClick(() => {
       this.handleAction(action);
     })
+    .clickEffect({ level: ClickEffectLevel.LIGHT })
   }
 
   @Builder
@@ -2271,11 +2294,14 @@ struct Index {
     .onClick(() => {
       this.handleAction(action);
     })
+    .clickEffect({ level: ClickEffectLevel.LIGHT })
   }
 
   private handleAction(action: string): void {
     if (action === 'clearCache') {
       this.clearAppCache();
+    } else if (action === 'cleanlogs') {
+      this.cleanLogs();
     } else if (action === 'browse') {
       this.openDir('');
     } else if (action === 'wipe') {
@@ -2290,6 +2316,7 @@ struct Index {
         const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
         setActiveKernel(ctx.filesDir, next);
         this.activeKernel = next;
+        this.ctxDirCache = '';
         this.coreVersion = '';
         this.layoutReady = false;
         this.ensureLayout();
@@ -2314,6 +2341,7 @@ struct Index {
         toast('切换失败：' + (e as Error).message);
       }
     } else if (action === 'chat') {
+      this.chatThemeSyncPending = true;
       this.showChat = true;
     } else if (action === 'factory') {
       if (this.running || this.vpnOn) {
@@ -2492,6 +2520,12 @@ struct Index {
       if (o['renameIfaces'] !== undefined) {
         this.renameIfaces = o['renameIfaces'] === true;
       }
+      if (o['chatTheme'] !== undefined) {
+        const theme: string = o['chatTheme'].toString();
+        if (theme === 'system' || theme === 'light' || theme === 'dark') {
+          this.chatTheme = theme;
+        }
+      }
       if (o['activeConfig'] !== undefined) {
         const saved: string = o['activeConfig'].toString();
         if (saved.length > 0 && this.listConfigs().includes(saved)) {
@@ -2550,6 +2584,7 @@ struct Index {
     o['perAppProxy'] = this.perAppProxy;
     o['hideVpn'] = this.hideVpn;
     o['renameIfaces'] = this.renameIfaces;
+    o['chatTheme'] = this.chatTheme;
     o['activeConfig'] = this.activeConfig;
     o['remoteJson'] = JSON.stringify(this.remoteServers);
     try {
@@ -2607,6 +2642,68 @@ struct Index {
     } catch (e) {
       this.dataText = '—';
     }
+    this.computeLogSize();
+  }
+
+  /** 双内核各有一套数据目录：统计/清理/裁剪都要覆盖两份，否则另一个内核的旧日志会一直占着空间 */
+  private kernelDirs(): string[] {
+    const root: string = this.filesRoot();
+    if (root.length === 0) {
+      return [this.ctxDir()];
+    }
+    const dirs: string[] = [root + '/' + KERNEL_REF1ND, root + '/' + KERNEL_OFFICIAL, root];
+    try {
+      const active: string = this.ctxDir();
+      if (dirs.indexOf(active) < 0) {
+        dirs.push(active);
+      }
+    } catch (e) {
+      // 忽略
+    }
+    return dirs;
+  }
+
+  /** 启动时先裁一次历史大日志：升级上来的老用户可能留了几十 MB 的 kernel.log */
+  private startupTrim(): void {
+    try {
+      const dirs: string[] = this.kernelDirs();
+      for (let i = 0; i < dirs.length; i++) {
+        if (dirs[i].length === 0) {
+          continue;
+        }
+        trimRuntimeLog(dirs[i] + '/kernel.log', 4 * 1024 * 1024, 512 * 1024);
+        trimRuntimeLog(dirs[i] + '/kernel.prev.log', 2 * 1024 * 1024, 256 * 1024);
+        trimRuntimeLog(dirs[i] + '/go-stderr.log', 1024 * 1024, 128 * 1024);
+        trimRuntimeLog(dirs[i] + '/vpn-test.log', 1024 * 1024, 256 * 1024);
+        trimRuntimeLog(dirs[i] + '/vpn-test.log.1', 1024 * 1024, 256 * 1024);
+      }
+    } catch (e) {
+      // 忽略
+    }
+    this.computeLogSize();
+  }
+
+  /** 单独统计会持续增长的那几个文件，方便判断「数据大小」涨在哪 */
+  private computeLogSize(): void {
+    const names: string[] = ['kernel.log', 'kernel.log.1', 'kernel.prev.log', 'go-stderr.log',
+      'vpn-test.log', 'vpn-test.log.1', 'traffic.json', 'proxies.json', 'vpn-state.json'];
+    let total: number = 0;
+    try {
+      const dirs: string[] = this.kernelDirs();
+      for (let d = 0; d < dirs.length; d++) {
+        for (let i = 0; i < names.length; i++) {
+          try {
+            total += fs.statSync(dirs[d] + '/' + names[i]).size;
+          } catch (e) {
+            // 不存在
+          }
+        }
+      }
+    } catch (e) {
+      this.logSizeText = '—';
+      return;
+    }
+    this.logSizeText = this.formatSize(total);
   }
 
   private clearAppCache(): void {
@@ -2630,6 +2727,43 @@ struct Index {
     } catch (e) {
       toast('清理失败：' + (e as Error).message);
     }
+  }
+
+  /**
+   * 清理「数据」里会一直长的那几项：内核日志、崩溃日志、VPN 日志、流量/节点快照。
+   * 规则集、配置、订阅、cache.db 不动；日志用 TRUNC 截断，内核还开着也能清。
+   */
+  private cleanLogs(): void {
+    const dirs: string[] = this.kernelDirs();
+    const names: string[] = ['kernel.log', 'kernel.log.1', 'kernel.prev.log', 'go-stderr.log',
+      'vpn-test.log', 'vpn-test.log.1', 'traffic.json', 'proxies.json', 'sub-error.log', 'ui-crash.log'];
+    let freed: number = 0;
+    for (let i = 0; i < dirs.length; i++) {
+      if (dirs[i].length === 0) {
+        continue;
+      }
+      for (let k = 0; k < names.length; k++) {
+        const p: string = dirs[i] + '/' + names[k];
+        try {
+          freed += fs.statSync(p).size;
+        } catch (e) {
+          continue;
+        }
+        try {
+          if (names[k].endsWith('.log')) {
+            // 运行中的内核用 O_APPEND 持有 fd，截断后还能继续写；删除会导致新日志写不进来
+            const f = fs.openSync(p, fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+            fs.closeSync(f);
+          } else {
+            fs.unlinkSync(p);
+          }
+        } catch (e) {
+          // 单个失败跳过
+        }
+      }
+    }
+    this.computeDataSize();
+    toast('已清理日志 ' + this.formatSize(freed));
   }
 
   /** 把内置 rawfile/abc 下的规则集全部写回工作目录，返回写入个数 */
@@ -2690,8 +2824,9 @@ struct Index {
       // 目录不存在
     }
     // 2. 缓存与日志（cache.db 里有 fakeip / 远程规则集的缓存）
-    const names: string[] = ['kernel.log', 'kernel.prev.log', 'go-stderr.log', 'traffic.json',
-      'cache.db', 'vpn-test.log', 'vpn-active.json', 'sub-error.log'];
+    const names: string[] = ['kernel.log', 'kernel.log.1', 'kernel.prev.log', 'go-stderr.log', 'traffic.json',
+      'proxies.json', 'vpn-state.json', 'cache.db', 'vpn-test.log', 'vpn-test.log.1', 'vpn-active.json', 'sub-error.log',
+      'ui-crash.log', 'vpn-restarts.json', 'recovery.json'];
     for (let i = 0; i < names.length; i++) {
       try {
         fs.unlinkSync(this.ctxDir() + '/' + names[i]);
@@ -2860,6 +2995,11 @@ struct Index {
           })
         Text('deepseek-chat-api').fontSize(18).fontColor(TEXT)
         Blank()
+        Text('主题 · ' + this.chatThemeLabel()).fontSize(13).fontColor(ACCENT)
+          .padding({ left: 8, right: 14 })
+          .onClick(() => {
+            this.cycleChatTheme();
+          })
         Text('关闭').fontSize(13).fontColor(TEXT_DIM)
           .padding({ right: 16 })
           .onClick(() => {
@@ -2876,10 +3016,84 @@ struct Index {
         .javaScriptAccess(true)
         .domStorageAccess(true)
         .fileAccess(true)
+        .darkMode(WebDarkMode.Auto)
+        .onPageEnd(() => {
+          this.applyChatTheme();
+        })
     }
     .width('100%')
     .height('100%')
     .backgroundColor(BG)
+  }
+
+  /** 聊天页（WebView）的三档主题：跟随系统 / 浅色 / 深色 */
+  private chatThemeLabel(): string {
+    if (this.chatTheme === 'light') {
+      return '浅色';
+    }
+    if (this.chatTheme === 'dark') {
+      return '深色';
+    }
+    return '跟随系统';
+  }
+
+  private cycleChatTheme(): void {
+    if (this.chatTheme === 'system') {
+      this.chatTheme = 'light';
+    } else if (this.chatTheme === 'light') {
+      this.chatTheme = 'dark';
+    } else {
+      this.chatTheme = 'system';
+    }
+    this.saveUiSettings();
+    this.chatThemeSyncPending = true;
+    this.applyChatTheme();
+    toast('聊天界面主题：' + this.chatThemeLabel());
+  }
+
+  /**
+   * 聊天页是打包进来的 Web 应用，它自己用 localStorage 的 chat-demo:theme-preference 记主题。
+   * 这里把原生选择同步过去：只在「打开聊天页 / 用户切主题」时同步一次，
+   * 值真的变了才 refresh，避免 onPageEnd 反复刷新。
+   */
+  private applyChatTheme(): void {
+    if (!this.chatThemeSyncPending) {
+      return;
+    }
+    const readScript: string =
+      "(function(){try{return localStorage.getItem('chat-demo:theme-preference')||'';}catch(e){return '';}})()";
+    try {
+      this.chatCtrl.runJavaScript(readScript).then((raw: string) => {
+        let current: string = raw === undefined || raw === null ? '' : raw.trim();
+        if (current.length >= 2 && current.startsWith('"') && current.endsWith('"')) {
+          current = current.substring(1, current.length - 1);
+        }
+        if (current.length === 0) {
+          // 没存过时 Web 应用默认就是 system
+          current = 'system';
+        }
+        if (current === this.chatTheme) {
+          this.chatThemeSyncPending = false;
+          return;
+        }
+        const writeScript: string =
+          "localStorage.setItem('chat-demo:theme-preference','" + this.chatTheme + "')";
+        this.chatCtrl.runJavaScript(writeScript).then(() => {
+          this.chatThemeSyncPending = false;
+          try {
+            this.chatCtrl.refresh();
+          } catch (e) {
+            // ignore
+          }
+        }).catch((e: Object) => {
+          // ignore
+        });
+      }).catch((e: Object) => {
+        // 页面还没加载好时保留 pending，等 onPageEnd 再同步
+      });
+    } catch (e) {
+      // ignore
+    }
   }
   @Builder
   FactoryConfirm() {
@@ -2921,6 +3135,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
   @Builder
   OverridePage() {
@@ -3139,6 +3354,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
   private addRemoteServer(): void {
@@ -3220,6 +3436,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
   @Builder
@@ -3310,6 +3527,8 @@ struct Index {
           this.SubValueRow('核心版本', this.coreVersion)
           this.Hairline()
           this.SubValueRow('数据大小', this.dataText)
+          this.Hairline()
+          this.SubValueRow('日志大小', this.logSizeText)
         }
         .width('100%')
         .backgroundColor(CARD)
@@ -3326,6 +3545,8 @@ struct Index {
         Text('工作目录').fontSize(13).fontColor(TEXT_DIM).width('100%')
         Column({ space: 0 }) {
           this.SubActionRow('浏览', 'browse')
+          this.Hairline()
+          this.SubActionRow('清理日志', 'cleanlogs')
           this.Hairline()
           this.SubActionRow('销毁', 'wipe')
           this.Hairline()
@@ -3833,6 +4054,7 @@ struct Index {
         .width('100%')
         .height('100%')
         .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
         .onClick(() => {
           this.showQuality = false;
         })
@@ -3936,6 +4158,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
   @Builder
@@ -3980,6 +4203,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
   @Builder
@@ -4075,6 +4299,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
   @Builder
@@ -4114,6 +4339,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
   @Builder
@@ -4206,6 +4432,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
   // ---------------- 内存详情 ----------------
@@ -4511,6 +4738,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
   @Builder
@@ -4555,6 +4783,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
   @Builder
@@ -4613,6 +4842,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
   @Builder
@@ -4622,6 +4852,7 @@ struct Index {
         .width('100%')
         .height('100%')
         .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
         .onClick(() => {
           this.showConns = false;
         })
@@ -4747,6 +4978,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
   @Builder
@@ -4808,6 +5040,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
   @Builder
@@ -4915,6 +5148,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
   // ---------------- 逻辑 ----------------
@@ -5317,8 +5551,13 @@ struct Index {
 
   private ctxDir(): string {
     this.ensureLayout();
+    if (this.ctxDirCache.length > 0) {
+      return this.ctxDirCache;
+    }
     const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
-    return kernelDir(ctx.filesDir, this.activeKernel);
+    this.filesRootCache = ctx.filesDir;
+    this.ctxDirCache = kernelDir(ctx.filesDir, this.activeKernel);
+    return this.ctxDirCache;
   }
 
   private showConfigMenu(): void {
@@ -5987,6 +6226,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
   private async openConns(silent: boolean = false): Promise<void> {
     this.loadNodeServers();
@@ -6149,10 +6389,18 @@ struct Index {
     return { bundleName: name, abilityName: 'VpnExtAbility' };
   }
 
-  private startVpn(auto: boolean = false): void {
+  private startVpn(auto: boolean = false, fallback: boolean = true): void {
     if (this.vpnOn || (this.starting && !auto)) {
       return;
     }
+    if (!auto) {
+      // 用户手动启动：取消可能还在排队的「自动恢复」，并重置重连预算
+      this.resumePending = false;
+      this.clearVpnRestartBudget();
+    }
+    this.vpnStartedAt = Date.now();
+    this.vpnLostCount = 0;
+    this.starting = true;
     this.resetIface();
     try {
       // 用「当前激活的配置 + tun 入站」派生 VPN 配置，切配置/订阅在 VPN 模式下同样生效
@@ -6171,22 +6419,22 @@ struct Index {
       this.vpnFailNotified = false;
       this.statusText = '启动中…';
       this.serviceMsg = '正在请求系统授权…';
-      try {
-        this.vpnLogOffset = fs.statSync(this.ctxDir() + '/vpn-test.log').size;
-      } catch (e) {
-        this.vpnLogOffset = 0;
-      }
       const want: Want = this.vpnWant();
       vpnExtension.startVpnExtensionAbility(want).then(() => {
         this.vpnOn = true;
         this.running = true;
         this.statusText = '启动中…';
         this.serviceMsg = '已启动，内核在 VPN 扩展进程内运行';
+        // 记住「用户想要 VPN 开着」：进程被杀 / 手机重启后再打开 App 能自动恢复
+        writeVpnDesired(this.filesRoot(), true);
+        if (!auto) {
+          this.vpnRestartCount = 0;
+        }
       }).catch((e: Object) => {
         this.vpnOn = false;
         this.running = false;
         this.starting = false;
-        if (auto) {
+        if (auto && fallback) {
           toast('VPN 启动失败，改用本机代理');
           this.startLocalKernel();
         } else {
@@ -6198,7 +6446,7 @@ struct Index {
       this.vpnOn = false;
       this.running = false;
       this.starting = false;
-      if (auto) {
+      if (auto && fallback) {
         toast('VPN 启动异常，改用本机代理');
         this.startLocalKernel();
       } else {
@@ -6209,67 +6457,244 @@ struct Index {
   }
 
   private stopVpn(failed: boolean = false): void {
+    // 先落状态，避免看门狗把「用户主动停止」当成掉线又自负重连
+    this.vpnOn = false;
+    this.starting = false;
+    this.vpnLostCount = 0;
+    this.vpnRestarting = false;
+    this.resumePending = false;
+    writeVpnDesired(this.filesRoot(), false);
     try {
       const want: Want = this.vpnWant();
       vpnExtension.stopVpnExtensionAbility(want).then(() => {
-        this.vpnOn = false;
         this.running = false;
-        this.starting = false;
         this.resetIface();
         this.statusText = failed ? '启动失败' : '未启动';
         if (!failed) {
           this.serviceMsg = '已停止';
         }
       }).catch((e: Object) => {
-        this.starting = false;
         this.serviceMsg = '停止失败：' + JSON.stringify(e);
       });
     } catch (e) {
-      this.starting = false;
       this.serviceMsg = '异常：' + (e as Error).message;
     }
   }
 
-  /** 读取扩展进程写的 vpn-test.log，确认 tun 内核是真的起来了，而不是"开关已打开但没网" */
-  private checkVpnKernel(): void {
+  /** 旧实现靠解析 vpn-test.log 判断内核；现在统一用 vpn-state.json 心跳 */
+
+  private filesRoot(): string {
+    if (this.filesRootCache.length > 0) {
+      return this.filesRootCache;
+    }
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      this.filesRootCache = ctx.filesDir;
+      return this.filesRootCache;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /** App 重新打开时还原「VPN 其实还开着」，并处理上次异常退出后的自动恢复 */
+  private restoreVpnState(): void {
+    const now: number = Date.now();
+    const info: VpnStateInfo | null = readVpnState(this.ctxDir());
+    if (info !== null && now - info.ts < 12000 && info.phase === VPN_PHASE_RUNNING) {
+      this.vpnOn = true;
+      this.running = true;
+      this.starting = false;
+      this.statusText = '已启动';
+      this.serviceMsg = 'VPN 通道已建立，内核运行中（扩展进程）';
+      this.vpnStartedAt = info.since > 0 ? info.since : now;
+      this.vpnLostCount = 0;
+      return;
+    }
+    if (info !== null && now - info.ts < 12000 && info.phase === VPN_PHASE_STARTING) {
+      this.vpnOn = true;
+      this.starting = true;
+      this.statusText = '启动中…';
+      this.serviceMsg = 'VPN 扩展正在启动…';
+      this.vpnStartedAt = now;
+      return;
+    }
+    if (info === null || !isVpnDesired(this.filesRoot())) {
+      return;
+    }
+    // 上次退出时 VPN 是开着的：扩展进程已经被系统回收，重新拉起
+    if (info.phase === VPN_PHASE_STOPPED || now - info.ts >= 12000) {
+      if (!this.vpnRestartAllowed()) {
+        this.starting = false;
+        this.statusText = '连接中断';
+        this.serviceMsg = 'VPN 反复退出，已暂停自动恢复，请手动开启';
+        return;
+      }
+      this.starting = true;
+      this.statusText = '启动中…';
+      this.serviceMsg = '正在恢复上次的 VPN…';
+      this.vpnStartedAt = now;
+      this.resumePending = true;
+      setTimeout(() => {
+        if (!this.resumePending || this.vpnOn) {
+          return;
+        }
+        this.resumePending = false;
+        this.startVpn(true, false);
+      }, 1000);
+    }
+  }
+
+  /**
+   * 扩展每 2 秒写一次 vpn-state.json。
+   * 连续 2 秒读不到/时间戳超过 12s 就认为扩展已被回收（或内核崩了），触发自动重连。
+   */
+  private syncVpnState(): void {
     if (!this.vpnOn) {
       return;
     }
-    let raw: string = '';
-    try {
-      raw = fs.readTextSync(this.ctxDir() + '/vpn-test.log');
-    } catch (e) {
+    const now: number = Date.now();
+    const info: VpnStateInfo | null = readVpnState(this.ctxDir());
+    // 只认「本次启动之后」写出的心跳：刚拉起扩展时旧会话的心跳文件还在，
+    // 不能因为它已经过期就立刻判死（否则会在扩展初始化期间把它反复重启）。
+    const fromThisSession: boolean = info !== null && info.ts >= this.vpnStartedAt - 2000;
+    const graceOver: boolean = now - this.vpnStartedAt > 12000;
+    if (info !== null && fromThisSession && info.phase !== VPN_PHASE_STOPPED && now - info.ts <= 12000) {
+      this.vpnLostCount = 0;
+      this.applyVpnPhase(info, now);
       return;
     }
-    if (raw.length <= this.vpnLogOffset) {
+    if (info !== null && fromThisSession && info.phase === VPN_PHASE_STOPPED) {
+      // 扩展明确写了 stopped（被系统停掉 / 进程正在退出）
+      this.vpnLostCount++;
+      if (this.vpnLostCount >= 2) {
+        this.handleVpnLost();
+      }
       return;
     }
-    const chunk: string = raw.substring(this.vpnLogOffset);
-    const idx: number = chunk.lastIndexOf('kernel state:');
-    if (idx < 0) {
+    if (!graceOver) {
       return;
     }
-    const rest: string = chunk.substring(idx);
-    const nl: number = rest.indexOf('\n');
-    const line: string = nl >= 0 ? rest.substring(0, nl) : rest;
-    if (line.includes('running')) {
+    this.vpnLostCount++;
+    if (this.vpnLostCount >= 2) {
+      this.handleVpnLost();
+    }
+  }
+
+  private applyVpnPhase(info: VpnStateInfo, now: number): void {
+    if (info.phase === VPN_PHASE_RUNNING) {
       if (this.statusText !== '已启动') {
         this.statusText = '已启动';
-        this.serviceMsg = 'VPN 通道已建立，内核运行中';
+        this.serviceMsg = 'VPN 通道已建立，内核运行中（扩展进程）';
       }
       this.starting = false;
-    } else if (line.includes('failed')) {
+      // 稳定运行 2 分钟后清空重连配额，避免偶发抖动累积到上限
+      if (now - this.vpnStartedAt > 120000) {
+        this.vpnRestartCount = 0;
+      }
+    } else if (info.phase === VPN_PHASE_FAILED) {
       if (this.vpnFailNotified) {
         return;
       }
       this.vpnFailNotified = true;
       this.starting = false;
-      const reason: string = line.replace('kernel state: failed, ', '');
       this.statusText = '启动失败';
-      this.serviceMsg = '内核启动失败：' + reason;
-      toast('VPN 内核启动失败：' + reason);
+      this.serviceMsg = '内核启动失败：' + info.msg;
+      toast('VPN 内核启动失败：' + info.msg);
       // 保留一个空转的 VPN 会直接断网，失败就立刻收掉
       this.stopVpn(true);
+    } else if (info.phase === VPN_PHASE_STARTING) {
+      this.starting = true;
+      if (this.statusText !== '启动中…' && this.statusText !== '重连中…') {
+        this.statusText = '启动中…';
+      }
+    }
+  }
+
+  /** 扩展进程没了：stop + start 整个会话（比原地重启内核可靠，tun fd 也一起换新） */
+  private handleVpnLost(): void {
+    if (this.vpnRestarting || !this.vpnOn) {
+      return;
+    }
+    const now: number = Date.now();
+    if (now - this.vpnRestartAt < 15000) {
+      return;
+    }
+    if (this.vpnRestartCount >= 3 || !this.vpnRestartAllowed()) {
+      this.vpnOn = false;
+      this.starting = false;
+      this.statusText = '连接中断';
+      this.serviceMsg = 'VPN 扩展反复退出，已暂停自动重连，请手动重新开启';
+      // 保留 desired=true：下次打开 App 时还会再尝试恢复；同时尽量收掉可能残留的空壳 VPN
+      try {
+        vpnExtension.stopVpnExtensionAbility(this.vpnWant()).catch((e: Object) => {
+          // ignore
+        });
+      } catch (e) {
+        // ignore
+      }
+      toast('VPN 反复断开，已暂停自动重连');
+      return;
+    }
+    this.vpnRestartCount++;
+    this.vpnRestartAt = now;
+    this.vpnRestarting = true;
+    this.vpnLostCount = 0;
+    this.starting = true;
+    this.statusText = '重连中…';
+    this.serviceMsg = 'VPN 扩展无响应，正在自动重连…';
+    try {
+      // 扩展可能已经不存在，停止失败可以忽略
+      vpnExtension.stopVpnExtensionAbility(this.vpnWant()).catch((e: Object) => {
+        // ignore
+      });
+    } catch (e) {
+      // ignore
+    }
+    setTimeout(() => {
+      if (!this.vpnRestarting) {
+        return;
+      }
+      this.vpnRestarting = false;
+      this.vpnOn = false;
+      this.starting = false;
+      this.vpnStartedAt = Date.now();
+      this.startVpn(true, false);
+    }, 800);
+  }
+
+  /** 持久化的重连预算：10 分钟内最多 5 次，避免扩展崩溃时反复拉起形成死循环 */
+  private vpnRestartAllowed(): boolean {
+    const now: number = Date.now();
+    const path: string = this.ctxDir() + '/vpn-restarts.json';
+    let list: number[] = [];
+    try {
+      list = JSON.parse(fs.readTextSync(path)) as number[];
+    } catch (e) {
+      list = [];
+    }
+    const recent: number[] = [];
+    for (let i = 0; i < list.length; i++) {
+      if (now - list[i] < 10 * 60 * 1000) {
+        recent.push(list[i]);
+      }
+    }
+    if (recent.length >= 5) {
+      return false;
+    }
+    recent.push(now);
+    try {
+      this.writeTo('vpn-restarts.json', JSON.stringify(recent));
+    } catch (e) {
+      // ignore
+    }
+    return true;
+  }
+
+  private clearVpnRestartBudget(): void {
+    try {
+      fs.unlinkSync(this.ctxDir() + '/vpn-restarts.json');
+    } catch (e) {
+      // 不存在
     }
   }
 
@@ -6291,11 +6716,28 @@ struct Index {
   private tick(): void {
     this.ensureLayout();
     this.tickCount = (this.tickCount + 1) % 4;
-    if (this.tickCount === 0 && (this.running || this.vpnOn)) {
+    // 应用在后台时只保留低频看门狗，别让长时任务把 500ms 的全量刷新也拖着跑
+    if (this.tickCount % 2 === 0) {
+      this.uiBg = isUiBackground(this.filesRoot());
+    }
+    if (this.uiBg) {
+      if (this.tickCount === 0 && this.vpnOn) {
+        this.syncVpnState();
+      }
+      return;
+    }
+    if (this.tickCount === 0 && this.tab === 0 && (this.running || this.vpnOn)) {
       this.loadGroups();
     }
-    if (this.tickCount === 0 && this.vpnOn) {
-      this.checkVpnKernel();
+    // 每秒对一次扩展心跳：扩展被系统回收 / 内核崩了，这里才能发现并自动重连
+    if (this.vpnOn && this.tickCount % 2 === 0) {
+      this.syncVpnState();
+    }
+    // 本地内核模式：运行期每 30s 裁一次日志（VPN 模式由扩展进程负责）
+    if (this.running && !this.vpnOn && Date.now() - this.lastLogTrimAt > 30000) {
+      this.lastLogTrimAt = Date.now();
+      trimRuntimeLog(this.ctxDir() + '/kernel.log', 4 * 1024 * 1024, 512 * 1024);
+      trimRuntimeLog(this.ctxDir() + '/go-stderr.log', 1024 * 1024, 128 * 1024);
     }
     if (!this.running && !this.vpnOn) {
       this.memMB = 0;
@@ -6310,11 +6752,11 @@ struct Index {
       this.refreshConnsFromFile();
     }
     // 系统网卡计数：和状态栏右上角的速率同源，不受"只统计代理流量"影响
-    if (!this.ifaceInFlight) {
+    if (!this.ifaceInFlight && Date.now() - this.lastIfaceCallAt >= 900) {
+      this.lastIfaceCallAt = Date.now();
       this.loadIfaceStats();
     }
-    if (this.tab === 1 && !this.logPaused) {
-      // 不限制刷新频率：每个 tick（500ms）都读一次，日志跟得越快越好
+    if (this.tab === 1 && !this.logPaused && this.tickCount % 2 === 0) {
       this.loadLog();
     }
     // 上一次请求还没回来、或者正处于退避窗口内，就不再堆积新请求
@@ -6668,6 +7110,17 @@ struct Index {
   }
 
   private loadLog(): void {
+    let size: number = 0;
+    try {
+      size = fs.statSync(this.ctxDir() + '/kernel.log').size;
+    } catch (e) {
+      return;
+    }
+    // 文件没长大就不重复读尾部（原来每 500ms 读 512KB，白白耗 IO）
+    if (size === this.lastLogSize) {
+      return;
+    }
+    this.lastLogSize = size;
     let raw: string = '';
     try {
       raw = this.readKernelLog();
@@ -7149,10 +7602,12 @@ struct Index {
     this.statusText = '启动中…';
     try {
       const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
-      const cfg: string = prepareKernelConfig(ctx.filesDir, ctx.resourceManager, this.activeConfig);
+      const kernelPath: string = this.ctxDir();
+      const cfg: string = prepareKernelConfig(kernelPath, ctx.resourceManager, this.activeConfig);
       this.clearLog();
-      trimKernelLogs(ctx.filesDir);
-      this.kb().sbSetLogDir(this.ctxDir());
+      trimKernelLogs(kernelPath);
+      trimCacheFile(kernelPath + '/cache.db', 8 * 1024 * 1024);
+      this.kb().sbSetLogDir(kernelPath);
       const ret: string = this.kb().sbStart(cfg);
       if (ret !== '' && ret !== 'ok') {
         this.starting = false;

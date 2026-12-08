@@ -119,13 +119,55 @@ export function withKernelLog(text: string, filesDir: string): string {
   }
 }
 
-function dropIfTooLarge(path: string, maxBytes: number): void {
+/**
+ * 运行中裁剪日志：sing-box 用 O_APPEND 打开日志文件，
+ * 把文件重写/截断后它下一次写仍然落在新的文件尾，fd 不会失效。
+ * 保留最后 keepBytes 字节（从整行开始），避免把日志页正在看的内容一刀切没。
+ */
+export function trimRuntimeLog(path: string, maxBytes: number, keepBytes: number): void {
+  try {
+    const size: number = fs.statSync(path).size;
+    if (size <= maxBytes) {
+      return;
+    }
+    let keep: number = keepBytes;
+    if (keep > size) {
+      keep = size;
+    }
+    const start: number = size - keep;
+    const rf = fs.openSync(path, fs.OpenMode.READ_ONLY);
+    let text: string = '';
+    try {
+      const buf: ArrayBuffer = new ArrayBuffer(keep);
+      fs.readSync(rf.fd, buf, { offset: start, length: keep });
+      text = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf));
+    } finally {
+      fs.closeSync(rf);
+    }
+    // 从第一个换行处开始，避免留下半行/半个 UTF-8 字符
+    const nl: number = text.indexOf('\n');
+    if (nl >= 0) {
+      text = text.substring(nl + 1);
+    }
+    const wf = fs.openSync(path, fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+    try {
+      fs.writeSync(wf.fd, text);
+    } finally {
+      fs.closeSync(wf);
+    }
+  } catch (e) {
+    // 日志裁剪失败不影响主流程
+  }
+}
+
+/** cache.db 是 bbolt，删条目不会缩文件；超过阈值时在「内核未运行」阶段直接删掉重建 */
+export function trimCacheFile(path: string, maxBytes: number): void {
   try {
     if (fs.statSync(path).size > maxBytes) {
       fs.unlinkSync(path);
     }
   } catch (e) {
-    // 文件不存在或删不掉都不影响启动
+    // 文件不存在
   }
 }
 
@@ -147,12 +189,14 @@ export function trimKernelLogs(filesDir: string): void {
           // 旧备份不存在
         }
         fs.renameSync(current, filesDir + '/kernel.prev.log');
+        // 上一次会话可能跑了很久，备份也裁到 256 KB，别把上一份 100 MB 日志一直留着
+        trimRuntimeLog(filesDir + '/kernel.prev.log', 2 * 1024 * 1024, 256 * 1024);
       }
     }
   } catch (e) {
     // 清理失败不影响启动
   }
-  dropIfTooLarge(filesDir + '/go-stderr.log', 4 * 1024 * 1024);
+  trimRuntimeLog(filesDir + '/go-stderr.log', 1024 * 1024, 128 * 1024);
 }
 
 /**

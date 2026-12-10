@@ -57,12 +57,12 @@ foreach ($h in $Hap) {
 }
 $Hap = $expanded | Select-Object -Unique
 
-# 默认敏感串：真实机场节点、设备号、发布流程里出现过的东西
+# 默认敏感串：占位示例，真实值请用 -ExtraSecrets 传入，不要写回仓库
 $DefaultSecrets = @(
-    'example-airport.invalid',          # 示例机场域名（punycode）
-    '00000000-0000-0000',      # 示例机场 UUID 前缀
-    'SN00000000000000',        # 示例设备序列号
-    'deadbeefdeadbeef'         # 示例订阅 token 前缀
+    'example-airport.invalid',   # 机场域名（占位）
+    '00000000-0000-0000',        # 节点 UUID 前缀（占位）
+    'SN00000000000000',          # 设备序列号（占位）
+    'deadbeefdeadbeef'           # 订阅 token 前缀（占位）
 )
 $Secrets = @($DefaultSecrets) + @($ExtraSecrets) | Where-Object { $_ } | Select-Object -Unique
 

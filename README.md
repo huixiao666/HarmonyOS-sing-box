@@ -71,6 +71,10 @@ urltest，冷启动约 2s（开启健康检查时实测要 40s+）。
 ## 已知限制
 
 - 仅 **arm64-v8a**，HarmonyOS API 26（DevEco 6.0）；
+- **鸿蒙 PC（2in1）暂不支持内核**：应用可打开，但代理不可用。原因已完整排查并记录在
+  [docs/HARMONYOS-PC-KERNEL.md](docs/HARMONYOS-PC-KERNEL.md) —— 系统同时阻断了两条路：
+  `dlopen` 拒绝 Go 库的 initial-exec TLS 重定位，应用私有目录又被挂载为 `noexec`
+  （`execve` 返回 `EACCES`）。手机/平板不受影响；
 - **分应用代理 / 自动重定向**：HarmonyOS 没有对应系统接口，设置只保存偏好；
 - **远程控制**：只保存服务器地址，未接远程协议；
 - **通知**：两个开关只保存偏好，未接系统通知；

@@ -1,3 +1,4 @@
+# AI生成
 cmake_minimum_required(VERSION 3.5.0)
 project(entry)
 
@@ -21,9 +22,22 @@ target_link_libraries(entry PUBLIC
     "-Wl,--no-whole-archive")
 
 # 打补丁：清掉 Go 运行时产生的 initial-exec TLS 重定位（musl 的 dlopen 不支持）
-find_program(NODE_EXE node HINTS "E:/1/tools/node-v24.23.0-win-x64" REQUIRED)
+# 工具路径相对工程根解析（cpp -> main -> src -> entry -> Demo -> harmony -> 工程根），
+# 避免工程换目录/换机器后构建直接失败。
+set(TOOLS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../tools")
+find_program(NODE_EXE node HINTS
+    "${TOOLS_DIR}/node-v24.23.0-win-x64"
+    "$ENV{DEVECO_HOME}/tools/node"
+    "E:/Program Files/Huawei/DevEco Studio/tools/node"
+    "C:/Program Files/Huawei/DevEco Studio/tools/node")
+if(NOT NODE_EXE)
+    message(FATAL_ERROR "node.exe not found; set DEVECO_HOME or install node")
+endif()
+if(NOT EXISTS "${TOOLS_DIR}/patch-tls.js")
+    message(FATAL_ERROR "patch-tls.js not found at ${TOOLS_DIR}")
+endif()
 add_custom_command(TARGET entry POST_BUILD
-    COMMAND ${NODE_EXE} "E:/1/tools/patch-tls.js" "$<TARGET_FILE:entry>"
+    COMMAND ${NODE_EXE} "${TOOLS_DIR}/patch-tls.js" "$<TARGET_FILE:entry>"
     COMMENT "patching TLS relocations for OHOS musl loader")
 # ===== 第二个内核：官方版，单独一个 NAPI 模块（用于验证两内核共存）=====
 add_library(sbbridge_official STATIC IMPORTED)
@@ -42,5 +56,5 @@ target_link_libraries(kernel_official PUBLIC
     "-Wl,-Bsymbolic")
 
 add_custom_command(TARGET kernel_official POST_BUILD
-    COMMAND ${NODE_EXE} "E:/1/tools/patch-tls.js" "$<TARGET_FILE:kernel_official>"
+    COMMAND ${NODE_EXE} "${TOOLS_DIR}/patch-tls.js" "$<TARGET_FILE:kernel_official>"
     COMMENT "patching TLS relocations for kernel_official")

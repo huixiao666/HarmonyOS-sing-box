@@ -31,9 +31,14 @@ export default class VpnExtAbility extends VpnExtensionAbility {
 
   private destroying: boolean = false;
   private statsStarted: boolean = false;
+  private statsInFlight: boolean = false;
+  private proxiesInFlight: boolean = false;
   private statsSeq: number = 0;
   private proxySeq: number = 0;
   private lastLogRotateAt: number = 0;
+  /** 上一次写入的状态文件内容：没变化就不重复落盘，省 IO 与闪存写入 */
+  private lastTrafficText: string = '';
+  private lastProxiesText: string = '';
 
   /** 所有周期任务都登记在这里，onDestroy 统一清掉（旧实现直接漏掉了） */
   private timers: number[] = [];
@@ -74,6 +79,30 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     } catch (e) {
       this.log('capture net failed: ' + (e as Error).message);
     }
+    this.openConnectionAfterStaleStop(0);
+  }
+
+  /**
+   * onCreate 发现旧内核时 sbStop 是异步的，不代表已经退出；
+   * 立刻 sbStart 会和旧实例抢 9090 / tun fd（bind: address already in use）。
+   * 这里按 100ms 轮询等它真正退出（上限 1s），再建新连接。
+   */
+  private openConnectionAfterStaleStop(attempt: number): void {
+    let running: number = 0;
+    try {
+      running = this.api.sbIsRunning();
+    } catch (e) {
+      running = 0;
+    }
+    if (running === 1 && attempt < 10) {
+      setTimeout(() => {
+        if (this.destroying) {
+          return;
+        }
+        this.openConnectionAfterStaleStop(attempt + 1);
+      }, 100);
+      return;
+    }
     this.openConnection(0);
   }
 
@@ -87,6 +116,13 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       this.api.sbStop();
     } catch (e) {
       this.log('sbStop on destroy failed: ' + (e as Error).message);
+    }
+    // 停止后补一次裁剪：运行中不裁，退出时把这次会话攒下的日志压回 512 KB。
+    // 用 sbIsRunning() 取真实状态，内核若还没退干净就跳过，不去动它正持有的 inode。
+    try {
+      this.trimRuntimeLogs(this.api.sbIsRunning() === 1);
+    } catch (e2) {
+      this.log('trim logs on destroy failed: ' + (e2 as Error).message);
     }
     this.writeStateNow();
     const conn: vpnExtension.VpnConnection | null = this.connection;
@@ -123,12 +159,15 @@ export default class VpnExtAbility extends VpnExtensionAbility {
           isDefaultRoute: true
         }],
         dnsAddresses: ['1.1.1.1', '8.8.8.8'],
-        mtu: 1400,
+        // MASQUE 隧道 MTU 是 1200，tun 高于它会分片丢包（表现为每请求 3 秒）
+        mtu: 1200,
         isBlocking: false
       };
 
       conn.create(config).then(async (fd: number) => {
         if (this.destroying || conn !== this.connection) {
+          // 会话已被新的连接替换或正在销毁：把这条多余的连接收掉，避免泄漏
+          this.dropConnection(conn);
           return;
         }
         this.log('vpn created, fd=' + fd);
@@ -144,9 +183,11 @@ export default class VpnExtAbility extends VpnExtensionAbility {
           this.fail('进程流量保护失败（protectProcessNet）');
           return;
         }
-        this.startKernelWithTun(fd);
+        this.startKernelWithTun(fd, attempt);
       }).catch((e: Object) => {
         this.log('create failed: ' + JSON.stringify(e));
+        // 失败的连接对象先销毁，再退避重建，否则每次重试都会漏一个 VpnConnection
+        this.dropConnection(conn);
         if (this.destroying) {
           return;
         }
@@ -161,6 +202,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       });
     } catch (e) {
       this.log('onCreate exception: ' + (e as Error).message);
+      this.dropConnection(this.connection);
       if (attempt < 2) {
         setTimeout(() => {
           this.openConnection(attempt + 1);
@@ -168,6 +210,25 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       } else {
         this.fail('系统 VPN 接口创建异常：' + (e as Error).message);
       }
+    }
+  }
+
+  /** 销毁一条不再使用的 VPN 连接（幂等，异常只记日志） */
+  private dropConnection(conn: vpnExtension.VpnConnection | null): void {
+    if (conn === null) {
+      return;
+    }
+    if (this.connection === conn) {
+      this.connection = null;
+    }
+    try {
+      conn.destroy().then(() => {
+        this.log('stale vpn connection destroyed');
+      }).catch((e: Object) => {
+        this.log('destroy stale connection failed: ' + JSON.stringify(e));
+      });
+    } catch (e) {
+      this.log('destroy stale connection exception: ' + (e as Error).message);
     }
   }
 
@@ -186,7 +247,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     return false;
   }
 
-  private startKernelWithTun(fd: number): void {
+  private startKernelWithTun(fd: number, attempt: number = 0, fresh: boolean = true): void {
     if (this.destroying) {
       return;
     }
@@ -214,15 +275,33 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       configText = configText.split('"file_descriptor": 0').join('"file_descriptor": ' + fd);
       configText = configText.split('"file_descriptor":0').join('"file_descriptor":' + fd);
       configText = withKernelLog(configText, this.dirPath);
-      trimKernelLogs(this.dirPath);
+      // 只有「本轮第一次启动」才备份并裁掉上一份日志；
+      // 失败重试时若继续 trim，会把真正要看的那份失败日志搬成 kernel.prev.log 再裁成 256 KB
+      if (fresh) {
+        trimKernelLogs(this.dirPath);
+      }
       this.log('starting kernel with tun fd ' + fd);
       this.api.sbSetLogDir(this.dirPath);
       this.log('probe tun: ' + this.api.sbProbeTun(fd));
       const result: string = this.api.sbStart(configText);
-      this.log('sbStart => ' + (result === '' ? 'ok(async)' : result));
+      this.log('sbStart => ' + (result === '' || result === 'ok' ? 'ok' : result));
+      // 原生 SbStart 成功时返回 "ok"（napi_init.cpp: err.empty() ? "ok" : err），
+      // 只有空串/"ok" 之外的返回值才是同步错误。只判空串会把成功当失败，
+      // 与 Index.startKernel 的 ret !== '' && ret !== 'ok' 保持一致。
+      if (result !== '' && result !== 'ok') {
+        // sbStart 同步返回错误，说明内核根本没起来（配置非法/端口占用等）。
+        // 旧实现只记日志就继续等 20 秒，真实原因会被「内核启动超时」盖掉。
+        try {
+          this.api.sbStop();
+        } catch (e2) {
+          this.log('sbStop after sbStart error failed: ' + (e2 as Error).message);
+        }
+        this.fail('内核启动失败：' + result);
+        return;
+      }
       this.phase = VPN_PHASE_STARTING;
       this.writeStateNow();
-      this.pollKernelState(fd, 0);
+      this.pollKernelState(fd, attempt);
     } catch (e) {
       this.fail('启动内核异常：' + (e as Error).message);
     }
@@ -250,8 +329,11 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         this.log('kernel start failed (attempt ' + attempt + '): ' + err);
         if (attempt < 2) {
           this.api.sbStop();
+          // 失败后 sing-box 可能已 close 掉 tun fd，fd 号会被日志/原子写复用；
+          // 复用同一个 fd 再启动会读错对象。销毁连接、重建拿新 fd，并把 attempt 传下去。
+          this.dropConnection(this.connection);
           setTimeout(() => {
-            this.startKernelWithTun(fd);
+            this.openConnection(attempt + 1);
           }, 1500 + attempt * 1500);
         } else {
           this.fail('内核启动失败：' + err);
@@ -259,10 +341,19 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         return;
       }
     }
+    // 20 秒都没进 running：可能只是卡在初始化，也可能马上就好；统一收掉，避免留下“偷偷在跑”的内核
+    try {
+      this.api.sbStop();
+    } catch (e) {
+      this.log('sbStop on timeout failed: ' + (e as Error).message);
+    }
     this.fail('内核启动超时');
   }
 
   private onKernelRunning(): void {
+    // 新会话第一轮必须重写状态文件（旧值可能是上个会话留下的）
+    this.lastTrafficText = '';
+    this.lastProxiesText = '';
     this.phase = VPN_PHASE_RUNNING;
     this.since = Date.now();
     this.restarts = 0;
@@ -277,6 +368,15 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     if (this.destroying) {
       return;
     }
+    // 走到这里时 VPN 接口通常已经建好、系统默认路由已指向 tun。
+    // 只写 failed 不销毁连接的话，界面进程一旦被系统回收，设备会把全部流量
+    // 灌进没人读的死 tun（表现为整机断网），tun fd 也要泄漏到下次 onDestroy。
+    try {
+      this.api.sbStop();
+    } catch (e) {
+      this.log('sbStop in fail failed: ' + (e as Error).message);
+    }
+    this.dropConnection(this.connection);
     this.phase = VPN_PHASE_FAILED;
     this.lastError = msg;
     this.restarts++;
@@ -293,9 +393,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       const st: number = this.api.sbState();
       if (st !== 2) {
         this.log('kernel lost while running, state=' + st);
-        this.phase = VPN_PHASE_FAILED;
-        this.lastError = '内核意外停止 (state=' + st + ')';
-        this.writeStateNow();
+        // 复用 fail()：它会 sbStop + 销毁 VpnConnection。
+        // 只置 phase 不销毁连接时，界面进程被回收后整机流量会灌进死 tun。
+        this.fail('内核意外停止 (state=' + st + ')');
       }
     } catch (e) {
       // 忽略
@@ -345,18 +445,18 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       this.proxiesTick();
     }, 3000));
 
-    // 长时间挂机时内核日志会一直长：运行期每 30s 裁一次，保留尾部 512 KB
-    this.addTimer(setInterval(() => {
-      this.trimRuntimeLogs();
-    }, 30000));
+    // 这里不再挂「运行期每 30s 裁日志」的定时器：内核以 O_APPEND 持有 kernel.log 的 fd，
+    // 运行中做「.tmp + rename」覆盖会让内核继续写旧 inode，日志表现为「回退/消失」。
+    // 裁剪改到 onDestroy 里「停止内核后一次」，启动前那一次由 trimKernelLogs 负责。
   }
 
-  private trimRuntimeLogs(): void {
-    if (this.destroying) {
-      return;
-    }
-    trimRuntimeLog(this.dirPath + '/kernel.log', 4 * 1024 * 1024, 512 * 1024);
-    trimRuntimeLog(this.dirPath + '/go-stderr.log', 1024 * 1024, 128 * 1024);
+  /**
+   * 裁剪内核日志。只在内核未运行时生效：running 由调用方传真实状态，
+   * 运行中一律直接返回、不写盘（原因见 trimRuntimeLog 的注释）。
+   */
+  private trimRuntimeLogs(running: boolean): void {
+    trimRuntimeLog(this.dirPath + '/kernel.log', 4 * 1024 * 1024, 512 * 1024, running);
+    trimRuntimeLog(this.dirPath + '/go-stderr.log', 1024 * 1024, 128 * 1024, running);
   }
 
   private statsTick(): void {
@@ -368,12 +468,21 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     if (isUiBackground(this.filesPath) && this.statsSeq % 5 !== 0) {
       return;
     }
+    // 内核卡顿导致上一次请求超过 1 秒时，不要把新请求继续堆上去
+    if (this.statsInFlight) {
+      return;
+    }
+    this.statsInFlight = true;
+    let client: http.HttpRequest | null = null;
     try {
-      const client = http.createHttp();
-      client.request('http://127.0.0.1:9090/connections', {
+      client = http.createHttp();
+      const req: http.HttpRequest = client;
+      req.request('http://127.0.0.1:9090/connections', {
         method: http.RequestMethod.GET,
         connectTimeout: 2000,
-        readTimeout: 2000
+        readTimeout: 2000,
+        // 不声明 STRING 时二进制响应会 toString() 成 "[object ArrayBuffer]" 并写进 traffic.json
+        expectDataType: http.HttpDataType.STRING
       }).then((resp) => {
         if (resp.responseCode === 200) {
           let text: string = resp.result.toString();
@@ -396,14 +505,27 @@ export default class VpnExtAbility extends VpnExtensionAbility {
           } catch (e) {
             // 拿不到就保持原样
           }
-          writeTextAtomic(this.dirPath + '/traffic.json', text);
+          if (text !== this.lastTrafficText) {
+            this.lastTrafficText = text;
+            writeTextAtomic(this.dirPath + '/traffic.json', text);
+          }
         }
-        client.destroy();
+        this.statsInFlight = false;
+        req.destroy();
       }).catch(() => {
-        client.destroy();
+        this.statsInFlight = false;
+        req.destroy();
       });
     } catch (e) {
-      // ignore
+      this.statsInFlight = false;
+      // 同步抛错时上面的 req 还没创建（或 createHttp 本身失败），这里兜底释放
+      try {
+        if (client !== null) {
+          client.destroy();
+        }
+      } catch (e2) {
+        // ignore
+      }
     }
   }
 
@@ -416,22 +538,50 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     if (isUiBackground(this.filesPath) && this.proxySeq % 3 !== 0) {
       return;
     }
+    // 同理：上一轮 /proxies 未返回时跳过这一轮
+    if (this.proxiesInFlight) {
+      return;
+    }
+    this.proxiesInFlight = true;
+    let client: http.HttpRequest | null = null;
     try {
-      const client = http.createHttp();
-      client.request('http://127.0.0.1:9090/proxies', {
+      client = http.createHttp();
+      const req: http.HttpRequest = client;
+      req.request('http://127.0.0.1:9090/proxies', {
         method: http.RequestMethod.GET,
         connectTimeout: 2000,
-        readTimeout: 2000
+        readTimeout: 2000,
+        // 同上：proxies.json 被写成垃圾会让界面的延迟/分组全部失效
+        expectDataType: http.HttpDataType.STRING
       }).then((resp) => {
         if (resp.responseCode === 200) {
-          writeTextAtomic(this.dirPath + '/proxies.json', resp.result.toString());
+          const body: string = resp.result.toString();
+          let missing: boolean = false;
+          try {
+            missing = !fs.accessSync(this.dirPath + '/proxies.json');
+          } catch (e) {
+            missing = true;
+          }
+          if (body !== this.lastProxiesText || missing) {
+            this.lastProxiesText = body;
+            writeTextAtomic(this.dirPath + '/proxies.json', body);
+          }
         }
-        client.destroy();
+        this.proxiesInFlight = false;
+        req.destroy();
       }).catch(() => {
-        client.destroy();
+        this.proxiesInFlight = false;
+        req.destroy();
       });
     } catch (e) {
-      // ignore
+      this.proxiesInFlight = false;
+      try {
+        if (client !== null) {
+          client.destroy();
+        }
+      } catch (e2) {
+        // ignore
+      }
     }
   }
 

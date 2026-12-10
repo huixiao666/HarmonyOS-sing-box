@@ -1,3 +1,4 @@
+// AI生成
 #include <string>
 #include <cstdio>
 #include <cstdlib>
@@ -87,6 +88,12 @@ extern "C" void SBSetLogDir(char* dir);
 extern "C" char* SBReadLog();
 extern "C" char* SBStats();
 extern "C" char* SBVersion();
+// WARP：注册 / 端点探测，均为「启动 + 轮询」的异步接口
+extern "C" char* SBWarpGenerate();
+extern "C" char* SBWarpGenerateMasque();
+extern "C" char* SBWarpProbe(char* materialJSON);
+extern "C" char* SBWarpPoll();
+extern "C" char* SBWarpReset();
 extern "C" void GoFree(void* p);
 
 #ifndef NM_MODNAME
@@ -117,9 +124,14 @@ napi_value SbStart(napi_env env, napi_callback_info info)
     size_t argc = 1;
     napi_value argv[1] = {nullptr};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 1 || argv[0] == nullptr) {
+        return MakeString(env, "missing config");
+    }
 
     size_t len = 0;
-    napi_get_value_string_utf8(env, argv[0], nullptr, 0, &len);
+    if (napi_get_value_string_utf8(env, argv[0], nullptr, 0, &len) != napi_ok) {
+        return MakeString(env, "invalid config");
+    }
     std::string config(len + 1, '\0');
     napi_get_value_string_utf8(env, argv[0], &config[0], len + 1, &len);
     config.resize(len);
@@ -168,8 +180,13 @@ napi_value SbSetLogDir(napi_env env, napi_callback_info info)
     size_t argc = 1;
     napi_value argv[1] = {nullptr};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 1 || argv[0] == nullptr) {
+        return MakeString(env, "missing log dir");
+    }
     size_t len = 0;
-    napi_get_value_string_utf8(env, argv[0], nullptr, 0, &len);
+    if (napi_get_value_string_utf8(env, argv[0], nullptr, 0, &len) != napi_ok) {
+        return MakeString(env, "invalid log dir");
+    }
     std::string dir(len + 1, '\0');
     napi_get_value_string_utf8(env, argv[0], &dir[0], len + 1, &len);
     dir.resize(len);
@@ -188,6 +205,9 @@ napi_value SbProbeTun(napi_env env, napi_callback_info info)
     size_t argc = 1;
     napi_value argv[1] = {nullptr};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 1 || argv[0] == nullptr) {
+        return MakeString(env, "missing fd");
+    }
     int32_t fd = -1;
     napi_get_value_int32(env, argv[0], &fd);
 
@@ -238,6 +258,9 @@ napi_value SbBindSocket(napi_env env, napi_callback_info info)
     size_t argc = 1;
     napi_value argv[1] = {nullptr};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 1 || argv[0] == nullptr) {
+        return MakeString(env, "missing fd");
+    }
     int32_t fd = -1;
     napi_get_value_int32(env, argv[0], &fd);
     int rc = ohos_bind_socket(fd);
@@ -256,6 +279,62 @@ napi_value SbVersion(napi_env env, napi_callback_info info)
 {
     (void)info;
     return MakeString(env, TakeString(SBVersion()));
+}
+
+// ---------------- WARP ----------------
+
+namespace {
+// 取出第 index 个字符串参数（越界返回空串）
+std::string GetStringArg(napi_env env, napi_callback_info info, size_t index)
+{
+    size_t argc = index + 1;
+    napi_value argv[4] = {nullptr, nullptr, nullptr, nullptr};
+    if (argc > 4) {
+        return std::string();
+    }
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc <= index || argv[index] == nullptr) {
+        return std::string();
+    }
+    size_t len = 0;
+    if (napi_get_value_string_utf8(env, argv[index], nullptr, 0, &len) != napi_ok) {
+        return std::string();
+    }
+    std::string out(len + 1, '\0');
+    napi_get_value_string_utf8(env, argv[index], &out[0], len + 1, &len);
+    out.resize(len);
+    return out;
+}
+} // namespace
+
+napi_value SbWarpGenerate(napi_env env, napi_callback_info info)
+{
+    (void)info;
+    return MakeString(env, TakeString(SBWarpGenerate()));
+}
+
+napi_value SbWarpGenerateMasque(napi_env env, napi_callback_info info)
+{
+    (void)info;
+    return MakeString(env, TakeString(SBWarpGenerateMasque()));
+}
+
+napi_value SbWarpProbe(napi_env env, napi_callback_info info)
+{
+    std::string material = GetStringArg(env, info, 0);
+    return MakeString(env, TakeString(SBWarpProbe(const_cast<char*>(material.c_str()))));
+}
+
+napi_value SbWarpPoll(napi_env env, napi_callback_info info)
+{
+    (void)info;
+    return MakeString(env, TakeString(SBWarpPoll()));
+}
+
+napi_value SbWarpReset(napi_env env, napi_callback_info info)
+{
+    (void)info;
+    return MakeString(env, TakeString(SBWarpReset()));
 }
 
 // 读取当前进程 netns 中已建立的代理服务器连接（受保护、绕过 TUN 的隧道 socket）
@@ -502,6 +581,11 @@ napi_value Init(napi_env env, napi_value exports)
         {"sbRecaptureNet", nullptr, SbRecaptureNet, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sbBindSocket", nullptr, SbBindSocket, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sbMemTop", nullptr, SbMemTop, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"sbWarpGenerate", nullptr, SbWarpGenerate, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"sbWarpGenerateMasque", nullptr, SbWarpGenerateMasque, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"sbWarpProbe", nullptr, SbWarpProbe, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"sbWarpPoll", nullptr, SbWarpPoll, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"sbWarpReset", nullptr, SbWarpReset, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

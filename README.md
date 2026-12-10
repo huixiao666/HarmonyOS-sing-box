@@ -13,13 +13,15 @@
 - 官方内核不支持订阅的 `providers` 字段，所以在官方模式下添加订阅会自动把节点展开成静态配置；
 - 升级时旧数据会自动迁移到 `files/ref1nd/`。
 
-详见 [docs/WHATS-NEW-1.0.2.md](docs/WHATS-NEW-1.0.2.md)；1.0.3 的后台保活、防崩溃、数据体积、聊天页主题、鸿蒙化改动见 [docs/WHATS-NEW-1.0.3.md](docs/WHATS-NEW-1.0.3.md)。
+详见 [docs/WHATS-NEW-1.0.2.md](docs/WHATS-NEW-1.0.2.md)；1.0.3 的后台保活、防崩溃、数据体积、聊天页主题、鸿蒙化改动见 [docs/WHATS-NEW-1.0.3.md](docs/WHATS-NEW-1.0.3.md)；1.0.6 修复了「启动服务被误判为失败」的问题，见 [docs/WHATS-NEW-1.0.6.md](docs/WHATS-NEW-1.0.6.md)。
 
 ## 下载
 
 | 安装包 | 内核 | 订阅 |
 | --- | --- | --- |
-| `HarmonyOS-sing-box-1.0.3-alpha16-dual-unsigned.hap` | 官方 `1.15.0-alpha.16` + [reF1nd](https://github.com/reF1nd/sing-box) `1.15.0-alpha.16-reF1nd.1` 双内核 | ✅（reF1nd 模式支持 providers） |
+| `HarmonyOS-sing-box-1.0.6-alpha16-dual-unsigned.hap` | 官方 `1.15.0-alpha.16` + [reF1nd](https://github.com/reF1nd/sing-box) `1.15.0-alpha.16-reF1nd.1` 双内核 | ✅（reF1nd 模式支持 providers） |
+
+最新版本：<https://github.com/huixiao666/HarmonyOS-sing-box/releases/latest>
 
 包**未签名**，需用 DevEco 自动签名后再装，见 [docs/SIGNING.md](docs/SIGNING.md)。
 

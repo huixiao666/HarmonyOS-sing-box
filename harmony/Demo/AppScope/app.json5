@@ -2,8 +2,8 @@
   app: {
     bundleName: "com.singuedene.singbox",
     vendor: "example",
-    versionCode: 1000003,
-    versionName: "1.0.3",
+    versionCode: 1000006,
+    versionName: "1.0.6",
     icon: "$media:layered_image",
     label: "$string:app_name"
   }

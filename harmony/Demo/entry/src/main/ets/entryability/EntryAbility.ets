@@ -26,26 +26,59 @@ export default class EntryAbility extends UIAbility {
   private windowStage: window.WindowStage | null = null;
   private keepAliveOn: boolean = false;
   private foreground: boolean = true;
+  /** 长时任务 start/stop 的串行队列：前后台快速切换时两个操作会交叠，早到的 start 可能在 stop 之后才落地 */
+  private keepAliveChain: Promise<void> = Promise.resolve();
+  /** ability 已销毁：排队中的 start 与 20s 重试定时器都不能再用失效 context */
+  private destroyed: boolean = false;
+  private retryTimer: number = -1;
   private cancelRetries: number = 0;
   private renewTimer: number = -1;
+  /** errorManager.on 返回的 observerId；不 off 会在能力重建时重复注册、重复记崩溃日志 */
+  private errorObserverId: number = -1;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onCreate');
     // 上一次进程被杀时可能留下「后台」标记，启动先清掉
-    setUiBackground(this.context.filesDir, false);
+    try {
+      setUiBackground(this.context.filesDir, false);
+    } catch (err) {
+      // PC(2in1) 上状态文件/目录不可用时不能打断 ability 启动
+      hilog.warn(DOMAIN, TAG, 'setUiBackground(false) failed: %{public}s', JSON.stringify(err));
+    }
     this.installCrashGuard(launchParam);
+    this.registerCancelListener();
   }
 
   onDestroy(): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onDestroy');
+    this.destroyed = true;
+    if (this.retryTimer >= 0) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = -1;
+    }
     try {
       backgroundTaskManager.off('continuousTaskCancel');
     } catch (e) {
       // 忽略
     }
+    try {
+      if (this.errorObserverId >= 0) {
+        errorManager.off('error', this.errorObserverId).catch((e: Object) => {
+          // 忽略
+        });
+        this.errorObserverId = -1;
+      }
+    } catch (e) {
+      // 忽略
+    }
     this.stopRenewTimer();
     this.stopKeepAlive();
-    setUiBackground(this.context.filesDir, false);
+    try {
+      setUiBackground(this.context.filesDir, false);
+    } catch (err) {
+      // PC(2in1) 上状态文件/目录不可用时不能打断 ability 启动
+      hilog.warn(DOMAIN, TAG, 'setUiBackground(false) failed: %{public}s', JSON.stringify(err));
+    }
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
@@ -77,7 +110,12 @@ export default class EntryAbility extends UIAbility {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onForeground');
     this.foreground = true;
     this.cancelRetries = 0;
-    setUiBackground(this.context.filesDir, false);
+    try {
+      setUiBackground(this.context.filesDir, false);
+    } catch (err) {
+      // PC(2in1) 上状态文件/目录不可用时不能打断 ability 启动
+      hilog.warn(DOMAIN, TAG, 'setUiBackground(false) failed: %{public}s', JSON.stringify(err));
+    }
     this.stopRenewTimer();
     // 回到前台后不需要长时任务（VPN 扩展进程由系统托管），收掉通知
     this.stopKeepAlive();
@@ -86,7 +124,12 @@ export default class EntryAbility extends UIAbility {
   onBackground(): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onBackground');
     this.foreground = false;
-    setUiBackground(this.context.filesDir, true);
+    try {
+      setUiBackground(this.context.filesDir, true);
+    } catch (err) {
+      // PC(2in1) 上状态文件/目录不可用时不能打断 ability 启动
+      hilog.warn(DOMAIN, TAG, 'setUiBackground(true) failed: %{public}s', JSON.stringify(err));
+    }
     // 保存状态，供 appRecovery 崩溃重启后恢复
     try {
       appRecovery.saveAppState(this.context);
@@ -118,7 +161,7 @@ export default class EntryAbility extends UIAbility {
           this.logCrash('exception: ' + (err === undefined ? 'unknown' : err.message));
         }
       };
-      errorManager.on('error', observer);
+      this.errorObserverId = errorManager.on('error', observer);
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'register error observer failed: %{public}s', JSON.stringify(e));
     }
@@ -217,8 +260,62 @@ export default class EntryAbility extends UIAbility {
 
   // ---------------- 后台长时任务 ----------------
 
-  private async startKeepAlive(): Promise<void> {
+  /**
+   * 系统因流量低/超时取消 dataTransfer 长时任务后，立即补申请一次。
+   * 旧实现只定义了 maybeRetryKeepAlive() 却从未注册监听，取消后只能等 8 分钟的续命定时器。
+   */
+  private registerCancelListener(): void {
+    try {
+      backgroundTaskManager.on('continuousTaskCancel', () => {
+        hilog.warn(DOMAIN, TAG, '%{public}s', 'continuous task cancelled by system');
+        // 这个回调可能在 doStart 的 await 期间触发；直接写 keepAliveOn 会被在途
+        // doStart 的成功分支覆盖回 true，导致 20s 重试被「已在运行」提前拦掉。
+        // 入队置 false，保证排在在途 start 之后。
+        this.queueKeepAlive(async (): Promise<void> => {
+          this.keepAliveOn = false;
+        });
+        this.maybeRetryKeepAlive();
+      });
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'register continuousTaskCancel failed: %{public}s', JSON.stringify(e));
+    }
+  }
+
+  /** 所有 start/stop 都进同一个 Promise 链：保证「最后一次操作」的意图最终生效 */
+  private queueKeepAlive(op: () => Promise<void>): void {
+    this.keepAliveChain = this.keepAliveChain.then(op).catch((e: Object) => {
+      hilog.warn(DOMAIN, TAG, 'keepalive op failed: %{public}s', JSON.stringify(e));
+    });
+  }
+
+  private startKeepAlive(): void {
+    this.queueKeepAlive(async (): Promise<void> => {
+      await this.doStartKeepAlive();
+    });
+  }
+
+  private stopKeepAlive(): void {
+    this.queueKeepAlive(async (): Promise<void> => {
+      await this.doStopKeepAlive();
+    });
+  }
+
+  /**
+   * 真正申请长时任务。
+   * 旧实现检查完 keepAliveOn 就 await getWantAgent()，这期间 onForeground 的 stop
+   * 会因 keepAliveOn 还是 false 直接返回，随后 start 落地 —— 人已在前台、通知却挂上了；
+   * 快速「后台→前台→后台」还会并发两次 startBackgroundRunning。
+   * 串行队列 + 入队后复查前台/VPN 状态，才不会留下错位的长时任务。
+   */
+  private async doStartKeepAlive(): Promise<void> {
+    if (this.destroyed) {
+      // 销毁后才排到的 start 不能再拿失效 context 去申请长时任务
+      return;
+    }
     if (this.keepAliveOn) {
+      return;
+    }
+    if (this.foreground || !isVpnDesired(this.context.filesDir)) {
       return;
     }
     try {
@@ -242,15 +339,17 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
-  private async stopKeepAlive(): Promise<void> {
+  private async doStopKeepAlive(): Promise<void> {
     if (!this.keepAliveOn) {
       return;
     }
-    this.keepAliveOn = false;
     try {
       await backgroundTaskManager.stopBackgroundRunning(this.context);
+      this.keepAliveOn = false;
       hilog.info(DOMAIN, TAG, '%{public}s', 'continuous task stopped');
     } catch (e) {
+      // 停止失败也置回 false：否则后续 start 会永远被「已在运行」拦掉
+      this.keepAliveOn = false;
       hilog.warn(DOMAIN, TAG, 'stop continuous task failed: %{public}s', JSON.stringify(e));
     }
   }
@@ -272,17 +371,21 @@ export default class EntryAbility extends UIAbility {
   }
 
   /** 数据流量低时 dataTransfer 长时任务会被系统取消；每 8 分钟重开一次续命 */
-  private async renewKeepAlive(): Promise<void> {
+  private renewKeepAlive(): void {
     if (this.foreground || !isVpnDesired(this.context.filesDir)) {
       this.stopRenewTimer();
       return;
     }
+    // 顺手刷新“界面在后台”标记的时间戳，避免长期后台时被 30 分钟 TTL 误判为前台
     try {
-      await this.stopKeepAlive();
-    } catch (e) {
-      // ignore
+      setUiBackground(this.context.filesDir, true);
+    } catch (err) {
+      // PC(2in1) 上状态文件/目录不可用时不能打断 ability 启动
+      hilog.warn(DOMAIN, TAG, 'setUiBackground(true) failed: %{public}s', JSON.stringify(err));
     }
-    await this.startKeepAlive();
+    // 同一个串行队列，顺序必然是 stop → start
+    this.stopKeepAlive();
+    this.startKeepAlive();
   }
 
   private maybeRetryKeepAlive(): void {
@@ -293,8 +396,9 @@ export default class EntryAbility extends UIAbility {
       return;
     }
     this.cancelRetries++;
-    setTimeout(() => {
-      if (!this.foreground && isVpnDesired(this.context.filesDir)) {
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = -1;
+      if (!this.destroyed && !this.foreground && isVpnDesired(this.context.filesDir)) {
         this.startKeepAlive();
       }
     }, 20000);

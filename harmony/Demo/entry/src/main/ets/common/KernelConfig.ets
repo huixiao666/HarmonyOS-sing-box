@@ -46,12 +46,44 @@ function writeBytes(path: string, content: Uint8Array): void {
   }
 }
 
+function writeBytesAtomic(path: string, content: Uint8Array): void {
+  const tmp: string = path + '.tmp';
+  const file = fs.openSync(tmp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+  try {
+    fs.writeSync(file.fd, content.buffer);
+  } finally {
+    fs.closeSync(file);
+  }
+  try {
+    fs.renameSync(tmp, path);
+  } catch (e) {
+    try {
+      fs.unlinkSync(path);
+    } catch (e2) {
+      // 目标不存在
+    }
+    fs.renameSync(tmp, path);
+  }
+}
+
 function writeText(path: string, text: string): void {
-  const file = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+  // 配置写完立刻会被扩展进程读走，TRUNC 覆盖期间读到半截会让内核启动失败
+  const tmp: string = path + '.tmp';
+  const file = fs.openSync(tmp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
   try {
     fs.writeSync(file.fd, text);
   } finally {
     fs.closeSync(file);
+  }
+  try {
+    fs.renameSync(tmp, path);
+  } catch (e) {
+    try {
+      fs.unlinkSync(path);
+    } catch (e2) {
+      // 目标不存在
+    }
+    fs.renameSync(tmp, path);
   }
 }
 
@@ -72,8 +104,20 @@ function syncRules(mgr: resourceManager.ResourceManager, filesDir: string): void
   for (let i = 0; i < ruleNames.length; i++) {
     const name: string = ruleNames[i];
     const dest: string = rulesDir + '/' + name;
-    if (!exists(dest)) {
-      writeBytes(dest, mgr.getRawFileContentSync(RULES_DIR_NAME + '/' + name));
+    const raw: Uint8Array = mgr.getRawFileContentSync(RULES_DIR_NAME + '/' + name);
+    // 旧实现「不存在才写」：应用升级后随包规则内容更新不会刷新，
+    // 首次写失败留下截断文件后还会被 exists() 永久当成有效。
+    // 这里按字节数比对，不同就原子覆盖。
+    let refresh: boolean = true;
+    try {
+      if (fs.statSync(dest).size === raw.byteLength) {
+        refresh = false;
+      }
+    } catch (e) {
+      refresh = true;
+    }
+    if (refresh) {
+      writeBytesAtomic(dest, raw);
     }
   }
 }
@@ -112,6 +156,8 @@ export function withKernelLog(text: string, filesDir: string): string {
     const logOpt: LogOptions = obj.log !== undefined ? obj.log : {};
     logOpt.level = getKernelLogLevel(filesDir);
     logOpt.output = filesDir + '/' + KERNEL_LOG_NAME;
+    // 外部导入的配置常带 "disabled": true；界面日志页与排障都依赖 kernel.log，统一打开
+    logOpt.disabled = false;
     obj.log = logOpt;
     return JSON.stringify(obj, null, 2);
   } catch (e) {
@@ -120,11 +166,20 @@ export function withKernelLog(text: string, filesDir: string): string {
 }
 
 /**
- * 运行中裁剪日志：sing-box 用 O_APPEND 打开日志文件，
- * 把文件重写/截断后它下一次写仍然落在新的文件尾，fd 不会失效。
- * 保留最后 keepBytes 字节（从整行开始），避免把日志页正在看的内容一刀切没。
+ * 裁剪内核日志：保留最后 keepBytes 字节（从整行开始），避免把日志页正在看的内容一刀切没。
+ *
+ * 【调用时机是硬约束】只允许在内核「未运行」时调用；running=true 时直接返回、不写盘。
+ * 原因：内核以 O_APPEND 长期持有 kernel.log 的 fd，而本实现是「写 .tmp → rename 覆盖」。
+ * rename 只把目录项指到新 inode，内核手里的 fd 仍然指向被替换掉的旧 inode，
+ * 它之后所有输出都写进那个已无名的旧文件；界面按路径读到的新文件里只剩我们写进去的尾部，
+ * 于是日志表现为「回退 / 消失」，运行期输出再也看不到。
+ * 所以裁剪固定为「启动内核前一次 + 停止内核后一次」，运行中一律不裁。
  */
-export function trimRuntimeLog(path: string, maxBytes: number, keepBytes: number): void {
+export function trimRuntimeLog(path: string, maxBytes: number, keepBytes: number, running: boolean = false): void {
+  if (running) {
+    // 内核在跑：O_APPEND 的 fd 还挂在旧 inode 上，rename 后新日志文件收不到内核输出
+    return;
+  }
   try {
     const size: number = fs.statSync(path).size;
     if (size <= maxBytes) {
@@ -139,8 +194,9 @@ export function trimRuntimeLog(path: string, maxBytes: number, keepBytes: number
     let text: string = '';
     try {
       const buf: ArrayBuffer = new ArrayBuffer(keep);
-      fs.readSync(rf.fd, buf, { offset: start, length: keep });
-      text = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf));
+      const read: number = fs.readSync(rf.fd, buf, { offset: start, length: keep });
+      // 按实际读取长度解码：短读时缓冲区尾部是 0，会解出一串 \u0000
+      text = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf, 0, read));
     } finally {
       fs.closeSync(rf);
     }
@@ -173,6 +229,7 @@ export function trimCacheFile(path: string, maxBytes: number): void {
 
 /**
  * 启动前清理过大的日志，避免界面每 500ms 读几十 MB 的老日志。
+ * 调用点全部在「启动内核之前」，内核还没拿到日志 fd，裁剪是安全的。
  */
 export function trimKernelLogs(filesDir: string): void {
   // 每次启动都从干净的日志开始：上一次的留一份 kernel.prev.log，避免日志页里叠出多份"启动块"
@@ -190,13 +247,14 @@ export function trimKernelLogs(filesDir: string): void {
         }
         fs.renameSync(current, filesDir + '/kernel.prev.log');
         // 上一次会话可能跑了很久，备份也裁到 256 KB，别把上一份 100 MB 日志一直留着
-        trimRuntimeLog(filesDir + '/kernel.prev.log', 2 * 1024 * 1024, 256 * 1024);
+        // 显式 running=false：这里始终是启动前，内核尚未持有 fd
+        trimRuntimeLog(filesDir + '/kernel.prev.log', 2 * 1024 * 1024, 256 * 1024, false);
       }
     }
   } catch (e) {
     // 清理失败不影响启动
   }
-  trimRuntimeLog(filesDir + '/go-stderr.log', 1024 * 1024, 128 * 1024);
+  trimRuntimeLog(filesDir + '/go-stderr.log', 1024 * 1024, 128 * 1024, false);
 }
 
 /**
@@ -317,39 +375,46 @@ export function buildVpnConfigFromActive(filesDir: string, mgr: resourceManager.
   //    local 走系统 getaddrinfo，而 VPN 起来后系统 DNS 指向 VpnConfig.dnsAddresses，
   //    查询必然进 tun；这类由 libc 创建的 socket 不受平台绑定控制，会一直超时。
   //    换成 sing-box 自己建的 UDP DNS（能走平台的 socket 绑定）。
-  const routeObj: Record<string, Object> | undefined = baseObj['route'] as Record<string, Object>;
-  if (routeObj !== undefined) {
-    routeObj['auto_detect_interface'] = true;
-  }
+  const routeObj: Record<string, Object> = (baseObj['route'] as Record<string, Object>) ?? {};
+  routeObj['auto_detect_interface'] = true;
+  baseObj['route'] = routeObj;
 
-  const dnsObj: Record<string, Object> | undefined = baseObj['dns'] as Record<string, Object>;
-  if (dnsObj !== undefined) {
-    const servers: Object[] = (dnsObj['servers'] as Object[]) ?? [];
-    const rewritten: Object[] = [];
-    for (let i = 0; i < servers.length; i++) {
-      const one: Record<string, Object> = servers[i] as Record<string, Object>;
-      const type: string = one['type'] === undefined ? '' : one['type'].toString();
-      if (type === 'local') {
-        const udp: Record<string, Object> = {};
-        const keys: string[] = Object.keys(one);
-        for (let k = 0; k < keys.length; k++) {
-          const key: string = keys[k];
-          if (key === 'server_port') {
-            continue;
-          }
-          udp[key] = one[key];
+  const dnsObj: Record<string, Object> = (baseObj['dns'] as Record<string, Object>) ?? {};
+  const servers: Object[] = (dnsObj['servers'] as Object[]) ?? [];
+  const rewritten: Object[] = [];
+  for (let i = 0; i < servers.length; i++) {
+    const one: Record<string, Object> = servers[i] as Record<string, Object>;
+    const type: string = one['type'] === undefined ? '' : one['type'].toString();
+    if (type === 'local') {
+      const udp: Record<string, Object> = {};
+      const keys: string[] = Object.keys(one);
+      for (let k = 0; k < keys.length; k++) {
+        const key: string = keys[k];
+        if (key === 'server_port') {
+          continue;
         }
-        udp['type'] = 'udp';
-        udp['server'] = VPN_FALLBACK_DNS;
-        rewritten.push(udp);
-      } else {
-        rewritten.push(one);
+        udp[key] = one[key];
       }
+      udp['type'] = 'udp';
+      udp['server'] = VPN_FALLBACK_DNS;
+      rewritten.push(udp);
+    } else {
+      rewritten.push(one);
     }
-    dnsObj['servers'] = rewritten;
   }
+  if (rewritten.length === 0) {
+    // 配置没写 dns 段时内核会用系统解析器，VPN 起来后查询必然进 tun、全部超时。
+    // 补一个内置 UDP DNS，并让 route.final 的域名解析走它。
+    const fallback: Record<string, Object> = {};
+    fallback['type'] = 'udp';
+    fallback['tag'] = 'vpn-dns';
+    fallback['server'] = VPN_FALLBACK_DNS;
+    rewritten.push(fallback);
+    dnsObj['final'] = 'vpn-dns';
+  }
+  dnsObj['servers'] = rewritten;
+  baseObj['dns'] = dnsObj;
 
-  const text: string = JSON.stringify(baseObj, null, 2);
   // 3) 保证 clash_api 存在：节点延迟、连接列表、流量统计都靠它。
   //    外部导入的配置经常没有 experimental.clash_api，缺了它界面就全是「—」。
   const expObj: Record<string, Object> = (baseObj['experimental'] as Record<string, Object>) ?? {};
@@ -361,7 +426,8 @@ export function buildVpnConfigFromActive(filesDir: string, mgr: resourceManager.
   cacheObj['path'] = filesDir + '/cache.db';
   expObj['cache_file'] = cacheObj;
   baseObj['experimental'] = expObj;
-  // 注意：text 是在上面序列化的，这里必须重新序列化一次，否则 clash_api 等改动不会落盘
+  // 注意：上面所有改动都在 baseObj 上完成，这里统一序列化一次；
+  // 不能在改 clash_api 之前就序列化，否则那些改动不会落盘。
   const finalText: string = JSON.stringify(baseObj, null, 2);
   writeText(filesDir + '/' + VPN_ACTIVE_NAME, finalText);
   return finalText;
@@ -400,12 +466,27 @@ export function kernelDir(filesDir: string, name: string): string {
 /** 旧版本把配置直接放在 files/ 根目录，升级时整体迁到 files/ref1nd/ */
 export function migrateLegacyLayout(filesDir: string): void {
   const target: string = kernelDir(filesDir, KERNEL_REF1ND);
-  try {
-    if (exists(target + '/' + CONFIG_NAME)) {
-      return;
+  const marker: string = target + '/.migrated';
+  if (exists(marker)) {
+    return;
+  }
+  // 旧逻辑已搬过 config.json 但可能半途失败：只补搬内核资产，
+  // 不要动 vpn-desired / ui-bg / recovery 这些属于主进程根目录的文件。
+  if (exists(target + '/' + CONFIG_NAME)) {
+    const assets: string[] = ['providers', RULES_DIR_NAME, 'cache.db', KERNEL_LOG_NAME];
+    for (let i = 0; i < assets.length; i++) {
+      const src: string = filesDir + '/' + assets[i];
+      const dest: string = target + '/' + assets[i];
+      if (exists(src) && !exists(dest)) {
+        try {
+          fs.renameSync(src, dest);
+        } catch (e) {
+          // 单个失败，下次启动再试
+        }
+      }
     }
-  } catch (e) {
-    // 继续迁移
+    writeText(marker, 'ok');
+    return;
   }
   let names: string[] = [];
   try {
@@ -432,6 +513,7 @@ export function migrateLegacyLayout(filesDir: string): void {
       // 单个失败跳过
     }
   }
+  writeText(marker, 'ok');
 }
 
 /** 两套内核模块共用的 API 形状（libentry.so 与 libkernel_official.so 完全一致） */
@@ -452,6 +534,13 @@ export interface KernelApi {
   sbVersion(): string;
   sbTunnels(): string;
   sbMemTop(): string;
+  /** WARP 匿名注册（异步）：返回 "" 表示已启动 */
+  sbWarpGenerate(): string;
+  sbWarpGenerateMasque(): string;
+  /** 轮询 WARP 状态，JSON */
+  sbWarpPoll(): string;
+  /** 复位 WARP 状态 */
+  sbWarpReset(): string;
 }
 
 /**
@@ -482,9 +571,25 @@ export function fixLegacyPaths(filesDir: string): void {
       let text: string = fs.readTextSync(p);
       let changed: boolean = false;
       for (let k = 0; k < legacy.length; k++) {
-        if (text.includes(legacy[k])) {
-          text = text.split(legacy[k]).join(current[k]);
-          changed = true;
+        // 旧实现是无边界子串替换：files/providers_v2 会被误改到 files/ref1nd/providers_v2。
+        // 按路径段边界判断（前后必须是引号/斜杠/空格/字符串头尾）。
+        const parts: string[] = text.split(legacy[k]);
+        if (parts.length > 1) {
+          let joined: string = parts[0];
+          for (let p = 1; p < parts.length; p++) {
+            const prev: string = parts[p - 1];
+            const next: string = parts[p];
+            const chBefore: string = prev.length === 0 ? '' : prev.charAt(prev.length - 1);
+            const chAfter: string = next.length === 0 ? '' : next.charAt(0);
+            const okBefore: boolean = chBefore === '' || chBefore === '"' || chBefore === ' ' || chBefore === '\\';
+            const okAfter: boolean = chAfter === '' || chAfter === '/' || chAfter === '"' || chAfter === ' '
+              || chAfter === '\\';
+            joined += (okBefore && okAfter ? current[k] : legacy[k]) + next;
+          }
+          if (joined !== text) {
+            text = joined;
+            changed = true;
+          }
         }
       }
       if (changed) {

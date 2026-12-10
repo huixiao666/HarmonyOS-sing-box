@@ -69,15 +69,11 @@ export function writeVpnState(dir: string, phase: string, kernel: number, restar
     restarts: restarts,
     msg: msg
   };
-  // 心跳每 2 秒都在写，用原地覆盖（而不是 rename）减少文件元数据操作；
-  // 界面侧对「读不出 JSON」有两次容错，偶发的半截读取不会误判掉线。
-  const path: string = dir + '/' + VPN_STATE_FILE;
-  const file = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-  try {
-    fs.writeSync(file.fd, JSON.stringify(info));
-  } finally {
-    fs.closeSync(file);
-  }
+  // 心跳每 2 秒写一次，但仍走原子写：
+  // 「TRUNC 后 WRITE」之间存在文件长度为 0 的窗口，界面恰好落在窗口里就会读到空文件。
+  // restoreVpnState 是单次读、没有容错，会把「其实连着」显示成未连接。
+  // 心跳只有约 110 字节，rename 的元数据开销可以接受。
+  writeTextAtomic(dir + '/' + VPN_STATE_FILE, JSON.stringify(info));
 }
 
 export function readVpnState(dir: string): VpnStateInfo | null {
@@ -128,9 +124,8 @@ export function setUiBackground(filesDir: string, background: boolean): void {
   const path: string = filesDir + '/' + UI_BG_FILE;
   try {
     if (background) {
-      if (!exists(path)) {
-        writeTextAtomic(path, String(Date.now()));
-      }
+      // 每次都刷新时间戳：界面进程若被系统杀死来不及清标记，读侧可据此判定标记是否过期
+      writeTextAtomic(path, String(Date.now()));
     } else if (exists(path)) {
       fs.unlinkSync(path);
     }
@@ -140,5 +135,19 @@ export function setUiBackground(filesDir: string, background: boolean): void {
 }
 
 export function isUiBackground(filesDir: string): boolean {
-  return exists(filesDir + '/' + UI_BG_FILE);
+  const path: string = filesDir + '/' + UI_BG_FILE;
+  if (!exists(path)) {
+    return false;
+  }
+  try {
+    const ts: number = Number(fs.readTextSync(path));
+    // 界面进程被系统回收时来不及 onBackground 反向清理，标记会永久残留；
+    // 超过 30 分钟视为过期，避免扩展一直按“后台”降频。
+    if (ts > 0 && Date.now() - ts > 30 * 60 * 1000) {
+      return false;
+    }
+  } catch (e) {
+    // 读不出时间戳就保持旧行为（按后台处理）
+  }
+  return true;
 }

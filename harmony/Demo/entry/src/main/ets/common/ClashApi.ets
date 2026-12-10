@@ -17,12 +17,8 @@ export interface KernelSnapshot {
   message: string;
 }
 
-function pad(text: string): string {
-  return text;
-}
-
 export class ClashApi {
-  private base: string = 'http://192.168.x.x:9090';
+  private base: string = 'http://127.0.0.1:9090';
 
   constructor(base: string) {
     this.base = base;
@@ -36,15 +32,19 @@ export class ClashApi {
     return this.base;
   }
 
-  private async requestText(path: string, method: http.RequestMethod, body: string): Promise<string> {
+  private async requestText(path: string, method: http.RequestMethod, body: string,
+    timeoutMs: number = 5000): Promise<string> {
     const client = http.createHttp();
     try {
       const options: http.HttpRequestOptions = {
         method: method,
-        connectTimeout: 5000,
-        readTimeout: 5000,
+        connectTimeout: timeoutMs,
+        readTimeout: timeoutMs,
         header: { 'Content-Type': 'application/json' },
-        extraData: body
+        extraData: body,
+        // 内核的响应不一定是 application/json：错误页/中间层可能回 octet-stream，
+        // 不声明 STRING 时 result 是 ArrayBuffer，toString() 只会得到 "[object ArrayBuffer]"
+        expectDataType: http.HttpDataType.STRING
       };
       const resp = await client.request(this.base + path, options);
       if (resp.responseCode !== 200 && resp.responseCode !== 204) {
@@ -110,9 +110,12 @@ export class ClashApi {
   }
 
   async testDelay(name: string): Promise<number> {
+    // 内核端按 URL 上的 timeout（毫秒）最多等 8 秒才回结果，客户端必须比它更久。
+    // 旧实现写死 5 秒读超时，比内核的 10 秒还短：慢节点一律被客户端先掐断，
+    // 表现为「所有节点测试失败 / 延迟永远刷不新」。
     const url: string = '/proxies/' + encodeURIComponent(name) +
-      '/delay?timeout=10000&url=' + encodeURIComponent('http://www.gstatic.com/generate_204');
-    const raw = await this.requestText(url, http.RequestMethod.GET, '');
+      '/delay?timeout=8000&url=' + encodeURIComponent('http://www.gstatic.com/generate_204');
+    const raw = await this.requestText(url, http.RequestMethod.GET, '', 12000);
     const obj: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
     const d: Object | undefined = obj['delay'];
     return d === undefined || d === null ? 0 : Number(d.toString());
@@ -120,7 +123,10 @@ export class ClashApi {
 }
 
 export function describeError(e: Object): string {
-  return pad(e.toString());
+  if (e === undefined || e === null) {
+    return 'unknown error';
+  }
+  return e.toString();
 }
 
 export function toast(msg: string): void {

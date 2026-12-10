@@ -18,9 +18,12 @@ import { prepareKernelConfig, trimKernelLogs, getKernelLogLevel, setKernelLogLev
   KERNEL_REF1ND, KERNEL_OFFICIAL, KernelApi } from '../common/KernelConfig';
 import { SubItem, loadSubscriptions, saveSubscriptions, buildSubscriptionConfig,
   downloadSubscription, writeProviderFile, providerFilePath, fetchSubscriptionUsage, SubUsage,
-  formatBytes, parseNodeLinks, buildStaticSubscriptionConfig } from '../common/Subscriptions';
+  formatBytes, parseNodeLinks, buildStaticSubscriptionConfig, sanitizeTag } from '../common/Subscriptions';
 import { VpnStateInfo, readVpnState, isVpnDesired, writeVpnDesired, isUiBackground,
+  writeTextAtomic,
   VPN_PHASE_STARTING, VPN_PHASE_RUNNING, VPN_PHASE_FAILED, VPN_PHASE_STOPPED } from '../common/VpnState';
+import { WarpEndpoint, WarpPoll, WARP_STATE_IDLE, WARP_STATE_RUNNING,
+  WARP_STATE_DONE, WARP_STATE_FAILED, buildWarpMasqueConfig } from '../common/Warp';
 
 // 语义色全部走资源（base 为浅色、dark 为深色），跟随系统深浅色自动切换
 const BG: ResourceColor = $r('app.color.bg');
@@ -256,6 +259,39 @@ struct Index {
   @State stunServer: string = 'stun.voipgate.com:3478';
   @State stunText: string = '';
   @State stunRunning: boolean = false;
+
+  // ---------------- WARP 一键出站 ----------------
+  @State showWarp: boolean = false;
+  @State warpBusy: boolean = false;
+  @State warpStage: string = '';
+  @State warpError: string = '';
+  @State warpName: string = 'WARP 1';
+  /** 注册结果；undefined 表示还没生成 */
+  @State warpReady: boolean = false;
+  @State warpResults: WarpEndpoint[] = [];
+  @State warpSelected: string = '';
+  /** 界面上只读展示的字段 */
+  @State warpPrivateKeyMasked: string = '';
+  @State warpPeerKey: string = '';
+  @State warpReservedText: string = '';
+  @State warpAddressText: string = '';
+  @State warpScanned: number = 0;
+  private warpPolling: boolean = false;
+  /** 本次 WARP 操作开始时间，用于超时兜底 */
+  private warpStartedAt: number = 0;
+  /** 延迟启动链的 timer；取消/关闭/页面销毁时必须清，否则取消后仍会拉起 VPN */
+  private warpDeferTimer: number = -1;
+  /** 轮询连续失败计数：异常/空结果不能无限重排，连续 5 次按失败收尾 */
+  private warpPollFails: number = 0;
+  /** 自检 25 秒定时器的句柄；取消/关闭/页面销毁时必须清，否则取消后仍会拉起 VPN */
+  private warpTunnelTimer: number = -1;
+  /** 自检世代号：调度时递增，回调里只认最新一代 */
+  private warpTunnelGen: number = 0;
+  /** 注册结果本体，只给逻辑用，不参与渲染 */
+  /** MASQUE 一键启动时用的配置名 */
+  private warpMasqueName: string = 'WARP MASQUE';
+  /** 自检结果：区分"内核在跑"和"真的能上网"（晚高峰 UDP 限速时后者为 false） */
+  @State warpTunnelOk: boolean = true;
   @State notifications: boolean = true;
   @State notifySpeed: boolean = true;
   @State deprecatedWarn: boolean = false;
@@ -358,6 +394,7 @@ struct Index {
   private tickCount: number = 0;
   private lastDown: number = 0;
   private statsInFlight: boolean = false;
+  private groupsInFlight: boolean = false;
   private apiFailCount: number = 0;
   private nextStatsAt: number = 0;
   private logScroller: Scroller = new Scroller();
@@ -367,13 +404,18 @@ struct Index {
   private vpnFailNotified: boolean = false;
   // VPN 扩展心跳/看门狗
   private vpnStartedAt: number = 0;
+  /** 启动/停止会话号：异步回调回来时发现会话已变，就不再回写状态 */
+  private vpnSession: number = 0;
+  private kernelSession: number = 0;
   private vpnLostCount: number = 0;
   private vpnRestartCount: number = 0;
   private vpnRestartAt: number = 0;
   private vpnRestarting: boolean = false;
   private resumePending: boolean = false;
+  /** 自动重连 / 自动恢复的延迟定时器句柄；页面销毁时必须清，否则会在无 UI 上下文再拉起 VPN */
+  private vpnRestartTimer: number = -1;
+  private vpnResumeTimer: number = -1;
   private uiBg: boolean = false;
-  private lastLogTrimAt: number = 0;
   private lastDownloadRate: number = 0;
   // 系统网卡流量（与状态栏右上角的速率同源）
   private ifaceName: string = '';
@@ -397,7 +439,160 @@ struct Index {
   aboutToDisappear(): void {
     if (this.timerId >= 0) {
       clearInterval(this.timerId);
+      this.timerId = -1;
     }
+    // WARP 轮询是自调度 setTimeout 链，只清 timerId 不会停下它：
+    // 页面销毁后仍会每 400ms 调 sbWarpPoll 并改写已销毁页面的状态
+    this.stopWarpPoll();
+    if (this.warpDeferTimer >= 0) {
+      clearTimeout(this.warpDeferTimer);
+      this.warpDeferTimer = -1;
+    }
+    // 25 秒自检定时器同样必须清：否则页面销毁后仍会写已销毁页面的状态
+    clearTimeout(this.warpTunnelTimer);
+    this.warpTunnelTimer = -1;
+    if (this.vpnRestartTimer >= 0) {
+      clearTimeout(this.vpnRestartTimer);
+      this.vpnRestartTimer = -1;
+    }
+    if (this.vpnResumeTimer >= 0) {
+      clearTimeout(this.vpnResumeTimer);
+      this.vpnResumeTimer = -1;
+    }
+    this.vpnRestarting = false;
+    this.resumePending = false;
+  }
+
+  /**
+   * 返回键适配：按「最上层窗口先关」的顺序逐层退出。
+   * 旧实现没有该回调，系统会直接弹掉唯一的页面，表现就是按返回键直接退出应用。
+   * 返回 true = 本次返回已被页面消费；返回 false = 交回系统处理（根页签时正常退出）。
+   */
+  onBackPress(): boolean {
+    // 弹层按 build() 里的叠放顺序倒序关闭，保证关的是用户看到的最上层
+    if (this.pendingDelete !== '') {
+      this.pendingDelete = '';
+      return true;
+    }
+    if (this.showWarp) {
+      this.closeWarp();
+      return true;
+    }
+    if (this.showConfigList) {
+      this.showConfigList = false;
+      return true;
+    }
+    if (this.showSubDialog) {
+      this.showSubDialog = false;
+      return true;
+    }
+    if (this.showCreateDialog) {
+      this.showCreateDialog = false;
+      return true;
+    }
+    if (this.showQuality) {
+      this.showQuality = false;
+      return true;
+    }
+    if (this.showGroups) {
+      this.showGroups = false;
+      return true;
+    }
+    if (this.showKernelLevel) {
+      this.showKernelLevel = false;
+      return true;
+    }
+    if (this.showLogLevel) {
+      this.showLogLevel = false;
+      return true;
+    }
+    if (this.showLogMenu) {
+      this.showLogMenu = false;
+      return true;
+    }
+    if (this.logDetail.length > 0) {
+      this.logDetail = '';
+      return true;
+    }
+    if (this.fileView.length > 0) {
+      this.fileView = '';
+      this.fileViewRel = '';
+      return true;
+    }
+    if (this.showDir) {
+      this.showDir = false;
+      return true;
+    }
+    if (this.showFactory) {
+      this.showFactory = false;
+      return true;
+    }
+    if (this.showChat) {
+      this.showChat = false;
+      return true;
+    }
+    if (this.showDashSettings) {
+      this.showDashSettings = false;
+      return true;
+    }
+    if (this.showConfigPanel) {
+      this.showConfigPanel = false;
+      return true;
+    }
+    if (this.showService) {
+      this.showService = false;
+      return true;
+    }
+    if (this.showRemoteDialog) {
+      this.showRemoteDialog = false;
+      return true;
+    }
+    if (this.showTokenDialog) {
+      this.showTokenDialog = false;
+      return true;
+    }
+    if (this.subPage !== '') {
+      this.subPage = '';
+      return true;
+    }
+    if (this.showMemDetail) {
+      this.showMemDetail = false;
+      return true;
+    }
+    if (this.showConnDetail) {
+      this.showConnDetail = false;
+      return true;
+    }
+    if (this.showTraffic) {
+      this.showTraffic = false;
+      return true;
+    }
+    if (this.showConns) {
+      this.showConns = false;
+      return true;
+    }
+    if (this.showEditor) {
+      this.showEditor = false;
+      return true;
+    }
+    if (this.showPicker) {
+      this.showPicker = false;
+      return true;
+    }
+    // 日志页的搜索框：先退搜索，不直接退页签
+    if (this.searchActive) {
+      this.searchActive = false;
+      this.logQuery = '';
+      this.rebuildLogLines();
+      return true;
+    }
+    // 非首页页签：回到首页，而不是退出应用
+    if (this.tab !== 0) {
+      this.tab = 0;
+      return true;
+    }
+    // 首页且无任何浮层：交回系统，正常退出
+    return false;
   }
 
   build() {
@@ -521,6 +716,9 @@ struct Index {
       if (this.showConfigList) {
         this.ConfigList()
       }
+      if (this.showWarp) {
+        this.WarpDialog()
+      }
       if (this.pendingDelete !== '') {
         this.DeleteConfirm()
       }
@@ -542,6 +740,9 @@ struct Index {
       this.loadDash();
       this.kernelLogLevel = getKernelLogLevel(this.ctxDir());
       this.loadLog();
+      if (this.timerId >= 0) {
+        clearInterval(this.timerId);
+      }
       this.timerId = setInterval(() => {
         this.tick();
       }, 500);
@@ -619,6 +820,9 @@ struct Index {
         .borderRadius(14)
         .backgroundColor(CARD_BTN)
         .onClick(() => {
+          // 卡片显示的是 activeConfig，编辑的也必须是它；
+          // editingFile 只在列表/导入/新建时更新，切换配置后可能还是旧值
+          this.editingFile = this.activeConfig;
           this.openEditor();
         })
 
@@ -1084,6 +1288,10 @@ struct Index {
         const buf: ArrayBuffer = new ArrayBuffer(len);
         fs.readSync(file.fd, buf, { offset: 0, length: len });
         let text: string = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf));
+        if (len === 0) {
+          // fileView.length > 0 是面板的显示条件；空文件不置占位字符的话，点了没有任何反应
+          text = '（空文件）';
+        }
         if (st.size > cap) {
           text += '\n\n…（只显示前 128 KB，共 ' + this.fmtSize(st.size) + '）';
         }
@@ -1550,6 +1758,8 @@ struct Index {
           this.ToolRowAction($r('app.media.ic_signal_a'), '网络质量', 1)
           this.Hairline()
           this.ToolRowAction($r('app.media.ic_swap_a'), 'STUN 测试', 5)
+          this.Hairline()
+          this.ToolRowAction($r('app.media.ic_bolt_a'), 'WARP 一键出站', 7, this.warpToolHint())
         }
         .backgroundColor(CARD)
         .borderRadius(20)
@@ -1579,11 +1789,35 @@ struct Index {
     .scrollBar(BarState.Off)
   }
 
+  /** 工具栏上的 WARP 状态提示：一眼看出当前跑的是哪种传输、是否在运行 */
+  private warpToolHint(): string {
+    const active: string = this.activeConfig;
+    const isMasque: boolean = active.indexOf('MASQUE') >= 0;
+    const isWarp: boolean = isMasque || active.indexOf('WARP') >= 0;
+    if (!isWarp) {
+      return '';
+    }
+    const transport: string = isMasque ? 'MASQUE 443' : 'WireGuard';
+    if (this.vpnOn) {
+      if (isMasque && !this.warpTunnelOk) {
+        return '未连通（可能 UDP 限速）';
+      }
+      return transport + ' 运行中';
+    }
+    if (this.starting) {
+      return transport + ' 启动中';
+    }
+    return transport + ' 已停止';
+  }
+
   @Builder
-  ToolRowAction(img: Resource, label: string, action: number) {
+  ToolRowAction(img: Resource, label: string, action: number, hint: string = '') {
     Row({ space: 14 }) {
       this.Icon(img, 19, 1)
       Text(label).fontSize(16).fontColor(TEXT)
+      if (hint !== '') {
+        Text(hint).fontSize(11).fontColor(TEXT_DIM).margin({ left: 8 })
+      }
       Blank()
       this.Icon($r('app.media.ic_chevron'), 15, 0.35)
     }
@@ -1603,6 +1837,8 @@ struct Index {
         this.openSubPage('stun');
       } else if (action === 6) {
         this.openSubPage('memtop');
+      } else if (action === 7) {
+        this.openWarp();
       }
     })
   }
@@ -2554,14 +2790,9 @@ struct Index {
         ok = false;
       }
       if (!ok) {
-        let hasSub: boolean = false;
-        try {
-          fs.accessSync(dir + '/订阅.json');
-          hasSub = true;
-        } catch (e) {
-          hasSub = false;
-        }
-        this.activeConfig = hasSub ? '订阅.json' : 'config.json';
+        // 旧实现探测「订阅.json」并把它设为激活配置：该文件从未作为配置存在，
+        // 现代订阅账本是 subscriptions.json（也不是配置）。兜底统一用 config.json。
+        this.activeConfig = 'config.json';
       }
     } catch (e) {
       // 忽略
@@ -2663,7 +2894,7 @@ struct Index {
     return dirs;
   }
 
-  /** 启动时先裁一次历史大日志：升级上来的老用户可能留了几十 MB 的 kernel.log */
+  /** 启动时先裁一次历史大日志：升级上来的老用户可能留了几十 MB 的 kernel.log（此刻内核未运行） */
   private startupTrim(): void {
     try {
       const dirs: string[] = this.kernelDirs();
@@ -2671,11 +2902,11 @@ struct Index {
         if (dirs[i].length === 0) {
           continue;
         }
-        trimRuntimeLog(dirs[i] + '/kernel.log', 4 * 1024 * 1024, 512 * 1024);
-        trimRuntimeLog(dirs[i] + '/kernel.prev.log', 2 * 1024 * 1024, 256 * 1024);
-        trimRuntimeLog(dirs[i] + '/go-stderr.log', 1024 * 1024, 128 * 1024);
-        trimRuntimeLog(dirs[i] + '/vpn-test.log', 1024 * 1024, 256 * 1024);
-        trimRuntimeLog(dirs[i] + '/vpn-test.log.1', 1024 * 1024, 256 * 1024);
+        trimRuntimeLog(dirs[i] + '/kernel.log', 4 * 1024 * 1024, 512 * 1024, false);
+        trimRuntimeLog(dirs[i] + '/kernel.prev.log', 2 * 1024 * 1024, 256 * 1024, false);
+        trimRuntimeLog(dirs[i] + '/go-stderr.log', 1024 * 1024, 128 * 1024, false);
+        trimRuntimeLog(dirs[i] + '/vpn-test.log', 1024 * 1024, 256 * 1024, false);
+        trimRuntimeLog(dirs[i] + '/vpn-test.log.1', 1024 * 1024, 256 * 1024, false);
       }
     } catch (e) {
       // 忽略
@@ -4161,6 +4392,602 @@ struct Index {
     .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
+  // ---------------- WARP 一键出站：对话框 + 生成 / 探测 / 落盘 ----------------
+
+  private openWarp(): void {
+    // 先告诉内核日志目录：WARP 的诊断日志（go-stderr / warp-trace）都写在这里
+    try {
+      this.kb().sbSetLogDir(this.ctxDir());
+    } catch (e) {
+      // 旧内核没有该接口时忽略
+    }
+    // VPN 已经开着时，注册请求会默认进 tun 卡死；先抓一次物理网卡（跳过 vpn* 接口），
+    // Go 侧注册/探测的 socket 会通过 ohos_bind_socket 绑上去。
+    try {
+      this.kb().sbRecaptureNet();
+    } catch (e) {
+      // 忽略
+    }
+    // 注意：这里不再停服务、也不自动生成。
+    // 打开对话框就断网是很糟的体验；改成用户点「生成」或「MASQUE」时才停（见 stopTunnelThenStart）。
+    this.showWarp = true;
+    this.warpBusy = false;
+    this.warpStage = '';
+    this.warpError = '';
+    this.warpReady = false;
+    this.warpResults = [];
+    this.warpSelected = '';
+    this.warpScanned = 0;
+    this.warpPrivateKeyMasked = '';
+    this.warpPeerKey = '';
+    this.warpReservedText = '';
+    this.warpAddressText = '';
+    this.warpName = 'WARP';
+    try {
+      this.kb().sbWarpReset();
+    } catch (e) {
+      // 旧内核没有该接口时忽略
+    }
+    // 刚停掉 VPN 时隧道还没拆干净，等 1.5 秒再发注册请求
+  }
+
+  private closeWarp(): void {
+    this.stopWarpPoll();
+    if (this.warpDeferTimer >= 0) {
+      clearTimeout(this.warpDeferTimer);
+      this.warpDeferTimer = -1;
+    }
+    clearTimeout(this.warpTunnelTimer);
+    this.warpTunnelTimer = -1;
+    this.warpPollFails = 0;
+    this.showWarp = false;
+    this.warpBusy = false;
+    this.warpStage = '';
+  }
+
+  /** 第一步：匿名注册一台 WARP 设备 */
+  /**
+   * 注册/探测前必须先把隧道停掉：VPN 开着时 UI 进程的请求会被默认路由卷进 tun，
+   * 表现就是卡在「内核处理中…」。停完等 1.5 秒再继续。
+   */
+  private stopTunnelThenStart(next: () => void): void {
+    const busy: boolean = this.vpnOn || this.starting || this.running;
+    if (!busy) {
+      next();
+      return;
+    }
+    if (this.vpnOn) {
+      this.stopVpn();
+    }
+    if (this.running) {
+      try {
+        this.kb().sbStop();
+      } catch (e) {
+        // 旧内核忽略
+      }
+      this.running = false;
+    }
+    this.statusText = '已停止';
+    toast('已先停止服务，正在注册 WARP…');
+    if (this.warpDeferTimer >= 0) {
+      clearTimeout(this.warpDeferTimer);
+    }
+    this.warpDeferTimer = setTimeout(next, 1500);
+  }
+
+  /**
+   * MASQUE 一键启动：注册 ECDSA 身份 → 生成 443 配置 → 启动。
+   * 不需要"找端点"：MASQUE 的端点由 Cloudflare 固定分配。
+   */
+  private startWarpMasque(): void {
+    if (this.warpBusy || this.warpDeferTimer >= 0) {
+      return;
+    }
+    if (this.vpnOn || this.starting || this.running) {
+      this.stopTunnelThenStart(() => {
+        this.warpDeferTimer = -1;
+        this.startWarpMasque();
+      });
+      return;
+    }
+    this.warpError = '';
+    // 优先复用已保存的身份：注册+升级约 7 秒，而 QUIC 握手只要 5 秒左右
+    if (this.tryStartWarpMasqueCached()) {
+      return;
+    }
+    this.warpBusy = true;
+    this.warpStartedAt = Date.now();
+    this.warpStage = '正在注册 MASQUE 身份…';
+    let ret: string = '';
+    try {
+      ret = this.kb().sbWarpGenerateMasque();
+    } catch (e) {
+      this.warpBusy = false;
+      this.warpStage = '';
+      this.warpError = '调用内核失败：' + (e as Error).message;
+      return;
+    }
+    if (ret !== '') {
+      this.warpBusy = false;
+      this.warpStage = '';
+      this.warpError = ret;
+      return;
+    }
+    this.startWarpPoll();
+  }
+
+  /** 长按 MASQUE：清掉本地身份，下次点按会重新注册（设备被回收/密钥失效时用） */
+  private resetWarpMasqueIdentity(): void {
+    try {
+      fs.unlinkSync(this.warpMasqueIdentityPath());
+      toast('已清除 MASQUE 身份，下次点击会重新注册');
+    } catch (e) {
+      toast('没有可清除的身份缓存');
+    }
+  }
+  /**
+   * MASQUE 启动后的连通性自检：25 秒还没通就在界面上说明原因。
+   * 晚高峰运营商常对 UDP/QUIC 限速，表现就是"内核 running 但没网"。
+   */
+  private watchMasqueTunnel(): void {
+    // 同一时刻只允许一个自检在跑：重复调用先撤掉上一次，避免多个 25 秒定时器叠加
+    if (this.warpTunnelTimer >= 0) {
+      clearTimeout(this.warpTunnelTimer);
+    }
+    const gen: number = this.warpTunnelGen;
+    this.warpTunnelGen++;
+    this.warpTunnelTimer = setTimeout(() => {
+      // 代数不符说明已被新一轮自检或关闭动作取代，本次结果作废
+      if (gen !== this.warpTunnelGen) {
+        return;
+      }
+      this.warpTunnelTimer = -1;
+      if (!this.vpnOn) {
+        return;
+      }
+      // VPN 模式下内核跑在扩展进程，主进程连不上 127.0.0.1:9090：
+      // 原来的 api.testDelay('warp') 必然 5 秒超时后判「未连通」，等于每次都误报。
+      // 改为读扩展落盘的两份数据：/proxies 里的延迟，或累计流量。
+      const dir: string = this.ctxDir();
+      let delay: number = 0;
+      try {
+        const snap = parseProxies(fs.readTextSync(dir + '/proxies.json'));
+        for (let i = 0; i < snap.nodes.length; i++) {
+          if (snap.nodes[i].name === 'warp') {
+            delay = snap.nodes[i].delay;
+            break;
+          }
+        }
+      } catch (e) {
+        delay = 0;
+      }
+      if (delay > 0) {
+        this.warpTunnelOk = true;
+        toast('MASQUE 已连通，延迟 ' + delay + ' ms');
+        return;
+      }
+      let moved: number = 0;
+      try {
+        const t: Record<string, Object> =
+          JSON.parse(fs.readTextSync(dir + '/traffic.json')) as Record<string, Object>;
+        const up: Object | undefined = t['uploadTotal'];
+        const down: Object | undefined = t['downloadTotal'];
+        moved = (up === undefined ? 0 : Number(up.toString())) +
+          (down === undefined ? 0 : Number(down.toString()));
+      } catch (e) {
+        moved = 0;
+      }
+      if (moved > 0) {
+        this.warpTunnelOk = true;
+        toast('MASQUE 已连通（已有流量）');
+        return;
+      }
+      this.warpTunnelOk = false;
+      this.warpError = 'MASQUE 25 秒内未检测到流量：可能当前网络对 UDP/QUIC 限速（晚高峰常见），也可能只是空闲；可切回普通节点';
+      toast('MASQUE 暂未检测到流量，可切回普通节点');
+    }, 25000);
+  }
+  /** MASQUE 身份缓存文件：存在就跳过 7 秒的注册流程 */
+  private warpMasqueIdentityPath(): string {
+    return this.ctxDir() + '/warp-masque-identity.json';
+  }
+
+  private tryStartWarpMasqueCached(): boolean {
+    let raw: string = '';
+    try {
+      raw = fs.readTextSync(this.warpMasqueIdentityPath());
+    } catch (e) {
+      return false;
+    }
+    if (raw.length < 20) {
+      return false;
+    }
+    let data: WarpPoll | undefined = undefined;
+    try {
+      data = JSON.parse(raw) as WarpPoll;
+    } catch (e) {
+      return false;
+    }
+    if (data === undefined || data.private_key === undefined || data.private_key === '' ||
+      data.peer_public_key === undefined || data.peer_public_key === '') {
+      return false;
+    }
+    // 身份放太久（>7 天）就重新注册：设备被回收或密钥失效时不会一直卡着。
+    // 过期判定必须用不可变的 issued_at（缺失时回退 ts）：旧实现用每次都刷新的 ts，成了滑动窗口，永不过期
+    const issuedAt: number = data.issued_at === undefined ?
+      (data.ts === undefined ? 0 : data.ts) : data.issued_at;
+    if (issuedAt > 0 && Date.now() - issuedAt > 7 * 24 * 3600 * 1000) {
+      toast('MASQUE 身份已过期，将重新注册');
+      // 过期身份必须清掉：否则新身份会继承旧 issued_at，下次进来又判过期，反复重注册
+      try {
+        fs.unlinkSync(this.warpMasqueIdentityPath());
+      } catch (e) {
+        // 清除失败不影响本次重注册
+      }
+      return false;
+    }
+    data.state = WARP_STATE_DONE;
+    data.kind = 'generate-masque';
+    toast('复用已保存的 MASQUE 身份，已跳过注册');
+    // 缓存的密钥/端点可能已失效：配置生成或写入失败时把坏缓存丢掉，本次直接走全新注册
+    if (!this.finishWarpMasque(data)) {
+      try {
+        fs.unlinkSync(this.warpMasqueIdentityPath());
+      } catch (e) {
+        // 清除失败不影响本次重试
+      }
+      return false;
+    }
+    return true;
+  }
+
+  /** MASQUE 身份拿到后：写配置、设为激活、启动 */
+  private finishWarpMasque(poll: WarpPoll): boolean {
+    // 自检成功：复位 25 秒自检结果，等待下一次自检
+    this.warpTunnelOk = true;
+    this.warpError = '';
+    this.warpBusy = false;
+    this.stopWarpPoll();
+    this.warpStage = '';
+    const dir: string = this.ctxDir();
+    let text: string = '';
+    try {
+      text = buildWarpMasqueConfig(poll, dir);
+    } catch (e) {
+      this.warpError = '生成 MASQUE 配置失败：' + (e as Error).message;
+      return false;
+    }
+    const name: string = this.warpMasqueName + '.json';
+    try {
+      writeTextAtomic(dir + '/' + name, text);
+    } catch (e) {
+      this.warpError = '写入配置失败：' + (e as Error).message;
+      return false;
+    }
+    // 让对话框显示当前真正在跑的 MASQUE 身份，而不是上一次 WireGuard 的残留结果
+    const maskedKey: string = poll.private_key === undefined ? '' : poll.private_key;
+    this.warpPrivateKeyMasked = maskedKey.length > 12 ?
+      maskedKey.substring(0, 6) + '…' + maskedKey.substring(maskedKey.length - 4) : maskedKey;
+    this.warpPeerKey = poll.peer_public_key === undefined ? '' : poll.peer_public_key;
+    this.warpReservedText = 'MASQUE（ECDSA）';
+    const masqueAddrs: string[] = [];
+    if (poll.ipv4 !== undefined && poll.ipv4 !== '') {
+      masqueAddrs.push(poll.ipv4);
+    }
+    if (poll.ipv6 !== undefined && poll.ipv6 !== '') {
+      masqueAddrs.push(poll.ipv6);
+    }
+    this.warpAddressText = masqueAddrs.join('  ');
+    if (poll.endpoint !== undefined && poll.endpoint !== '') {
+      this.warpSelected = poll.endpoint;
+    }
+    this.activeConfig = name;
+    this.configName = name;
+    this.refreshConfigs();
+    this.saveUiSettings();
+    // 存下身份，下次点「MASQUE 启动」直接复用，跳过注册。
+    // issued_at 一旦写入不可变：已有缓存保留原值，否则写当前时间；ts 每次更新
+    try {
+      const cached: Record<string, Object> = JSON.parse(JSON.stringify(poll)) as Record<string, Object>;
+      cached['ts'] = Date.now();
+      let issuedAt: number = 0;
+      try {
+        const prevRaw: string = fs.readTextSync(this.warpMasqueIdentityPath());
+        const prev: WarpPoll = JSON.parse(prevRaw) as WarpPoll;
+        if (prev.issued_at !== undefined && prev.issued_at > 0) {
+          issuedAt = prev.issued_at;
+        }
+      } catch (e) {
+        issuedAt = 0;
+      }
+      if (issuedAt <= 0) {
+        issuedAt = Date.now();
+      }
+      cached['issued_at'] = issuedAt;
+      const idText: string = JSON.stringify(cached);
+      writeTextAtomic(this.warpMasqueIdentityPath(), idText);
+    } catch (e) {
+      // 缓存失败不影响启动
+    }
+    this.showWarp = false;
+    toast('已生成 ' + this.warpMasqueName + '（MASQUE 443），正在启动…');
+    // 服务还在跑/正在起时直接再 startVpn 会和扩展抢，表现为"内核刚 running 就被 onDestroy"。
+    // 和 openWarp 一致：先停，等扩展退干净再起。
+    if (this.vpnOn || this.starting) {
+      this.stopVpn();
+      setTimeout(() => {
+        this.startVpn();
+        this.watchMasqueTunnel();
+      }, 1500);
+    } else {
+      this.startVpn();
+      this.watchMasqueTunnel();
+    }
+    return true;
+  }
+  /** 第二步：对候选端点发真实 WireGuard 握手 */
+
+  /** 用自调度的 setTimeout 链驱动轮询，不依赖页面 tick 心跳 */
+  private startWarpPoll(): void {
+    this.warpPolling = true;
+    this.pollWarpOnce();
+    this.scheduleWarpPoll();
+  }
+
+  private scheduleWarpPoll(): void {
+    setTimeout(() => {
+      if (!this.warpPolling) {
+        return;
+      }
+      this.pollWarpOnce();
+      this.scheduleWarpPoll();
+    }, 400);
+  }
+
+  private stopWarpPoll(): void {
+    this.warpPolling = false;
+  }
+
+  private pollWarpOnce(): void {
+    // 超时是所有轮询路径的统一退出条件：旧实现只写在 RUNNING/IDLE 分支里，
+    // 内核抛错/返回空 JSON 时永远走不到，按钮会被 warpBusy 永久禁用。
+    if (this.warpStartedAt > 0 && Date.now() - this.warpStartedAt > 90000) {
+      this.warpPolling = false;
+      this.warpBusy = false;
+      this.warpStage = '';
+      this.warpError = '等待内核超时（90 秒），请重试';
+      return;
+    }
+    let raw: string = '';
+    try {
+      raw = this.kb().sbWarpPoll();
+    } catch (e) {
+      this.warpPollFails++;
+      if (this.warpPollFails >= 5) {
+        this.warpPolling = false;
+        this.warpBusy = false;
+        this.warpStage = '';
+        this.warpError = '轮询连续失败：' + (e as Error).message;
+        return;
+      }
+      this.warpStage = '轮询失败：' + (e as Error).message;
+      return;
+    }
+    let poll: WarpPoll | undefined = undefined;
+    try {
+      poll = JSON.parse(raw) as WarpPoll;
+    } catch (e) {
+      this.warpPollFails++;
+      if (this.warpPollFails >= 5) {
+        this.warpPolling = false;
+        this.warpBusy = false;
+        this.warpStage = '';
+        this.warpError = '轮询解析连续失败';
+        return;
+      }
+      this.warpStage = '轮询解析失败：' + raw.substring(0, 80);
+      return;
+    }
+    this.warpPollFails = 0;
+    if (poll === undefined) {
+      this.warpStage = '轮询空结果';
+      return;
+    }
+    if (poll.state === WARP_STATE_RUNNING || poll.state === WARP_STATE_IDLE) {
+      // 刚提交时内核还没发布结果（缓存仍是 idle），必须继续等，不能当成已结束
+      if (this.warpStartedAt > 0 && Date.now() - this.warpStartedAt > 90000) {
+        this.warpPolling = false;
+        this.warpBusy = false;
+        this.warpStage = '';
+        this.warpError = '等待内核超时（90 秒），请重试';
+        return;
+      }
+      this.warpStage = '内核处理中…';
+      return;
+    }
+    this.warpPolling = false;
+    this.warpBusy = false;
+    this.warpStage = '';
+    if (poll.state === WARP_STATE_FAILED) {
+      this.warpError = poll.error !== undefined && poll.error !== '' ? poll.error : 'WARP 操作失败';
+      return;
+    }
+    if (poll.state !== WARP_STATE_DONE) {
+      return;
+    }
+    if (poll.kind === 'generate-masque') {
+      this.finishWarpMasque(poll);
+    }
+  }
+
+
+
+  /** 第三步：把结果写成一份配置、设为激活配置并启动 */
+
+  /** 把 WARP 作为出站叠加进「当前激活配置」，保留其分流规则与 DNS */
+
+  @Builder
+  WarpDialog() {    Column() {
+      this.WarpCard()
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
+  }
+
+  @Builder
+  WarpCard() {
+    Column({ space: 10 }) {
+      Text('WARP 一键出站')
+        .fontSize(17)
+        .fontColor(TEXT)
+        .width('100%')
+      Text('不需要 VPS、不需要登录；生成的配置会存成新配置并直接启动')
+        .fontSize(11)
+        .fontColor(TEXT_DIM)
+        .width('100%')
+
+      Scroll() {
+        Column({ space: 10 }) {
+          TextInput({ text: this.warpName, placeholder: '配置名称' })
+            .width('100%')
+            .height(46)
+            .fontSize(15)
+            .fontColor(TEXT)
+            .placeholderColor(TEXT_DIM)
+            .backgroundColor(CARD_INNER)
+            .borderRadius(12)
+            .onChange((v: string) => {
+              this.warpName = v;
+            })
+
+          if (this.warpReady) {
+            this.WarpField('私钥', this.warpPrivateKeyMasked)
+            this.WarpField('公钥', this.warpPeerKey)
+            this.WarpField('预留', this.warpReservedText)
+            this.WarpField('本地地址', this.warpAddressText)
+            this.WarpField('当前端点', this.warpSelected)
+          }
+
+        }
+        .width('100%')
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .scrollBar(BarState.Off)
+      .align(Alignment.Top)
+
+      // 状态/错误/端点列表都放在 Scroll 外面：Scroll 内部内容变化时 ArkUI 不会重新布局，
+      // 会出现"数据已更新但界面不变"的现象（实测踩过）。
+      Text(this.warpStage)
+        .fontSize(12)
+        .fontColor(ACCENT)
+        .width('100%')
+      Text(this.warpError)
+        .fontSize(12)
+        .fontColor($r('app.color.danger'))
+        .width('100%')
+        .visibility(this.warpError === '' ? Visibility.None : Visibility.Visible)
+      Text('可用端点 ' + this.warpResults.length + ' 个（共测 ' + this.warpScanned + ' 个），点一行选中')
+        .fontSize(11)
+        .fontColor(TEXT_DIM)
+        .width('100%')
+        .visibility(this.warpResults.length === 0 ? Visibility.None : Visibility.Visible)
+      List({ space: 6 }) {
+        ForEach(this.warpResults, (item: WarpEndpoint) => {
+          ListItem() {
+            Row() {
+              Text(item.endpoint)
+                .fontSize(13)
+                .fontColor(this.warpSelected === item.endpoint ? ACCENT : TEXT)
+              Blank()
+              Text(item.rtt_ms + ' ms').fontSize(12).fontColor(TEXT_DIM)
+            }
+            .width('100%')
+            .height(38)
+            .padding({ left: 12, right: 12 })
+            .borderRadius(10)
+            .backgroundColor(CARD_INNER)
+            .onClick(() => {
+              this.warpSelected = item.endpoint;
+            })
+          }
+        }, (item: WarpEndpoint) => item.endpoint)
+      }
+      .width('100%')
+      .height(this.warpResults.length === 0 ? 0 : 132)
+      .scrollBar(BarState.Off)
+
+      // 鸿蒙上 WireGuard(UDP 2408) 目前发不出去包，点「生成」很容易把用户带进断网状态，
+      // 这里明示推荐路径（长按 MASQUE 可重置身份）。
+      Text('鸿蒙上 WireGuard(UDP) 暂不可用，已改用 MASQUE（443）')
+        .fontSize(10)
+        .fontColor(TEXT_DIM)
+        .width('100%')
+        .maxLines(2)
+        .margin({ bottom: 4 })
+
+      Button('MASQUE 启动')
+        .width('100%')
+        .height(46)
+        .fontSize(16)
+        .backgroundColor(ACCENT)
+        .enabled(!this.warpBusy)
+        .onClick(() => {
+          this.startWarpMasque();
+        })
+        .gesture(LongPressGesture().onAction(() => {
+          this.resetWarpMasqueIdentity();
+        }))
+
+      Row({ space: 12 }) {
+        Button('取消')
+          .layoutWeight(1)
+          .height(42)
+          .backgroundColor(CARD_BTN)
+          .fontColor(TEXT)
+          .onClick(() => {
+            this.closeWarp();
+          })
+        Button('重置身份')
+          .layoutWeight(1)
+          .height(42)
+          .fontSize(14)
+          .backgroundColor(CARD_BTN)
+          .fontColor(TEXT)
+          .enabled(!this.warpBusy)
+          .onClick(() => {
+            this.resetWarpMasqueIdentity();
+          })
+      }
+      .width('100%')
+    }
+    .width('88%')
+    .height(560)
+    .backgroundColor(CARD)
+    .borderRadius(22)
+    .padding(16)
+  }
+
+  @Builder
+  WarpField(label: string, value: string) {
+    Column({ space: 3 }) {
+      Text(label).fontSize(11).fontColor(TEXT_DIM).width('100%')
+      Text(value.length > 0 ? value : '—')
+        .fontSize(12)
+        .fontColor(TEXT)
+        .width('100%')
+        .maxLines(2)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .width('100%')
+    .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+    .backgroundColor(CARD_INNER)
+    .borderRadius(10)
+  }
+
   @Builder
   DashSettings() {
     Column() {
@@ -4907,7 +5734,7 @@ struct Index {
                   this.showConnDetail = true;
                 })
               }
-            }, (item: ConnDetail) => item.host + item.chain)
+            }, (item: ConnDetail) => item.id + '|' + item.host + item.chain)
           }
           .height(400)
           .scrollBar(BarState.Off)
@@ -5263,21 +6090,38 @@ struct Index {
   }
 
   private async loadGroups(): Promise<void> {
+    // 上一次请求还没回来就不重复发：VPN 模式下每次都要等 5 秒超时，
+    // 旧实现每 2 秒起一次，慢请求会相互堆叠。
+    if (this.groupsInFlight) {
+      return;
+    }
+    // VPN 模式下内核在扩展进程，主进程连不上 127.0.0.1:9090，直接读扩展写出的文件
+    if (this.vpnOn) {
+      this.readGroupsFromFile();
+      return;
+    }
+    this.groupsInFlight = true;
     try {
       const snap = await this.api.snapshot();
       this.groups = snap.groups;
       this.nodes = snap.nodes;
       return;
     } catch (e) {
-      // VPN 模式下主进程连不上 127.0.0.1:9090，回退读扩展写出的 proxies.json
+      // 非 VPN 模式也可能暂时连不上内核，回退读文件
+    } finally {
+      this.groupsInFlight = false;
     }
+    this.readGroupsFromFile();
+  }
+
+  private readGroupsFromFile(): void {
     try {
       const raw: string = fs.readTextSync(this.ctxDir() + '/proxies.json');
       const snap2 = parseProxies(raw);
       this.groups = snap2.groups;
       this.nodes = snap2.nodes;
     } catch (e) {
-      // ignore
+      // 文件还没生成时保持旧数据
     }
   }
 
@@ -5419,6 +6263,12 @@ struct Index {
     if (this.testingDelay) {
       return;
     }
+    // VPN 运行中，隧道在扩展进程里，主进程访问不到它的 127.0.0.1:9090：
+    // 实时测速必然超时。明确告知，别让用户以为节点全坏。
+    if (this.vpnOn) {
+      toast('VPN 运行中无法实时测速，请先断开 VPN');
+      return;
+    }
     this.testingDelay = true;
     this.testingNode = name;
     try {
@@ -5442,6 +6292,10 @@ struct Index {
 
   private async testNodes(targets: string[]): Promise<void> {
     if (this.testingDelay || targets.length === 0) {
+      return;
+    }
+    if (this.vpnOn) {
+      toast('VPN 运行中无法实时测速，请先断开 VPN');
       return;
     }
     this.testingDelay = true;
@@ -5573,7 +6427,8 @@ struct Index {
       for (let i = 0; i < names.length; i++) {
         const n: string = names[i];
         if (n === 'traffic.json' || n === 'vpn-config.json' || n === 'kernel-config.json'
-          || n === 'dashboard.json' || n === 'subscriptions.json' || n === 'vpn-active.json') {
+          || n === 'dashboard.json' || n === 'subscriptions.json' || n === 'vpn-active.json'
+          || n === 'ui-settings.json') {
           continue;
         }
         try {
@@ -5646,7 +6501,15 @@ struct Index {
       toast('删除失败：' + (e as Error).message);
       return;
     }
+    // 订阅账本里若有 item.config === name，rebuildSubscriptionConfigs 会把文件重新生成，
+    // 删除等于没删；同时必须持久化新的 activeConfig，否则下次启动仍指向已删除文件。
+    const kept: SubItem[] = this.subs.filter((s: SubItem) => s.config !== name);
+    if (kept.length !== this.subs.length) {
+      saveSubscriptions(this.ctxDir(), kept);
+      this.subs = kept;
+    }
     this.refreshConfigs();
+    this.saveUiSettings();
     toast('已删除 ' + name.replace('.json', ''));
   }
 
@@ -5662,7 +6525,20 @@ struct Index {
         return;
       }
       const content: string = this.readUriText(uris[0]);
-      JSON.parse(content);
+      const maxBytes: number = 8 * 1024 * 1024;
+      if (content.length > maxBytes) {
+        toast('导入失败：配置文件过大（上限 8 MB）');
+        return;
+      }
+      const parsed: Record<string, Object> = JSON.parse(content) as Record<string, Object>;
+      if (parsed === null || Array.isArray(parsed)) {
+        toast('导入失败：配置顶层必须是 JSON 对象');
+        return;
+      }
+      if (parsed['outbounds'] === undefined || !Array.isArray(parsed['outbounds'])) {
+        toast('导入失败：缺少 outbounds 数组');
+        return;
+      }
       const name: string = this.nextConfigName('导入');
       this.writeTo(name, content);
       this.activeConfig = name;
@@ -5856,7 +6732,10 @@ struct Index {
       if (name.length === 0) {
         name = this.uniqueSubName('订阅');
       }
-      const cfgName: string = name + '.json';
+      // 配置文件名与 provider 标签同源，都做安全化：订阅名含 / 或 .. 时
+      // 直接拼路径会写到子目录甚至沙箱外
+      const tag: string = sanitizeTag(name);
+      const cfgName: string = tag + '.json';
       if (this.listConfigs().includes(cfgName)) {
         this.subError = '同名配置已存在，换个名称';
         return;
@@ -5865,7 +6744,7 @@ struct Index {
       const item: SubItem = {
         name: name,
         url: url,
-        tag: name,
+        tag: tag,
         config: cfgName,
         interval: '24h'
       };
@@ -5912,6 +6791,14 @@ struct Index {
   }
 
   private applySubscription(item: SubItem): void {
+    // 订阅配置可能从未生成（官方内核解析出 0 个节点时会被跳过）或被手工删掉；
+    // 直接把不存在的文件名写进 activeConfig 会持久化坏值，之后启动必失败
+    try {
+      fs.accessSync(this.ctxDir() + '/' + item.config);
+    } catch (e) {
+      toast('该订阅没有可用配置，请先更新订阅');
+      return;
+    }
     this.activeConfig = item.config;
     this.configName = item.config;
     this.refreshConfigs();
@@ -5927,6 +6814,12 @@ struct Index {
     } catch (e) {
       // 配置已被手工删除
     }
+    try {
+      // provider 文件不删会一直留在 providers/ 下占空间
+      fs.unlinkSync(providerFilePath(this.ctxDir(), item));
+    } catch (e) {
+      // provider 文件不存在
+    }
     const items: SubItem[] = this.subs.filter((s: SubItem) => s.name !== item.name);
     saveSubscriptions(this.ctxDir(), items);
     this.subs = items;
@@ -5939,7 +6832,30 @@ struct Index {
     toast('正在更新 ' + item.name + '…');
     try {
       const content: string = await downloadSubscription(item.url);
-      writeProviderFile(this.ctxDir(), item, content);
+      // 下载期间用户可能已删除这条订阅：不能再把配置/provider 写回来，
+      // 否则账本里没有它、配置文件却留在目录里，变成删不掉的孤儿配置
+      if (this.subs.filter((s: SubItem) => s.name === item.name).length === 0) {
+        return;
+      }
+      if (this.isOfficialKernel()) {
+        // 官方内核不读 provider 文件：必须重新解析节点并重写静态配置，
+        // 旧实现只写 provider 文件，官方内核下“更新订阅”实际什么也没发生。
+        const nodes = parseNodeLinks(content);
+        if (nodes.length === 0) {
+          toast('更新失败：官方内核只支持节点链接格式的订阅');
+          return;
+        }
+        const text: string = buildStaticSubscriptionConfig(this.subConfigTemplate(), nodes);
+        JSON.parse(text);
+        this.writeTo(item.config, text);
+      } else {
+        writeProviderFile(this.ctxDir(), item, content);
+      }
+      // 官方内核分支只重写静态配置；provider 原文也要更新，
+      // 否则切回 reF1nd 内核时用的还是上次的旧节点
+      if (this.isOfficialKernel()) {
+        writeProviderFile(this.ctxDir(), item, content);
+      }
       toast('已更新 ' + item.name + '，内核会自动重载（不生效就重启服务）');
       this.loadSubUsage();
     } catch (e) {
@@ -5950,7 +6866,8 @@ struct Index {
   private async shareConfigFile(name: string): Promise<void> {
     try {
       const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
-      const content: string = fs.readTextSync(ctx.filesDir + '/' + name);
+      // 配置在内核目录 files/<kernel> 下；读 filesDir 根会恒失败（导出/分享 100% 不可用）
+      const content: string = fs.readTextSync(this.ctxDir() + '/' + name);
       const dp: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
       const opts: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
       opts.newFileNames = [name];
@@ -5983,13 +6900,9 @@ struct Index {
   }
 
   private writeTo(name: string, content: string): void {
-    const file = fs.openSync(this.ctxDir() + '/' + name,
-      fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-    try {
-      fs.writeSync(file.fd, content);
-    } finally {
-      fs.closeSync(file);
-    }
+    // 统一走「临时文件 + rename」：编辑器保存、订阅配置、UI 设置被系统杀进程时
+    // 不会留下半截 JSON（读侧会直接当损坏文件丢掉全部设置/订阅）
+    writeTextAtomic(this.ctxDir() + '/' + name, content);
   }
 
   private writeDefaultTo(name: string): void {
@@ -5997,8 +6910,11 @@ struct Index {
       const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
       const raw: Uint8Array = ctx.resourceManager.getRawFileContentSync('config.json');
       const text: string = util.TextDecoder.create('utf-8').decodeToString(raw);
-      const filled: string = text.split('__RULES_DIR__').join(ctx.filesDir + '/abc')
-        .split('__FILES_DIR__').join(ctx.filesDir);
+      // 配置实际存放在内核目录 files/<kernel>，规则集也在该目录下；
+      // 用 filesDir 根会生成指向 files/abc 的坏路径（内核启动时报规则集打不开）
+      const dir: string = this.ctxDir();
+      const filled: string = text.split('__RULES_DIR__').join(dir + '/abc')
+        .split('__FILES_DIR__').join(dir);
       this.writeTo(name, filled);
     } catch (e) {
       toast('写入默认配置失败：' + (e as Error).message);
@@ -6015,6 +6931,14 @@ struct Index {
   }
 
   private saveConfig(): void {
+    // 保存前先校验 JSON：原子覆盖会把唯一可用的配置销毁，内核启动也会直接失败，
+    // 用户只能恢复默认（而默认配置生成路径本身也可能有 bug）
+    try {
+      JSON.parse(this.editorText);
+    } catch (e) {
+      toast('JSON 语法错误，未保存：' + (e as Error).message);
+      return;
+    }
     try {
       this.writeTo(this.editingFile, this.editorText);
       this.activeConfig = this.editingFile;
@@ -6241,14 +7165,19 @@ struct Index {
     let raw: string = '';
     try {
       const client = http.createHttp();
-      const resp = await client.request(this.apiBase + '/connections', {
-        method: http.RequestMethod.GET,
-        connectTimeout: 2500,
-        readTimeout: 2500
-      });
-      client.destroy();
-      if (resp.responseCode === 200) {
-        raw = resp.result.toString();
+      try {
+        const resp = await client.request(this.apiBase + '/connections', {
+          method: http.RequestMethod.GET,
+          connectTimeout: 2500,
+          readTimeout: 2500,
+          expectDataType: http.HttpDataType.STRING
+        });
+        if (resp.responseCode === 200) {
+          raw = resp.result.toString();
+        }
+      } finally {
+        // 旧实现只在成功分支 destroy，请求抛错时会漏掉 http 客户端
+        client.destroy();
       }
     } catch (e) {
       raw = '';
@@ -6393,6 +7322,7 @@ struct Index {
     if (this.vpnOn || (this.starting && !auto)) {
       return;
     }
+    const session: number = ++this.vpnSession;
     if (!auto) {
       // 用户手动启动：取消可能还在排队的「自动恢复」，并重置重连预算
       this.resumePending = false;
@@ -6413,6 +7343,8 @@ struct Index {
     try {
       // 本地内核和 VPN 扩展共用 cache.db，先停本地内核，避免扩展进程初始化缓存时等锁超时
       if (this.running) {
+        // 同时作废还在等待的本地启动循环
+        this.kernelSession++;
         this.kb().sbStop();
         this.running = false;
       }
@@ -6421,8 +7353,14 @@ struct Index {
       this.serviceMsg = '正在请求系统授权…';
       const want: Want = this.vpnWant();
       vpnExtension.startVpnExtensionAbility(want).then(() => {
+        if (session !== this.vpnSession) {
+          // 用户已经在这段时间里点了停止：不要把 vpnOn 再改回 true
+          return;
+        }
         this.vpnOn = true;
         this.running = true;
+        // 启动请求已被系统接受，在本会话内闭环；后续 RUNNING/FAILED 由心跳推进
+        this.starting = false;
         this.statusText = '启动中…';
         this.serviceMsg = '已启动，内核在 VPN 扩展进程内运行';
         // 记住「用户想要 VPN 开着」：进程被杀 / 手机重启后再打开 App 能自动恢复
@@ -6431,6 +7369,9 @@ struct Index {
           this.vpnRestartCount = 0;
         }
       }).catch((e: Object) => {
+        if (session !== this.vpnSession) {
+          return;
+        }
         this.vpnOn = false;
         this.running = false;
         this.starting = false;
@@ -6457,6 +7398,8 @@ struct Index {
   }
 
   private stopVpn(failed: boolean = false): void {
+    // 作废可能还在飞的启动回调，避免停下来之后又被回调改回“已启动”
+    const session: number = ++this.vpnSession;
     // 先落状态，避免看门狗把「用户主动停止」当成掉线又自负重连
     this.vpnOn = false;
     this.starting = false;
@@ -6467,6 +7410,10 @@ struct Index {
     try {
       const want: Want = this.vpnWant();
       vpnExtension.stopVpnExtensionAbility(want).then(() => {
+        if (session !== this.vpnSession) {
+          // 停止期间用户又点了启动：这次停止回调已过期，不能把新会话清成未启动
+          return;
+        }
         this.running = false;
         this.resetIface();
         this.statusText = failed ? '启动失败' : '未启动';
@@ -6474,6 +7421,9 @@ struct Index {
           this.serviceMsg = '已停止';
         }
       }).catch((e: Object) => {
+        if (session !== this.vpnSession) {
+          return;
+        }
         this.serviceMsg = '停止失败：' + JSON.stringify(e);
       });
     } catch (e) {
@@ -6534,7 +7484,8 @@ struct Index {
       this.serviceMsg = '正在恢复上次的 VPN…';
       this.vpnStartedAt = now;
       this.resumePending = true;
-      setTimeout(() => {
+      this.vpnResumeTimer = setTimeout(() => {
+        this.vpnResumeTimer = -1;
         if (!this.resumePending || this.vpnOn) {
           return;
         }
@@ -6650,7 +7601,8 @@ struct Index {
     } catch (e) {
       // ignore
     }
-    setTimeout(() => {
+    this.vpnRestartTimer = setTimeout(() => {
+      this.vpnRestartTimer = -1;
       if (!this.vpnRestarting) {
         return;
       }
@@ -6716,6 +7668,9 @@ struct Index {
   private tick(): void {
     this.ensureLayout();
     this.tickCount = (this.tickCount + 1) % 4;
+    if (this.showWarp && this.warpPolling) {
+      this.pollWarpOnce();
+    }
     // 应用在后台时只保留低频看门狗，别让长时任务把 500ms 的全量刷新也拖着跑
     if (this.tickCount % 2 === 0) {
       this.uiBg = isUiBackground(this.filesRoot());
@@ -6733,12 +7688,9 @@ struct Index {
     if (this.vpnOn && this.tickCount % 2 === 0) {
       this.syncVpnState();
     }
-    // 本地内核模式：运行期每 30s 裁一次日志（VPN 模式由扩展进程负责）
-    if (this.running && !this.vpnOn && Date.now() - this.lastLogTrimAt > 30000) {
-      this.lastLogTrimAt = Date.now();
-      trimRuntimeLog(this.ctxDir() + '/kernel.log', 4 * 1024 * 1024, 512 * 1024);
-      trimRuntimeLog(this.ctxDir() + '/go-stderr.log', 1024 * 1024, 128 * 1024);
-    }
+    // 运行期不再裁日志：内核以 O_APPEND 持有 kernel.log 的 fd，
+    // 此时「.tmp + rename」覆盖会把内核后续输出写到旧 inode，日志表现为「回退/消失」。
+    // 裁剪改为「启动前一次（startupTrim / trimKernelLogs）+ 停止后一次（stopKernel）」。
     if (!this.running && !this.vpnOn) {
       this.memMB = 0;
       this.heapMB = 0;
@@ -6783,7 +7735,9 @@ struct Index {
         const resp = await client.request(this.apiBase + '/connections', {
           method: http.RequestMethod.GET,
           connectTimeout: 1500,
-          readTimeout: 1500
+          readTimeout: 1500,
+          // 内核/中间层可能回二进制，不声明 STRING 时 result 会变成 ArrayBuffer
+          expectDataType: http.HttpDataType.STRING
         });
         if (resp.responseCode === 200) {
           this.applyConnJson(resp.result.toString());
@@ -7097,13 +8051,17 @@ struct Index {
     this.mode = value;
     try {
       const client = http.createHttp();
-      await client.request(this.apiBase + '/configs?mode=' + value, {
-        method: http.RequestMethod.PATCH,
-        connectTimeout: 3000,
-        readTimeout: 3000
-      });
-      client.destroy();
-      toast('模式已切换：' + value);
+      try {
+        await client.request(this.apiBase + '/configs?mode=' + value, {
+          method: http.RequestMethod.PATCH,
+          connectTimeout: 3000,
+          readTimeout: 3000
+        });
+        toast('模式已切换：' + value);
+      } finally {
+        // 旧实现只在成功分支 destroy，切模式失败时会漏掉 http 客户端
+        client.destroy();
+      }
     } catch (e) {
       // ignore
     }
@@ -7120,13 +8078,17 @@ struct Index {
     if (size === this.lastLogSize) {
       return;
     }
-    this.lastLogSize = size;
     let raw: string = '';
     try {
       raw = this.readKernelLog();
     } catch (e) {
       raw = '';
     }
+    // 读失败时不要前移水位：否则这一窗口的内容永远不会再被读到
+    if (raw.length === 0 && size > 0) {
+      return;
+    }
+    this.lastLogSize = size;
     if (raw === this.lastLogRaw) {
       return;
     }
@@ -7164,8 +8126,9 @@ struct Index {
     const file = fs.openSync(path, fs.OpenMode.READ_ONLY);
     try {
       const buf: ArrayBuffer = new ArrayBuffer(len);
-      fs.readSync(file.fd, buf, { offset: start, length: len });
-      let text: string = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf));
+      const read: number = fs.readSync(file.fd, buf, { offset: start, length: len });
+      // 短读时缓冲区尾部是 0，整块解码会得到一长串 \u0000
+      let text: string = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf, 0, read));
       if (start > 0) {
         const nl: number = text.indexOf('\n');
         if (nl >= 0) {
@@ -7384,11 +8347,12 @@ struct Index {
       }
       const out = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
       try {
-        fs.writeSync(out.fd, this.logLines.join('\n'));
+        // 导出原文而不是展示行：logLines 被截断到 64 字符并隐藏了测速行，报障时没有价值
+        fs.writeSync(out.fd, this.logOriginals.join('\n'));
       } finally {
         fs.closeSync(out);
       }
-      toast('已保存 ' + this.logLines.length + ' 行到所选位置');
+      toast('已保存 ' + this.logOriginals.length + ' 行到所选位置');
     } catch (e) {
       toast('保存失败：' + (e as Error).message);
     }
@@ -7517,17 +8481,10 @@ struct Index {
         // ignore
       }
     }
-    try {
-      const info = hidebug.getSystemMemInfo();
-      this.sysTotalMB = Math.round(Number(info.totalMem) / 1024);
-      this.sysFreeMB = Math.round(Number(info.freeMem) / 1024);
-      this.sysAvailMB = Math.round(Number(info.availableMem) / 1024);
-      this.sysUsedMB = Math.max(0, this.sysTotalMB - this.sysAvailMB);
-      this.sysCachedMB = Math.max(0, this.sysAvailMB - this.sysFreeMB);
-      this.swapTotalMB = 0;
-      this.swapFreeMB = 0;
-    } catch (e) {
-      // ignore
+    // 成功读到 /proc/meminfo 时不再用 hidebug 覆盖：
+    // 否则上面解析出的 SwapTotal/SwapFree 会被清零，交换分区永远显示 0
+    if (!ok) {
+      return;
     }
     if (!this.memAsyncInFlight && Date.now() >= this.nextMemAt) {
       this.nextMemAt = Date.now() + 5000;
@@ -7599,6 +8556,7 @@ struct Index {
       return;
     }
     this.starting = true;
+    const session: number = ++this.kernelSession;
     this.statusText = '启动中…';
     try {
       const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
@@ -7617,6 +8575,10 @@ struct Index {
       }
       for (let i = 0; i < 60; i++) {
         await this.sleep(500);
+        // 等待期间用户点了停止：立即退出，不要把这个内核再标成“已启动”
+        if (session !== this.kernelSession) {
+          return;
+        }
         const st: number = this.kb().sbState();
         if (st === 2) {
           this.running = true;
@@ -7636,6 +8598,13 @@ struct Index {
       }
       this.starting = false;
       this.statusText = '启动超时';
+      // 30 秒还没进 running：收掉可能半启动的内核，避免它在后台跑但没有状态
+      try {
+        this.kb().sbStop();
+      } catch (e2) {
+        // ignore
+      }
+      this.running = false;
     } catch (e) {
       this.starting = false;
       this.statusText = '启动异常';
@@ -7644,11 +8613,17 @@ struct Index {
   }
 
   private async stopKernel(): Promise<void> {
+    // 作废还在等待的本地启动循环
+    this.kernelSession++;
     try {
       if (this.vpnOn) {
         this.stopVpn();
       }
       this.kb().sbStop();
+    } catch (e) {
+      toast('停止失败：' + (e as Error).message);
+    } finally {
+      // 不管 sbStop 是否报错，本地状态都要复位，否则界面会停在“已启动”
       this.running = false;
       this.starting = false;
       this.statusText = '未启动';
@@ -7663,8 +8638,31 @@ struct Index {
       this.memMB = 0;
       this.heapMB = 0;
       this.goroutines = 0;
+      // 内核已停：这是「停止后裁剪一次」的时机（运行中不裁，见 trimRuntimeLog 注释）
+      this.trimLogsAfterStop();
+    }
+  }
+
+  /**
+   * 停止内核后裁一次日志。
+   * 把真实的运行状态传下去：sbStop 之后内核若还没退干净，裁剪会被跳过，
+   * 不会再去 rename 一个 O_APPEND fd 正指向的文件，也就不会让日志断档。
+   */
+  private trimLogsAfterStop(): void {
+    try {
+      const stillRunning: boolean = this.kb().sbIsRunning() === 1;
+      const dirs: string[] = this.kernelDirs();
+      for (let i = 0; i < dirs.length; i++) {
+        if (dirs[i].length === 0) {
+          continue;
+        }
+        trimRuntimeLog(dirs[i] + '/kernel.log', 4 * 1024 * 1024, 512 * 1024, stillRunning);
+        trimRuntimeLog(dirs[i] + '/go-stderr.log', 1024 * 1024, 128 * 1024, stillRunning);
+        trimRuntimeLog(dirs[i] + '/vpn-test.log', 1024 * 1024, 256 * 1024, stillRunning);
+        trimRuntimeLog(dirs[i] + '/vpn-test.log.1', 1024 * 1024, 256 * 1024, stillRunning);
+      }
     } catch (e) {
-      toast('停止失败：' + (e as Error).message);
+      // 裁剪失败不影响停止流程
     }
   }
 
@@ -7673,6 +8671,8 @@ struct Index {
     this.logLines = [];
     this.logTotal = 0;
     this.lastLogRaw = '';
+    // 文件已被截断/删除：水位复位，否则内核重新写回同样长度时会被判成「没变化」
+    this.lastLogSize = -1;
     this.logText = '服务未启动';
   }
 

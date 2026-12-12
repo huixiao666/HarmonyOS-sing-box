@@ -50,6 +50,17 @@
     ],
     extensionAbilities: [
       {
+        name: "TaildropShareAbility",
+        srcEntry: "./ets/shareextension/TaildropShareAbility.ets",
+        type: "share",
+        exported: true,
+        label: "$string:EntryAbility_label",
+        skills: [{ actions: ["ohos.want.action.sendData"], uris: [
+          { scheme: "file", maxFileSupported: 100, utd: "general.file" }, { scheme: "file", maxFileSupported: 100, utd: "general.text" }, { scheme: "file", maxFileSupported: 100, utd: "general.image" },
+          { scheme: "file", maxFileSupported: 100, utd: "general.audio" }, { scheme: "file", maxFileSupported: 100, utd: "general.video" }, { scheme: "file", maxFileSupported: 100, utd: "general.hyperlink" }
+        ] }]
+      },
+      {
         name: "VpnExtAbility",
         srcEntry: "./ets/vpnextension/VpnExtAbility.ets",
         type: "vpn",

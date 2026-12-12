@@ -18,10 +18,12 @@ export const sbMemTop: () => string;
 export const sbRecaptureNet: () => string;
 /** 启动 WARP 匿名注册（异步）。返回 "" 表示已启动，否则是错误文本 */
 export const sbWarpGenerateMasque: () => string;
-export const sbWarpGenerate: () => string;
-/** 启动端点探测（异步）。参数是 JSON：private_key/peer_public_key/reserved/endpoints/timeout_ms/concurrency */
-export const sbWarpProbe: (materialJson: string) => string;
-/** 轮询 WARP 状态：{"state":0..3,"kind":"generate|probe","error":"","identity":{...},"results":[...]} */
+/** 轮询 WARP 状态：{"state":0..3,"kind":"generate-masque","error":"","private_key":"...","peer_public_key":"..."} */
 export const sbWarpPoll: () => string;
 /** 复位 WARP 状态（非进行中时生效） */
 export const sbWarpReset: () => string;
+
+export const tailscaleRequest: (socketPath: string, request: string) => Promise<string>;
+
+export const tailscaleRemoteStart: (directory: string, url: string, secret: string) => string;
+export const tailscaleRemoteStop: () => string;

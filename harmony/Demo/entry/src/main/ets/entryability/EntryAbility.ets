@@ -1,3 +1,4 @@
+import { TailscaleNotifications, remoteTailscaleNotifications } from '../common/TailscaleNotifications';
 import { AbilityConstant, UIAbility, Want, Configuration, ConfigurationConstant, wantAgent, WantAgent, appRecovery, errorManager } from '@kit.AbilityKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
@@ -23,6 +24,7 @@ const LIGHT_CONTENT: string = '#1A1A1C';
 const KEEPALIVE_RENEW_MS: number = 8 * 60 * 1000;
 
 export default class EntryAbility extends UIAbility {
+  private tailscaleNotifications: TailscaleNotifications = new TailscaleNotifications();
   private windowStage: window.WindowStage | null = null;
   private keepAliveOn: boolean = false;
   private foreground: boolean = true;
@@ -45,11 +47,25 @@ export default class EntryAbility extends UIAbility {
       // PC(2in1) 上状态文件/目录不可用时不能打断 ability 启动
       hilog.warn(DOMAIN, TAG, 'setUiBackground(false) failed: %{public}s', JSON.stringify(err));
     }
+    this.handleTailscaleWant(want);
+    this.tailscaleNotifications.onActivity = () => { this.reconcileTailscaleBackground(); };
+    remoteTailscaleNotifications.onActivity = () => { this.reconcileTailscaleBackground(); };
+    this.tailscaleNotifications.startAuto(this.context.filesDir);
     this.installCrashGuard(launchParam);
     this.registerCancelListener();
   }
 
+  onNewWant(want: Want): void { this.handleTailscaleWant(want); }
+
+  private handleTailscaleWant(want: Want): void {
+    if (want.parameters?.tailscalePage) {
+      AppStorage.setOrCreate('tailscaleOpen', JSON.stringify(want.parameters));
+    }
+  }
+
   onDestroy(): void {
+    this.tailscaleNotifications.stop();
+    remoteTailscaleNotifications.onActivity = () => {};
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onDestroy');
     this.destroyed = true;
     if (this.retryTimer >= 0) {
@@ -103,6 +119,7 @@ export default class EntryAbility extends UIAbility {
   /** 系统深浅色切换时同步状态栏 / 导航栏 / 窗口底色 */
   onConfigurationUpdate(newConfig: Configuration): void {
     hilog.info(DOMAIN, TAG, 'onConfigurationUpdate colorMode=%{public}d', newConfig.colorMode);
+    AppStorage.setOrCreate('tailscaleColorMode', newConfig.colorMode ?? -1);
     this.applySystemBars(newConfig.colorMode);
   }
 
@@ -139,7 +156,7 @@ export default class EntryAbility extends UIAbility {
     // 只有「用户本来就开着 VPN」时才申请长时任务：
     // 一是让主进程在后台不被冻结，二是让系统把本应用当作正在传输数据的应用，
     // 降低 VPN 扩展进程被后台清理策略带走的概率。
-    if (isVpnDesired(this.context.filesDir)) {
+    if (this.needsBackground()) {
       this.startKeepAlive();
       this.startRenewTimer();
     }
@@ -294,6 +311,15 @@ export default class EntryAbility extends UIAbility {
     });
   }
 
+  private needsBackground(): boolean {
+    return isVpnDesired(this.context.filesDir) || AppStorage.get<boolean>('tailscaleLocalBusy') === true || AppStorage.get<boolean>('tailscaleRemoteBusy') === true;
+  }
+  private reconcileTailscaleBackground(): void {
+    if (this.destroyed || this.foreground) { return; }
+    if (this.needsBackground()) { this.startKeepAlive(); this.startRenewTimer(); }
+    else { this.stopKeepAlive(); this.stopRenewTimer(); }
+  }
+
   private stopKeepAlive(): void {
     this.queueKeepAlive(async (): Promise<void> => {
       await this.doStopKeepAlive();
@@ -315,7 +341,7 @@ export default class EntryAbility extends UIAbility {
     if (this.keepAliveOn) {
       return;
     }
-    if (this.foreground || !isVpnDesired(this.context.filesDir)) {
+    if (this.foreground || !this.needsBackground()) {
       return;
     }
     try {
@@ -372,7 +398,7 @@ export default class EntryAbility extends UIAbility {
 
   /** 数据流量低时 dataTransfer 长时任务会被系统取消；每 8 分钟重开一次续命 */
   private renewKeepAlive(): void {
-    if (this.foreground || !isVpnDesired(this.context.filesDir)) {
+    if (this.foreground || !this.needsBackground()) {
       this.stopRenewTimer();
       return;
     }
@@ -389,7 +415,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   private maybeRetryKeepAlive(): void {
-    if (this.foreground || !isVpnDesired(this.context.filesDir)) {
+    if (this.foreground || !this.needsBackground()) {
       return;
     }
     if (this.cancelRetries >= 2) {
@@ -398,7 +424,7 @@ export default class EntryAbility extends UIAbility {
     this.cancelRetries++;
     this.retryTimer = setTimeout(() => {
       this.retryTimer = -1;
-      if (!this.destroyed && !this.foreground && isVpnDesired(this.context.filesDir)) {
+      if (!this.destroyed && !this.foreground && this.needsBackground()) {
         this.startKeepAlive();
       }
     }, 20000);

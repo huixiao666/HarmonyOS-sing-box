@@ -1,0 +1,6 @@
+{
+  "name": "libkernel_official.so",
+  "version": "1.0.0",
+  "description": "Official sing-box native kernel types",
+  "types": "./Index.d.ts"
+}

@@ -1,0 +1,37 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' data: file: resource:; script-src 'self' resource: file: 'unsafe-inline'; style-src 'self' resource: file: 'unsafe-inline'; font-src 'self' file: data:; connect-src 'none'">
+<link rel="stylesheet" href="xterm.css"><style>html,body,#terminal{width:100%;height:100%;margin:0;overflow:hidden;background:#16161e}#terminal{box-sizing:border-box;padding:6px}.xterm-viewport{overscroll-behavior:contain}</style></head>
+<body><div id="terminal"></div><script src="xterm.js"></script><script src="addon-fit.js"></script><script>
+'use strict';
+const terminal = new Terminal({fontFamily:'monospace',fontSize:14,cursorBlink:true,scrollback:10000,allowProposedApi:false});
+const fit = new FitAddon.FitAddon();terminal.loadAddon(fit);terminal.open(document.getElementById('terminal'));
+const encoded = new TextEncoder();
+function base64(bytes){let text='';for(let i=0;i<bytes.length;i++)text+=String.fromCharCode(bytes[i]);return btoa(text);}
+terminal.onData(data=>{if(window.tsBridge)window.tsBridge.input(base64(encoded.encode(data)));});
+terminal.onResize(size=>{if(window.tsBridge)window.tsBridge.resize(String(size.cols),String(size.rows));});
+terminal.onTitleChange(title=>{if(window.tsBridge)window.tsBridge.title(title);});
+terminal.options.linkHandler={activate:(_event,text)=>{if(window.tsBridge)window.tsBridge.openURL(text);}};
+const resize = new ResizeObserver(()=>{fit.fit();});resize.observe(document.getElementById('terminal'));
+window.feed = value=>terminal.write(Uint8Array.from(atob(value),ch=>ch.charCodeAt(0)));
+window.pasteText=value=>terminal.paste(value);
+window.copySelection=()=>terminal.getSelection();
+window.focusTerminal=()=>terminal.focus();
+window.configure=async config=>{
+  if(config.fontPath){const face=new FontFace('ImportedTerminalFont',`url(${JSON.stringify('file://'+config.fontPath)})`);await face.load();document.fonts.add(face);config.fontFamily='ImportedTerminalFont';}
+  terminal.options.fontFamily=config.fontFamily||'monospace';terminal.options.fontSize=config.fontSize||14;
+  const names=['black','red','green','yellow','blue','magenta','cyan','white','brightBlack','brightRed','brightGreen','brightYellow','brightBlue','brightMagenta','brightCyan','brightWhite'];
+  if(config.palette){config.palette.forEach((color,index)=>{if(color&&index<16)config.theme[names[index]]=color;});
+    if(config.palette.length>16){const extended=[];for(let index=16;index<256;index++){let standard;
+      if(index<232){const value=index-16;const steps=[0,95,135,175,215,255];standard='#'+[steps[Math.floor(value/36)],steps[Math.floor(value/6)%6],steps[value%6]].map(x=>x.toString(16).padStart(2,'0')).join('');}
+      else{const level=(8+(index-232)*10).toString(16).padStart(2,'0');standard='#'+level+level+level;}
+      extended.push(config.palette[index]||standard);}config.theme.extendedAnsi=extended;}}
+  terminal.options.theme=config.theme;terminal.options.cursorBlink=config.cursorBlink!==false;
+  terminal.options.cursorStyle=config.cursorStyle||'block';
+  document.body.style.background=config.theme.background;fit.fit();terminal.focus();
+};
+window.syncSize=()=>{fit.fit();if(window.tsBridge)window.tsBridge.resize(String(terminal.cols),String(terminal.rows));};
+let announced=false;
+window.bootstrap=()=>{window.syncSize();if(window.tsBridge&&!announced){announced=true;window.tsBridge.ready();}};
+setTimeout(window.bootstrap,0);
+</script></body></html>

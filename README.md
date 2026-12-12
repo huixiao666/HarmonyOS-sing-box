@@ -128,6 +128,10 @@ docs/                  构建、签名、内核说明
 
    产物在 `harmony/Demo/entry/build/default/outputs/default/`：配了签名是 `entry-default-signed.hap`，没配签名是 `entry-default-unsigned.hap`（必须再签名才能安装）。
 
+## 回归测试
+
+Tailscale 的纯逻辑 UT、宿主 IPC／SSH 集成测试及覆盖率门槛见 [docs/TAILSCALE-TESTING.md](docs/TAILSCALE-TESTING.md)。统一入口为 `bash tools/test-tailscale.sh --help`，不需要操作手机或登录真实网络。
+
 ## 签名与安装（重要）
 
 Release 里的 `singbox-1.0.0-release.hap` 是**发布证书**签名，profile 不绑 UDID，

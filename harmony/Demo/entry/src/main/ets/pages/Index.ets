@@ -1,3 +1,7 @@
+import { isKernelConfigFile, stageConfigurationBackup, removeStagedBackup } from '../common/ConfigFiles';
+import { TailscaleTerminalSettings } from '../components/TailscaleTerminalSettings';
+import { TailscaleTools } from '../components/TailscaleTools';
+import { notificationManager } from '@kit.NotificationKit';
 import { common, Want } from '@kit.AbilityKit';
 import { bundleManager } from '@kit.AbilityKit';
 import { BusinessError, zlib } from '@kit.BasicServicesKit';
@@ -13,11 +17,11 @@ import { hidebug } from '@kit.PerformanceAnalysisKit';
 import { FaultLogger } from '@kit.PerformanceAnalysisKit';
 import { ClashApi, ProxyEntry, toast, parseProxies } from '../common/ClashApi';
 import { prepareKernelConfig, trimKernelLogs, getKernelLogLevel, setKernelLogLevel,
-  buildVpnConfigFromActive, getActiveKernel, setActiveKernel, kernelDir, migrateLegacyLayout, fixLegacyPaths,
-  trimRuntimeLog, trimCacheFile,
+  buildVpnConfigFromActive, proxyOnlyConfig, getActiveKernel, setActiveKernel, kernelDir, migrateLegacyLayout, fixLegacyPaths,
+  trimRuntimeLog, trimCacheFile, vpnClashApiBase, vpnClashController,
   KERNEL_REF1ND, KERNEL_OFFICIAL, KernelApi } from '../common/KernelConfig';
 import { SubItem, loadSubscriptions, saveSubscriptions, buildSubscriptionConfig,
-  downloadSubscription, writeProviderFile, providerFilePath, fetchSubscriptionUsage, SubUsage,
+  completeSubscriptionConfig, renderSubscriptionConfig, downloadSubscription, writeProviderFile, providerFilePath, fetchSubscriptionUsage, SubUsage,
   formatBytes, parseNodeLinks, buildStaticSubscriptionConfig, sanitizeTag } from '../common/Subscriptions';
 import { VpnStateInfo, readVpnState, isVpnDesired, writeVpnDesired, isUiBackground,
   writeTextAtomic,
@@ -177,7 +181,9 @@ class LogDataSource implements IDataSource {
 @Entry
 @Component
 struct Index {
+  @StorageLink('tailscaleOpen') @Watch('openTailscaleTools') tailscaleOpen: string = '';
   @State tab: number = 0;
+  private openTailscaleTools(): void { if (this.tailscaleOpen) { this.tab = 2; } }
   @State running: boolean = false;
   @State starting: boolean = false;
   @State statusText: string = '未启动';
@@ -197,6 +203,7 @@ struct Index {
   @State showSubDialog: boolean = false;
   @State subUrl: string = '';
   @State subName: string = '';
+  @State subMode: string = 'nodes';
   @State subError: string = '';
   @State subBusy: boolean = false;
   @State subUsage: string[] = [];
@@ -296,6 +303,7 @@ struct Index {
   @State notifySpeed: boolean = true;
   @State deprecatedWarn: boolean = false;
   @State allowBypass: boolean = true;
+  @State localProxyOnly: boolean = false;
   @State cacheText: string = '—';
   @State dataText: string = '—';
   @State logSizeText: string = '—';
@@ -365,6 +373,8 @@ struct Index {
   @State chatTheme: string = 'system';
   private chatThemeSyncPending: boolean = false;
   private twoKernelTested: boolean = false;
+  @StorageLink('tailscaleLocalBadge') tailscaleLocalBadge: string = '';
+  @StorageLink('tailscaleRemoteBadge') tailscaleRemoteBadge: string = '';
   @State activeKernel: string = 'ref1nd';
   private layoutReady: boolean = false;
   private chatCtrl: webview.WebviewController = new webview.WebviewController();
@@ -1753,6 +1763,8 @@ struct Index {
         .width('100%')
         .padding({ top: 18, bottom: 4 })
 
+        TailscaleTools({ directory: this.ctxDir(), running: this.running || this.vpnOn })
+
         Text('网络').fontSize(13).fontColor(TEXT_DIM).width('100%')
         Column() {
           this.ToolRowAction($r('app.media.ic_signal_a'), '网络质量', 1)
@@ -2069,7 +2081,7 @@ struct Index {
   TabItem(img: Resource, label: string, index: number) {
     Column({ space: 5 }) {
       this.Icon(img, 21, this.tab === index ? 1 : 0.42)
-      Text(label)
+      Text(label + (index === 2 && (this.tailscaleLocalBadge || this.tailscaleRemoteBadge) ? ' · ' + (this.tailscaleLocalBadge === '!' || this.tailscaleRemoteBadge === '!' ? '!' : (Number(this.tailscaleLocalBadge || '0') + Number(this.tailscaleRemoteBadge || '0')).toString()) : ''))
         .fontSize(11)
         .fontColor(this.tab === index ? TEXT : TEXT_DIM)
     }
@@ -2360,6 +2372,7 @@ struct Index {
   }
 
   private subPageTitle(): string {
+    if (this.subPage === 'terminal') { return '终端配置'; }
     if (this.subPage === 'override') {
       return '配置覆盖';
     }
@@ -2459,6 +2472,8 @@ struct Index {
         this.QualityPage()
       } else if (this.subPage === 'stun') {
         this.StunPage()
+      } else if (this.subPage === 'terminal') {
+        TailscaleTerminalSettings({ directory: this.ctxDir() })
       } else if (this.subPage === 'app') {
         this.AppPage()
       } else if (this.subPage === 'core') {
@@ -2534,7 +2549,9 @@ struct Index {
   }
 
   private handleAction(action: string): void {
-    if (action === 'clearCache') {
+    if (action === 'notificationPermission') {
+      notificationManager.requestEnableNotification(getContext(this) as common.UIAbilityContext).catch(() => { toast('未开启系统通知权限'); });
+    } else if (action === 'clearCache') {
       this.clearAppCache();
     } else if (action === 'cleanlogs') {
       this.cleanLogs();
@@ -2542,6 +2559,11 @@ struct Index {
       this.openDir('');
     } else if (action === 'wipe') {
       this.wipeCoreData();
+    } else if (action === 'serviceMode') {
+      if (this.running || this.vpnOn || this.starting) { toast('请先停止服务再切换模式'); return; }
+      AlertDialog.show({ title: '服务模式', message: 'VPN 模式接管系统流量。本机代理模式保留 Tailscale 和代理端口，不接管系统流量。',
+        primaryButton: { value: 'VPN', action: () => { this.localProxyOnly = false; this.saveUiSettings(); this.subPage = ''; setTimeout(() => { this.subPage = 'service'; }, 0); } },
+        secondaryButton: { value: '本机代理', action: () => { this.localProxyOnly = true; this.saveUiSettings(); this.subPage = ''; setTimeout(() => { this.subPage = 'service'; }, 0); } } });
     } else if (action === 'kernel') {
       if (this.running || this.vpnOn) {
         toast('请先停止服务再切换内核');
@@ -2589,7 +2611,7 @@ struct Index {
       toast('当前 ' + (this.appVersion.length > 0 ? this.appVersion : '1.0.0') +
         ' · ' + this.updateChannel + ' 通道，请通过应用市场更新');
     } else if (action === 'ghostty') {
-      toast('HarmonyOS 版暂不支持 Tailscale / Ghostty 配置');
+      this.openSubPage('terminal');
     } else if (action === 'source') {
       this.updateSource = this.updateSource === '应用市场' ? 'GitHub' : '应用市场';
       this.saveUiSettings();
@@ -2714,6 +2736,7 @@ struct Index {
     try {
       const text: string = fs.readTextSync(this.ctxDir() + '/ui-settings.json');
       const o: Record<string, Object> = JSON.parse(text) as Record<string, Object>;
+      this.localProxyOnly = o['localProxyOnly'] === true;
       if (o['notifications'] !== undefined) {
         this.notifications = o['notifications'] === true;
       }
@@ -2801,6 +2824,7 @@ struct Index {
 
   private saveUiSettings(): void {
     const o: Record<string, Object> = {};
+    o['localProxyOnly'] = this.localProxyOnly;
     o['notifications'] = this.notifications;
     o['notifySpeed'] = this.notifySpeed;
     o['deprecatedWarn'] = this.deprecatedWarn;
@@ -3071,11 +3095,13 @@ struct Index {
     toast('已清理 ' + removed + ' 个规则集并恢复 ' + restored + ' 个内置规则集');
   }
 
-  /** 把整个工作目录打成 zip 存到 cacheDir，返回 zip 路径（失败返回空串） */
+  /** 仅备份配置、订阅原文与 UI 设置，不归档运行身份、收件、缓存或旧备份。 */
   private backupFiles(): Promise<string> {
     return new Promise<string>((resolve: (v: string) => void) => {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      const staging: string = ctx.cacheDir + '/reset-config-' + Date.now().toString();
       try {
-        const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+        stageConfigurationBackup(this.ctxDir(), staging, this.listConfigs(), this.subs.map((item: SubItem) => providerFilePath(this.ctxDir(), item)));
         const out: string = ctx.cacheDir + '/sing-box-backup-' + new Date().getTime() + '.zip';
         try {
           fs.unlinkSync(out);
@@ -3087,7 +3113,8 @@ struct Index {
           memLevel: zlib.MemLevel.MEM_LEVEL_DEFAULT,
           strategy: zlib.CompressStrategy.COMPRESS_STRATEGY_DEFAULT_STRATEGY
         };
-        zlib.compressFile(this.ctxDir(), out, opts, (err: BusinessError) => {
+        zlib.compressFile(staging, out, opts, (err: BusinessError) => {
+          try { removeStagedBackup(staging); } catch (_) {}
           if (err) {
             resolve('');
           } else {
@@ -3095,6 +3122,7 @@ struct Index {
           }
         });
       } catch (e) {
+        try { removeStagedBackup(staging); } catch (_) {}
         resolve('');
       }
     });
@@ -3145,6 +3173,7 @@ struct Index {
     const dir: string = this.ctxDir();
     // 先备份到缓存目录（清空后再搬回工作目录）
     const backup: string = await this.backupFiles();
+    if (!backup) { toast('配置备份失败，未恢复出厂'); return; }
     // 递归删除所有内容
     const purge = (d: string): void => {
       let names: string[] = [];
@@ -3699,6 +3728,8 @@ struct Index {
 
         Text('通知').fontSize(13).fontColor(TEXT_DIM).width('100%')
         Column({ space: 0 }) {
+          this.SubActionRow('系统通知权限', 'notificationPermission')
+          this.Hairline()
           this.SubToggle('启用通知', '', 'notify')
           this.Hairline()
           this.SubToggle('在通知中显示实时网速', '', 'speed')
@@ -3709,7 +3740,7 @@ struct Index {
 
         Text('Tailscale').fontSize(13).fontColor(TEXT_DIM).width('100%')
         Column({ space: 0 }) {
-          this.SubActionRow('Ghostty 配置', 'ghostty')
+          this.SubActionRow('终端配置', 'ghostty')
         }
         .width('100%')
         .backgroundColor(CARD)
@@ -3800,6 +3831,8 @@ struct Index {
     Scroll() {
       Column({ space: 14 }) {
         Column({ space: 0 }) {
+          this.SubActionValue('服务模式', this.localProxyOnly ? '本机代理' : 'VPN', 'serviceMode')
+          this.Hairline()
           this.SubValueRow('服务状态', this.statusText)
           this.Hairline()
           this.SubValueRow('VPN', this.vpnOn ? '已启用' : '未启用')
@@ -3810,6 +3843,7 @@ struct Index {
         .backgroundColor(CARD)
         .borderRadius(16)
 
+        if (this.localProxyOnly && this.serviceMsg) { Text(this.serviceMsg).fontSize(13).fontColor(TEXT_DIM).copyOption(CopyOptions.LocalDevice).width('100%') }
         Text('VPN').fontSize(13).fontColor(TEXT_DIM).width('100%')
         Column({ space: 0 }) {
           this.SubToggle('允许绕过 VPN',
@@ -5427,6 +5461,11 @@ struct Index {
               }
               .width('100%')
 
+              Select([{ value: '节点订阅' }, { value: '完整配置订阅' }])
+                .selected(item.mode === 'full' ? 1 : 0).value(item.mode === 'full' ? '完整配置订阅' : '节点订阅')
+                .enabled(!this.subBusy)
+                .onSelect((index: number) => { this.updateSubscription(item, index === 1 ? 'full' : 'nodes'); })
+
               Text(item.url)
                 .fontSize(11)
                 .fontColor(TEXT_DIM)
@@ -5528,11 +5567,17 @@ struct Index {
             this.subError = '';
           })
 
+        Select([{ value: '节点订阅' }, { value: '完整配置订阅' }])
+          .selected(this.subMode === 'full' ? 1 : 0).value(this.subMode === 'full' ? '完整配置订阅' : '节点订阅')
+          .onSelect((index: number) => { this.subMode = index === 1 ? 'full' : 'nodes'; })
+        Text(this.subMode === 'full' ? '保留 sing-box JSON 中的端点、DNS 和路由，更新后重启生效。' : '只导入节点，继续使用应用现有分流模板。')
+          .fontSize(12).fontColor(TEXT_DIM).width('100%')
+
         if (this.subError !== '') {
           Text(this.subError).fontSize(12).fontColor($r('app.color.danger')).width('100%')
         }
 
-        Text('节点显示为「名称/节点名」；内核按 24h 自动更新，可在订阅页立即更新。')
+        Text(this.subMode === 'full' ? '完整配置由应用更新，不套用节点模板。' : '节点显示为「名称/节点名」；内核按 24h 自动更新，可在订阅页立即更新。')
           .fontSize(11)
           .fontColor(TEXT_DIM)
           .width('100%')
@@ -6426,9 +6471,7 @@ struct Index {
       const out: string[] = [];
       for (let i = 0; i < names.length; i++) {
         const n: string = names[i];
-        if (n === 'traffic.json' || n === 'vpn-config.json' || n === 'kernel-config.json'
-          || n === 'dashboard.json' || n === 'subscriptions.json' || n === 'vpn-active.json'
-          || n === 'ui-settings.json') {
+        if (!isKernelConfigFile(n)) {
           continue;
         }
         try {
@@ -6535,8 +6578,8 @@ struct Index {
         toast('导入失败：配置顶层必须是 JSON 对象');
         return;
       }
-      if (parsed['outbounds'] === undefined || !Array.isArray(parsed['outbounds'])) {
-        toast('导入失败：缺少 outbounds 数组');
+      if (!Array.isArray(parsed['outbounds']) && !Array.isArray(parsed['endpoints'])) {
+        toast('导入失败：需要 outbounds 或 endpoints 数组');
         return;
       }
       const name: string = this.nextConfigName('导入');
@@ -6623,39 +6666,15 @@ struct Index {
 
   /** 订阅配置是派生产物：每次进订阅页按当前模板重建，保证内核/模板升级后旧订阅也生效 */
   private rebuildSubscriptionConfigs(): void {
-    if (this.subs.length === 0) {
-      return;
-    }
-    try {
-      const filesDir: string = this.ctxDir();
-      const template: string = this.subConfigTemplate();
-      for (let i = 0; i < this.subs.length; i++) {
-        const item: SubItem = this.subs[i];
-        try {
-          let text: string = '';
-          if (this.isOfficialKernel()) {
-            // 官方内核：把 provider 原文里的节点展开成静态 outbounds
-            let providerText: string = '';
-            try {
-              providerText = fs.readTextSync(providerFilePath(filesDir, item));
-            } catch (e0) {
-              providerText = '';
-            }
-            const nodes = parseNodeLinks(providerText);
-            if (nodes.length === 0) {
-              continue;
-            }
-            text = buildStaticSubscriptionConfig(template, nodes);
-          } else {
-            text = buildSubscriptionConfig(template, filesDir, item);
-          }
-          this.writeTo(item.config, text);
-        } catch (e) {
-          // 单条失败不影响其他订阅
-        }
-      }
-    } catch (e) {
-      // 模板读不到就保留原配置
+    const directory: string = this.ctxDir();
+    for (const item of this.subs) {
+      // Opening a list is not an update action and must not overwrite edits.
+      if (fs.accessSync(directory + '/' + item.config)) { continue; }
+      try {
+        const content: string = fs.readTextSync(providerFilePath(directory, item));
+        const text: string = renderSubscriptionConfig(this.subConfigTemplate(), directory, item, content, this.isOfficialKernel());
+        this.writeTo(item.config, text);
+      } catch (_) { /* Keep unavailable subscriptions for explicit update/retry. */ }
     }
   }
 
@@ -6696,6 +6715,7 @@ struct Index {
   private openSubDialog(): void {
     this.subUrl = '';
     this.subName = '';
+    this.subMode = 'nodes';
     this.subError = '';
     this.showSubDialog = true;
   }
@@ -6746,25 +6766,15 @@ struct Index {
         url: url,
         tag: tag,
         config: cfgName,
-        interval: '24h'
+        interval: '24h',
+        mode: this.subMode
       };
       this.subError = '正在下载订阅…';
       const content: string = await downloadSubscription(url);
-      let text: string = '';
-      if (this.isOfficialKernel()) {
-        // 官方内核不支持 providers：把节点展开成静态 outbounds
-        const nodes = parseNodeLinks(content);
-        if (nodes.length === 0) {
-          this.subError = '官方内核只能解析节点链接（vless:// 等），这份订阅格式不支持；切到 reF1nd 内核可用全部格式';
-          return;
-        }
-        text = buildStaticSubscriptionConfig(template, nodes);
-        this.subError = '已解析 ' + nodes.length + ' 个节点（官方内核静态模式）';
-      } else {
-        writeProviderFile(filesDir, item, content);
-        text = buildSubscriptionConfig(template, filesDir, item);
-      }
+      if (filesDir !== this.ctxDir()) { throw new Error('内核已切换，请重新添加订阅'); }
+      const text: string = renderSubscriptionConfig(template, filesDir, item, content, this.isOfficialKernel());
       JSON.parse(text); // 生成结果自检，避免写出坏配置
+      writeProviderFile(filesDir, item, content);
       try {
         fs.mkdirSync(filesDir + '/providers', true);
       } catch (e) {
@@ -6782,7 +6792,8 @@ struct Index {
       this.refreshConfigs();
       this.activeConfig = cfgName;
       this.configName = cfgName;
-      toast('已添加订阅，启动服务后由内核拉取节点');
+      this.saveUiSettings();
+      toast('已添加配置订阅，启动服务后生效');
     } catch (e) {
       this.subError = '生成配置失败：' + (e as Error).message;
     } finally {
@@ -6828,39 +6839,30 @@ struct Index {
     toast('已删除订阅 ' + item.name);
   }
 
-  private async updateSubscription(item: SubItem): Promise<void> {
+  private async updateSubscription(item: SubItem, mode: string = item.mode ?? 'nodes'): Promise<void> {
+    if (this.subBusy) { return; }
+    this.subBusy = true;
     toast('正在更新 ' + item.name + '…');
+    const directory: string = this.ctxDir();
     try {
       const content: string = await downloadSubscription(item.url);
-      // 下载期间用户可能已删除这条订阅：不能再把配置/provider 写回来，
-      // 否则账本里没有它、配置文件却留在目录里，变成删不掉的孤儿配置
-      if (this.subs.filter((s: SubItem) => s.name === item.name).length === 0) {
-        return;
-      }
-      if (this.isOfficialKernel()) {
-        // 官方内核不读 provider 文件：必须重新解析节点并重写静态配置，
-        // 旧实现只写 provider 文件，官方内核下“更新订阅”实际什么也没发生。
-        const nodes = parseNodeLinks(content);
-        if (nodes.length === 0) {
-          toast('更新失败：官方内核只支持节点链接格式的订阅');
-          return;
-        }
-        const text: string = buildStaticSubscriptionConfig(this.subConfigTemplate(), nodes);
-        JSON.parse(text);
-        this.writeTo(item.config, text);
-      } else {
-        writeProviderFile(this.ctxDir(), item, content);
-      }
-      // 官方内核分支只重写静态配置；provider 原文也要更新，
-      // 否则切回 reF1nd 内核时用的还是上次的旧节点
-      if (this.isOfficialKernel()) {
-        writeProviderFile(this.ctxDir(), item, content);
-      }
-      toast('已更新 ' + item.name + '，内核会自动重载（不生效就重启服务）');
+      const current: SubItem | undefined = this.subs.find((entry: SubItem) => entry.name === item.name && entry.config === item.config);
+      if (!current || current.url !== item.url || directory !== this.ctxDir()) { return; }
+      const next: SubItem = { name: current.name, url: current.url, tag: current.tag, config: current.config, interval: current.interval, mode: mode };
+      const text: string = renderSubscriptionConfig(this.subConfigTemplate(), directory, next, content, this.isOfficialKernel());
+      // Existing reF1nd node subscriptions keep user edits and hot-reload only
+      // their provider. Mode transitions, full profiles and official static
+      // subscriptions must replace the generated config as well.
+      const providerOnly: boolean = mode === 'nodes' && (current.mode ?? 'nodes') === 'nodes' &&
+        !this.isOfficialKernel() && fs.accessSync(directory + '/' + current.config);
+      if (!providerOnly) { this.writeTo(current.config, text); }
+      writeProviderFile(directory, next, content);
+      this.subs = this.subs.map((entry: SubItem): SubItem => { return entry.name === current.name ? next : entry; });
+      saveSubscriptions(directory, this.subs);
+      toast('已更新 ' + current.name + (providerOnly ? '，内核会自动重载（不生效就重启服务）' : '，重启服务后生效'));
       this.loadSubUsage();
-    } catch (e) {
-      toast('更新失败：' + (e as Error).message);
-    }
+    } catch (e) { this.subs = this.subs.slice(); toast('更新失败：' + (e as Error).message); }
+    finally { this.subBusy = false; }
   }
 
   private async shareConfigFile(name: string): Promise<void> {
@@ -7336,6 +7338,8 @@ struct Index {
       // 用「当前激活的配置 + tun 入站」派生 VPN 配置，切配置/订阅在 VPN 模式下同样生效
       const vctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
       buildVpnConfigFromActive(this.ctxDir(), vctx.resourceManager, this.activeConfig);
+      this.apiBase = vpnClashApiBase(this.ctxDir());
+      this.api.setBase(this.apiBase);
     } catch (e) {
       // 派生失败时扩展会退回 vpn-config.json，提示用户配置有问题
       toast('配置解析失败，已回退默认配置：' + (e as Error).message);
@@ -7450,6 +7454,11 @@ struct Index {
   private restoreVpnState(): void {
     const now: number = Date.now();
     const info: VpnStateInfo | null = readVpnState(this.ctxDir());
+    if (info !== null && now - info.ts < 12000 &&
+      (info.phase === VPN_PHASE_RUNNING || info.phase === VPN_PHASE_STARTING)) {
+      this.apiBase = vpnClashApiBase(this.ctxDir());
+      this.api.setBase(this.apiBase);
+    }
     if (info !== null && now - info.ts < 12000 && info.phase === VPN_PHASE_RUNNING) {
       this.vpnOn = true;
       this.running = true;
@@ -7572,6 +7581,7 @@ struct Index {
     }
     if (this.vpnRestartCount >= 3 || !this.vpnRestartAllowed()) {
       this.vpnOn = false;
+      this.running = false;
       this.starting = false;
       this.statusText = '连接中断';
       this.serviceMsg = 'VPN 扩展反复退出，已暂停自动重连，请手动重新开启';
@@ -8546,6 +8556,7 @@ struct Index {
       return;
     }
     this.resetIface();
+    if (this.localProxyOnly) { this.startLocalKernel(); return; }
     this.starting = true;
     this.statusText = '启动中…';
     this.startVpn(true);
@@ -8558,14 +8569,16 @@ struct Index {
     this.starting = true;
     const session: number = ++this.kernelSession;
     this.statusText = '启动中…';
+    this.serviceMsg = '正在启动本机代理…';
     try {
       const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
       const kernelPath: string = this.ctxDir();
-      const cfg: string = prepareKernelConfig(kernelPath, ctx.resourceManager, this.activeConfig);
+      const cfg: string = proxyOnlyConfig(prepareKernelConfig(kernelPath, ctx.resourceManager, this.activeConfig));
       this.clearLog();
       trimKernelLogs(kernelPath);
       trimCacheFile(kernelPath + '/cache.db', 8 * 1024 * 1024);
       this.kb().sbSetLogDir(kernelPath);
+      this.kb().sbCaptureNet();
       const ret: string = this.kb().sbStart(cfg);
       if (ret !== '' && ret !== 'ok') {
         this.starting = false;
@@ -8584,7 +8597,8 @@ struct Index {
           this.running = true;
           this.starting = false;
           this.statusText = '已启动';
-          this.apiBase = 'http://127.0.0.1:9090';
+          this.serviceMsg = '本机代理运行中，不接管系统流量';
+          this.apiBase = 'http://' + vpnClashController(cfg);
           this.api.setBase(this.apiBase);
           this.loadGroups();
           return;
@@ -8592,7 +8606,8 @@ struct Index {
         if (st === 3) {
           this.starting = false;
           this.statusText = '启动失败';
-          toast('启动失败：' + this.kb().sbLastError());
+          this.serviceMsg = this.kb().sbLastError();
+          toast('启动失败：' + this.serviceMsg);
           return;
         }
       }
@@ -8627,6 +8642,7 @@ struct Index {
       this.running = false;
       this.starting = false;
       this.statusText = '未启动';
+      this.serviceMsg = '服务已停止';
       this.resetIface();
       // 停服务后保留最后一次日志，方便回看失败原因
       this.upSpeed = 0;

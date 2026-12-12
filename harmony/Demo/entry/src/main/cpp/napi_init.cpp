@@ -11,29 +11,41 @@
 #include <dirent.h>
 #include <cstring>
 #include <algorithm>
+#include <mutex>
 #include <sys/socket.h>
 #include <network/netmanager/net_connection.h>
 #include "napi/native_api.h"
 
 // 由 libsbbridge.a（Go 编译的 sing-box + 桥接层）导出
+static std::mutex g_networkMutex;
 static NetConn_NetHandle g_defaultNet = {};
 static bool g_hasDefaultNet = false;
 
 extern "C" int ohos_capture_default_net(void)
 {
-    int rc = OH_NetConn_GetDefaultNet(&g_defaultNet);
+    NetConn_NetHandle network{};
+    const int rc = OH_NetConn_GetDefaultNet(&network);
     if (rc == 0) {
+        std::lock_guard<std::mutex> guard(g_networkMutex);
+        g_defaultNet = network;
         g_hasDefaultNet = true;
     }
     return rc;
 }
-
+extern "C" int ohos_default_net_id()
+{
+    std::lock_guard<std::mutex> guard(g_networkMutex);
+    return g_hasDefaultNet ? g_defaultNet.netId : -1;
+}
 extern "C" int ohos_bind_socket(int fd)
 {
-    if (!g_hasDefaultNet) {
-        return -1;
+    NetConn_NetHandle network{};
+    {
+        std::lock_guard<std::mutex> guard(g_networkMutex);
+        if (!g_hasDefaultNet) return -1;
+        network = g_defaultNet;
     }
-    return OH_NetConn_BindSocket(fd, &g_defaultNet);
+    return OH_NetConn_BindSocket(fd, &network);
 }
 
 // 重新抓「物理网络」：枚举所有网络，跳过 VPN 接口，优先 rmnet/wlan/eth。
@@ -61,19 +73,27 @@ extern "C" int ohos_capture_physical_net(char* outName, int outLen)
             if (!usable) {
                 continue;
             }
-            g_defaultNet = list.netHandles[i];
-            g_hasDefaultNet = true;
+            {
+                std::lock_guard<std::mutex> guard(g_networkMutex);
+                g_defaultNet = list.netHandles[i];
+                g_hasDefaultNet = true;
+            }
             if (outName != nullptr && outLen > 0) {
                 snprintf(outName, outLen, "%s#%d", name, list.netHandles[i].netId);
             }
             return 0;
         }
     }
-    rc = OH_NetConn_GetDefaultNet(&g_defaultNet);
+    NetConn_NetHandle network{};
+    rc = OH_NetConn_GetDefaultNet(&network);
     if (rc == 0) {
-        g_hasDefaultNet = true;
+        {
+            std::lock_guard<std::mutex> guard(g_networkMutex);
+            g_defaultNet = network;
+            g_hasDefaultNet = true;
+        }
         if (outName != nullptr && outLen > 0) {
-            snprintf(outName, outLen, "default#%d", g_defaultNet.netId);
+            snprintf(outName, outLen, "default#%d", network.netId);
         }
     }
     return rc;
@@ -89,9 +109,7 @@ extern "C" char* SBReadLog();
 extern "C" char* SBStats();
 extern "C" char* SBVersion();
 // WARP：注册 / 端点探测，均为「启动 + 轮询」的异步接口
-extern "C" char* SBWarpGenerate();
 extern "C" char* SBWarpGenerateMasque();
-extern "C" char* SBWarpProbe(char* materialJSON);
 extern "C" char* SBWarpPoll();
 extern "C" char* SBWarpReset();
 extern "C" void GoFree(void* p);
@@ -99,6 +117,10 @@ extern "C" void GoFree(void* p);
 #ifndef NM_MODNAME
 #define NM_MODNAME "entry"
 #endif
+
+extern "C" char* SBTailscaleRemoteStart(char*, char*, char*);
+extern "C" void SBTailscaleRemoteStop();
+napi_value TailscaleRequest(napi_env env, napi_callback_info info);
 
 namespace {
 
@@ -117,6 +139,29 @@ napi_value MakeString(napi_env env, const std::string& text)
     napi_value result = nullptr;
     napi_create_string_utf8(env, text.c_str(), NAPI_AUTO_LENGTH, &result);
     return result;
+}
+
+napi_value TailscaleRemoteStart(napi_env env, napi_callback_info info)
+{
+    size_t argc = 3;
+    napi_value argv[3]{};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc != 3) return MakeString(env, "Expected directory, server URL and secret");
+    std::string args[3];
+    for (size_t i = 0; i < 3; ++i) {
+        size_t len = 0;
+        if (napi_get_value_string_utf8(env, argv[i], nullptr, 0, &len) != napi_ok || len > 8192)
+            return MakeString(env, "Invalid remote target");
+        args[i].resize(len + 1);
+        napi_get_value_string_utf8(env, argv[i], &args[i][0], len + 1, &len);
+        args[i].resize(len);
+    }
+    return MakeString(env, TakeString(SBTailscaleRemoteStart(&args[0][0], &args[1][0], &args[2][0])));
+}
+napi_value TailscaleRemoteStop(napi_env env, napi_callback_info)
+{
+    SBTailscaleRemoteStop();
+    return MakeString(env, "");
 }
 
 napi_value SbStart(napi_env env, napi_callback_info info)
@@ -283,46 +328,10 @@ napi_value SbVersion(napi_env env, napi_callback_info info)
 
 // ---------------- WARP ----------------
 
-namespace {
-// 取出第 index 个字符串参数（越界返回空串）
-std::string GetStringArg(napi_env env, napi_callback_info info, size_t index)
-{
-    size_t argc = index + 1;
-    napi_value argv[4] = {nullptr, nullptr, nullptr, nullptr};
-    if (argc > 4) {
-        return std::string();
-    }
-    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
-    if (argc <= index || argv[index] == nullptr) {
-        return std::string();
-    }
-    size_t len = 0;
-    if (napi_get_value_string_utf8(env, argv[index], nullptr, 0, &len) != napi_ok) {
-        return std::string();
-    }
-    std::string out(len + 1, '\0');
-    napi_get_value_string_utf8(env, argv[index], &out[0], len + 1, &len);
-    out.resize(len);
-    return out;
-}
-} // namespace
-
-napi_value SbWarpGenerate(napi_env env, napi_callback_info info)
-{
-    (void)info;
-    return MakeString(env, TakeString(SBWarpGenerate()));
-}
-
 napi_value SbWarpGenerateMasque(napi_env env, napi_callback_info info)
 {
     (void)info;
     return MakeString(env, TakeString(SBWarpGenerateMasque()));
-}
-
-napi_value SbWarpProbe(napi_env env, napi_callback_info info)
-{
-    std::string material = GetStringArg(env, info, 0);
-    return MakeString(env, TakeString(SBWarpProbe(const_cast<char*>(material.c_str()))));
 }
 
 napi_value SbWarpPoll(napi_env env, napi_callback_info info)
@@ -565,6 +574,9 @@ napi_value SbRecaptureNet(napi_env env, napi_callback_info info)
 napi_value Init(napi_env env, napi_value exports)
 {
     napi_property_descriptor desc[] = {
+        {"tailscaleRemoteStart", nullptr, TailscaleRemoteStart, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"tailscaleRemoteStop", nullptr, TailscaleRemoteStop, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"tailscaleRequest", nullptr, TailscaleRequest, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sbStart", nullptr, SbStart, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sbStop", nullptr, SbStop, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sbIsRunning", nullptr, SbIsRunning, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -581,9 +593,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"sbRecaptureNet", nullptr, SbRecaptureNet, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sbBindSocket", nullptr, SbBindSocket, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sbMemTop", nullptr, SbMemTop, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"sbWarpGenerate", nullptr, SbWarpGenerate, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sbWarpGenerateMasque", nullptr, SbWarpGenerateMasque, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"sbWarpProbe", nullptr, SbWarpProbe, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sbWarpPoll", nullptr, SbWarpPoll, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sbWarpReset", nullptr, SbWarpReset, nullptr, nullptr, nullptr, napi_default, nullptr},
     };

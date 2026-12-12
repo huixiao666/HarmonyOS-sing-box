@@ -21,6 +21,8 @@ export interface SubItem {
   config: string;
   /** 自动更新间隔，最小 1h */
   interval: string;
+  /** nodes keeps the app template; full explicitly preserves the whole JSON. */
+  mode?: string;
 }
 
 export interface SubUsage {
@@ -158,7 +160,22 @@ export function loadSubscriptions(filesDir: string): SubItem[] {
       // 但 config 是直接拼 filesDir 的文件名，不规范化会写到子目录甚至沙箱外
       const rawTag: string = field(it, 'tag').length > 0 ? field(it, 'tag') : name;
       const rawCfg: string = field(it, 'config').length > 0 ? field(it, 'config') : name + '.json';
+      let mode: string = field(it, 'mode') === 'full' ? 'full' : 'nodes';
+      if (!field(it, 'mode')) {
+        // Migrate already-saved full profiles, not arbitrary subscriptions with DNS/routes.
+        try {
+          const existing: Record<string, Object> = JSON.parse(fs.readTextSync(filesDir + '/' + sanitizeConfigFile(rawCfg))) as Record<string, Object>;
+          const endpoints: Record<string, Object>[] = (existing['endpoints'] as Record<string, Object>[]) ?? [];
+          if (Array.isArray(endpoints) && endpoints.some((endpoint: Record<string, Object>) => endpoint['type'] === 'tailscale')) { mode = 'full'; }
+          else {
+            const source: string = fs.readTextSync(filesDir + '/' + PROVIDER_DIR + '/' + sanitizeTag(rawTag) + '.nodes.json');
+            const original: string = completeSubscriptionConfig(source);
+            if (original && completeSubscriptionConfig(JSON.stringify(existing), true) === original) { mode = 'full'; }
+          }
+        } catch (_) {}
+      }
       out.push({
+        mode: mode,
         name: name,
         url: field(it, 'url'),
         tag: sanitizeTag(rawTag),
@@ -1024,4 +1041,33 @@ export function buildStaticSubscriptionConfig(templateText: string, nodes: Recor
     }
   }
   return JSON.stringify(clean, null, 2);
+}
+/** 完整配置必须整份保留；提取节点会丢失 endpoints、DNS 和引用它们的路由。 */
+export function completeSubscriptionConfig(content: string, explicit: boolean = false): string {
+  if (!content.trim().startsWith('{')) { return ''; }
+  const config: Record<string, Object> = JSON.parse(content) as Record<string, Object>;
+  const complete: boolean = config['endpoints'] !== undefined || config['inbounds'] !== undefined ||
+    config['route'] !== undefined || config['dns'] !== undefined;
+  if (!explicit && !complete) { return ''; }
+  if (config['endpoints'] !== undefined && !Array.isArray(config['endpoints'])) { throw new Error('endpoints 必须是数组'); }
+  if (config['outbounds'] !== undefined && !Array.isArray(config['outbounds'])) { throw new Error('outbounds 必须是数组'); }
+  const endpoints: Object[] = (config['endpoints'] as Object[]) ?? [];
+  const outbounds: Object[] = (config['outbounds'] as Object[]) ?? [];
+  if (endpoints.length + outbounds.length === 0) { throw new Error('完整配置没有端点或出站'); }
+  return JSON.stringify(config, null, 2);
+}
+
+/** One renderer for add/update/rebuild. Validate before replacing saved sources. */
+export function renderSubscriptionConfig(template: string, directory: string, item: SubItem, content: string, official: boolean): string {
+  if (item.mode === 'full') {
+    const text: string = completeSubscriptionConfig(content, true);
+    if (!text) { throw new Error('完整配置订阅需要包含端点或出站的 sing-box JSON；内容已变为节点订阅，请明确切换订阅模式'); }
+    return text;
+  }
+  if (official) {
+    const nodes = parseNodeLinks(content);
+    if (nodes.length === 0) { throw new Error('官方内核只支持可解析的节点订阅；完整 sing-box JSON 请选择完整配置模式'); }
+    return buildStaticSubscriptionConfig(template, nodes);
+  }
+  return buildSubscriptionConfig(template, directory, item);
 }

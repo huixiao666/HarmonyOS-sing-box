@@ -1,0 +1,36 @@
+// No extra test dependency: use DevEco's compiler and Node's assertions/test runner.
+const fs = require('node:fs');
+const vm = require('node:vm');
+const path = require('node:path');
+const ts = require(process.env.ARKTS_TYPESCRIPT || '/Applications/DevEco-Studio.app/Contents/tools/arktsdoc/node_modules/typescript');
+const root = path.resolve(__dirname, '../harmony/Demo/entry/src/main/ets');
+function compiled(source, globals = {}, moduleName) {
+ const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+ // Only complete modules enter the coverage denominator. Extracted ArkUI methods
+ // are behavior tests, not evidence of coverage for the whole component.
+ let filename = 'extracted-controller.cjs';
+ if (moduleName && process.env.TAILSCALE_COVERAGE_DIR) {
+  filename = path.resolve(process.env.TAILSCALE_COVERAGE_DIR, moduleName + '.generated.cjs');
+  fs.mkdirSync(path.dirname(filename), { recursive: true });
+  fs.writeFileSync(filename, code);
+ }
+ const exports = {};
+ vm.runInNewContext(code, { exports, require: () => ({}), ...globals }, { filename });
+ return exports;
+}
+function common(file, fileIo) {
+ return compiled(fs.readFileSync(path.join(root, 'common', file + '.ets'), 'utf8'), { require: name => {
+  if (name === '@kit.CoreFileKit') return { fileIo };
+  if (name === '@kit.ArkTS') return { util: {}, buffer: {} };
+  if (name === '@kit.NetworkKit') return { http: {} };
+  if (name === '@kit.LocalizationKit') return {};
+  throw Error('Unexpected import ' + name);
+ } }, file);
+}
+function fileIo() {
+ return { OpenMode: { CREATE: 1, READ_WRITE: 2, TRUNC: 4 }, accessSync: fs.existsSync, statSync: fs.statSync,
+  readTextSync: p => fs.readFileSync(p, 'utf8'), listFileSync: fs.readdirSync, copyFileSync: fs.copyFileSync,
+  mkdirSync: fs.mkdirSync, rmdirSync: fs.rmdirSync, unlinkSync: fs.unlinkSync, renameSync: fs.renameSync,
+  openSync: p => ({ fd: fs.openSync(p, 'w') }), closeSync: f => fs.closeSync(f.fd), writeSync: fs.writeSync };
+}
+module.exports = { compiled, common, fileIo };

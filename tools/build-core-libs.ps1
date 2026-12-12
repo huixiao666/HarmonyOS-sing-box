@@ -4,7 +4,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [string]$OutName = 'libsbbridge.a',
-    [string]$Tags = 'with_gvisor,with_quic,with_utls,with_clash_api,with_wireguard,with_dhcp,with_acme',
+    [string]$Tags = 'with_gvisor,with_quic,with_utls,with_clash_api,with_tailscale,with_wireguard,with_dhcp,with_acme',
     [string]$Root = '',
     [switch]$NoCopy
 )
@@ -40,10 +40,15 @@ $env:GOPATH = $goPath
 $env:GOPROXY = 'https://goproxy.cn,https://goproxy.io,direct'
 $env:GOSUMDB = 'off'
 
+& (Join-Path $Root 'tools\patch-sing-tun.ps1') -Root $Root
+
+Copy-Item -Path (Join-Path $Root 'tools/ohosbridge/*') -Destination (Join-Path $srcDir 'ohosbridge') -Recurse -Force
+
 Write-Host "==> build $Version  tags=$Tags" -ForegroundColor Cyan
 Push-Location $srcDir
 try {
-    & $go build -buildmode=c-archive -tags $Tags `
+    $runtimeOverlay = & (Join-Path $Root 'tools/go-runtime-overlay.ps1') -Go $go -Source $srcDir -Root $Root
+    & $go build "-overlay=$runtimeOverlay" -buildmode=c-archive -tags $Tags `
         -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=$Version' -checklinkname=0" `
         -o $out ./ohosbridge
     if ($LASTEXITCODE -ne 0) { throw 'go build failed' }

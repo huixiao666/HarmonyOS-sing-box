@@ -121,6 +121,7 @@ export function isVpnDesired(filesDir: string): boolean {
 
 /** 界面在后台时标记一下，扩展据此把 1s/3s 的统计刷新降频，减少后台耗电与被系统清理的概率 */
 export function setUiBackground(filesDir: string, background: boolean): void {
+  AppStorage.setOrCreate('appUiForeground', !background);
   const path: string = filesDir + '/' + UI_BG_FILE;
   try {
     if (background) {

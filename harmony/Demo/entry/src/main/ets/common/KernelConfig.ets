@@ -12,6 +12,36 @@ const KERNEL_LOG_NAME: string = 'kernel.log';
 const LOG_LEVEL_NAME: string = 'log-level.json';
 const LOG_LEVELS: string[] = ['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'panic'];
 
+/** Keep the app's Clash controller separate from the user's API and inbound listeners. */
+export function vpnClashController(text: string): string {
+  const config: Record<string, Object> = JSON.parse(text) as Record<string, Object>;
+  const occupied: number[] = [];
+  const sections: string[] = ['services', 'inbounds'];
+  for (let i = 0; i < sections.length; i++) {
+    const entries: Object[] = (config[sections[i]] as Object[]) ?? [];
+    for (let k = 0; k < entries.length; k++) {
+      const entry: Record<string, Object> = entries[k] as Record<string, Object>;
+      const value: Object = entry['listen_port'];
+      if (typeof value === 'number') { occupied.push(value as number); }
+    }
+  }
+  for (let port = 9090; port <= 10090; port++) {
+    if (occupied.indexOf(port) < 0) { return '127.0.0.1:' + port; }
+  }
+  throw new Error('没有可用的本机统计端口');
+}
+
+export function vpnClashApiBase(filesDir: string): string {
+  try {
+    const config: Record<string, Object> = JSON.parse(fs.readTextSync(filesDir + '/' + VPN_ACTIVE_NAME)) as Record<string, Object>;
+    const exp: Record<string, Object> = config['experimental'] as Record<string, Object>;
+    const api: Record<string, Object> = exp['clash_api'] as Record<string, Object>;
+    const controller: string = api['external_controller'] as string;
+    if (/^127\.0\.0\.1:[0-9]+$/.test(controller)) { return 'http://' + controller; }
+  } catch (e) { /* No derived VPN config yet. */ }
+  return 'http://127.0.0.1:9090';
+}
+
 interface LogOptions {
   level?: string;
   timestamp?: boolean;
@@ -281,6 +311,22 @@ export function prepareKernelConfig(filesDir: string, mgr: resourceManager.Resou
   return withKernelLog(fs.readTextSync(configPath), filesDir);
 }
 
+/** 本机代理模式沿用完整配置，只关闭需要系统 VPN/TUN 的入站。原始订阅不修改。 */
+export function proxyOnlyConfig(text: string): string {
+  const config: Record<string, Object> = JSON.parse(text) as Record<string, Object>;
+  const inbounds: Record<string, Object>[] = (config['inbounds'] as Record<string, Object>[]) ?? [];
+  config['inbounds'] = inbounds.filter((inbound: Record<string, Object>) => inbound['type'] !== 'tun');
+  if ((config['inbounds'] as Object[]).length === 0) {
+    const fallback: Record<string, Object> = JSON.parse('{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":7890}') as Record<string, Object>;
+    config['inbounds'] = [fallback];
+  }
+  const exp: Record<string, Object> = (config['experimental'] as Record<string, Object>) ?? {};
+  const api: Record<string, Object> = (exp['clash_api'] as Record<string, Object>) ?? {};
+  api['external_controller'] = vpnClashController(JSON.stringify(config));
+  exp['clash_api'] = api; config['experimental'] = exp;
+  return JSON.stringify(config);
+}
+
 /**
  * 生成 VPN 扩展用的配置：以「当前激活的配置」为底，把入站换成 tun（file_descriptor 由扩展填）。
  *
@@ -369,8 +415,7 @@ export function buildVpnConfigFromActive(filesDir: string, mgr: resourceManager.
   //    PlatformInterface.AutoDetectInterfaceControl（我们用 OH_NetConn_BindSocket
   //    把 socket 绑到 VPN 建立前抓到的物理网卡）。关掉的话内核自己的出站连接会再次
   //    进入 tun，形成「节点IP → direct → 又 inbound」的自环，协程和内存会疯长，
-  //    节点也永远连不通（测速无延迟）。鸿蒙禁止 netlink，网络监视器已被
-  //    route.DisableNetworkMonitor 关掉，开这个开关不会去订阅 netlink。
+  //    节点也永远连不通（测速无延迟）。网络监视器使用 OHOS NetManager，避免 netlink。
   // 2) type=local 的 DNS 换成 UDP
   //    local 走系统 getaddrinfo，而 VPN 起来后系统 DNS 指向 VpnConfig.dnsAddresses，
   //    查询必然进 tun；这类由 libc 创建的 socket 不受平台绑定控制，会一直超时。
@@ -419,7 +464,7 @@ export function buildVpnConfigFromActive(filesDir: string, mgr: resourceManager.
   //    外部导入的配置经常没有 experimental.clash_api，缺了它界面就全是「—」。
   const expObj: Record<string, Object> = (baseObj['experimental'] as Record<string, Object>) ?? {};
   const apiObj: Record<string, Object> = (expObj['clash_api'] as Record<string, Object>) ?? {};
-  apiObj['external_controller'] = '127.0.0.1:9090';
+  apiObj['external_controller'] = vpnClashController(JSON.stringify(baseObj));
   expObj['clash_api'] = apiObj;
   const cacheObj: Record<string, Object> = (expObj['cache_file'] as Record<string, Object>) ?? {};
   cacheObj['enabled'] = true;
@@ -535,7 +580,6 @@ export interface KernelApi {
   sbTunnels(): string;
   sbMemTop(): string;
   /** WARP 匿名注册（异步）：返回 "" 表示已启动 */
-  sbWarpGenerate(): string;
   sbWarpGenerateMasque(): string;
   /** 轮询 WARP 状态，JSON */
   sbWarpPoll(): string;

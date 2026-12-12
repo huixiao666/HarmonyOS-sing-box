@@ -57,10 +57,10 @@ foreach ($h in $Hap) {
 }
 $Hap = $expanded | Select-Object -Unique
 
-# 默认敏感串：占位示例，真实值请用 -ExtraSecrets 传入，不要写回仓库
+# 全零 UUID 是上方配置校验要求的示例值，不能同时作为敏感串拦截。
+# 真实敏感值通过 -ExtraSecrets 传入，不写回仓库。
 $DefaultSecrets = @(
     'example-airport.invalid',   # 机场域名（占位）
-    '00000000-0000-0000',        # 节点 UUID 前缀（占位）
     'SN00000000000000',          # 设备序列号（占位）
     'deadbeefdeadbeef'           # 订阅 token 前缀（占位）
 )

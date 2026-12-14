@@ -1,6 +1,8 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { resourceManager } from '@kit.LocalizationKit';
+// 迁移时必须留在 filesDir 根目录的主进程状态文件
+import { VPN_DESIRED_FILE, UI_BG_FILE } from './VpnState';
 
 const RULES_DIR_NAME: string = 'abc';
 const CONFIG_NAME: string = 'config.json';
@@ -20,7 +22,8 @@ interface LogOptions {
 }
 
 interface ConfigShape {
-  log?: LogOptions;
+  // sing-box 的 Log 是 *LogOptions，JSON 里 "log": null 是合法写法
+  log?: LogOptions | null;
 }
 
 function exists(path: string): boolean {
@@ -92,6 +95,31 @@ function fillPlaceholders(text: string, filesDir: string): string {
   return text.split('__RULES_DIR__').join(rulesDir).split('__FILES_DIR__').join(filesDir);
 }
 
+/** 逐字节比较磁盘上的规则集与随包内容（大小已相等才调用） */
+function ruleContentEquals(dest: string, raw: Uint8Array): boolean {
+  try {
+    const rf = fs.openSync(dest, fs.OpenMode.READ_ONLY);
+    try {
+      const buf: ArrayBuffer = new ArrayBuffer(raw.byteLength);
+      const read: number = fs.readSync(rf.fd, buf, { offset: 0, length: raw.byteLength });
+      if (read !== raw.byteLength) {
+        return false;
+      }
+      const existing: Uint8Array = new Uint8Array(buf, 0, read);
+      for (let i = 0; i < raw.byteLength; i++) {
+        if (existing[i] !== raw[i]) {
+          return false;
+        }
+      }
+      return true;
+    } finally {
+      fs.closeSync(rf);
+    }
+  } catch (e) {
+    return false;
+  }
+}
+
 function syncRules(mgr: resourceManager.ResourceManager, filesDir: string): void {
   const rulesDir: string = filesDir + '/' + RULES_DIR_NAME;
   ensureDir(rulesDir);
@@ -103,21 +131,28 @@ function syncRules(mgr: resourceManager.ResourceManager, filesDir: string): void
   }
   for (let i = 0; i < ruleNames.length; i++) {
     const name: string = ruleNames[i];
-    const dest: string = rulesDir + '/' + name;
-    const raw: Uint8Array = mgr.getRawFileContentSync(RULES_DIR_NAME + '/' + name);
-    // 旧实现「不存在才写」：应用升级后随包规则内容更新不会刷新，
-    // 首次写失败留下截断文件后还会被 exists() 永久当成有效。
-    // 这里按字节数比对，不同就原子覆盖。
-    let refresh: boolean = true;
+    // 单条规则集失败只跳过该条：旧实现一条失败就抛出，整轮同步中断，
+    // 内核启动时缺规则集会直接报配置错误
     try {
-      if (fs.statSync(dest).size === raw.byteLength) {
-        refresh = false;
+      const dest: string = rulesDir + '/' + name;
+      const raw: Uint8Array = mgr.getRawFileContentSync(RULES_DIR_NAME + '/' + name);
+      // 旧实现「不存在才写」：应用升级后随包规则内容更新不会刷新，
+      // 首次写失败留下截断文件后还会被 exists() 永久当成有效。
+      // 旧旧实现按字节数比对：同长度的规则更新（.srs 二进制改动很常见）不会刷新。
+      // 这里大小相同再逐字节比较，不同才原子覆盖。
+      let same: boolean = false;
+      try {
+        if (fs.statSync(dest).size === raw.byteLength) {
+          same = ruleContentEquals(dest, raw);
+        }
+      } catch (e) {
+        same = false;
+      }
+      if (!same) {
+        writeBytesAtomic(dest, raw);
       }
     } catch (e) {
-      refresh = true;
-    }
-    if (refresh) {
-      writeBytesAtomic(dest, raw);
+      // 单条失败：下次启动再重试，不阻塞其他规则与内核启动
     }
   }
 }
@@ -153,12 +188,49 @@ export function setKernelLogLevel(filesDir: string, level: string): void {
 export function withKernelLog(text: string, filesDir: string): string {
   try {
     const obj: ConfigShape = JSON.parse(text) as ConfigShape;
-    const logOpt: LogOptions = obj.log !== undefined ? obj.log : {};
+    // "log": null 是 sing-box 的合法写法（Log 是 *LogOptions）。
+    // 旧实现只判 undefined → 拿到 null 后给 logOpt.level 赋值抛 TypeError，
+    // 被 catch 吞掉返回原始文本 → kernel.log 输出/disabled 设置全部失效。
+    const rawLog: LogOptions | null | undefined = obj.log;
+    const logOpt: LogOptions = rawLog === undefined || rawLog === null ? {} : rawLog;
     logOpt.level = getKernelLogLevel(filesDir);
     logOpt.output = filesDir + '/' + KERNEL_LOG_NAME;
     // 外部导入的配置常带 "disabled": true；界面日志页与排障都依赖 kernel.log，统一打开
     logOpt.disabled = false;
     obj.log = logOpt;
+    return JSON.stringify(obj, null, 2);
+  } catch (e) {
+    return text;
+  }
+}
+
+/**
+ * 本地内核模式的运行时规范化：
+ *  - clash_api.external_controller 固定 127.0.0.1:9090（界面固定按这个地址采集数据）
+ *  - 清空 clash_api.secret：界面/扩展发请求不带 Authorization，留着会让所有本地 API 返回 401，
+ *    连健康探针都会被判成「内核无响应」→ 触发自愈循环
+ *  - cache_file 指向内核目录（导入配置里常是 Windows 绝对路径，手机上必然打不开）
+ * 之前这些只在 VPN 路径（buildVpnConfigFromActive）里做，本地回退内核跑的是原始配置。
+ */
+function normalizeLocalConfig(text: string, filesDir: string): string {
+  try {
+    const obj: Record<string, Object> = JSON.parse(text) as Record<string, Object>;
+    const expRaw: Object | undefined = obj['experimental'];
+    const expObj: Record<string, Object> = (expRaw !== undefined && expRaw !== null)
+      ? expRaw as Record<string, Object> : {};
+    const apiRaw: Object | undefined = expObj['clash_api'];
+    const apiObj: Record<string, Object> = (apiRaw !== undefined && apiRaw !== null)
+      ? apiRaw as Record<string, Object> : {};
+    apiObj['external_controller'] = '127.0.0.1:9090';
+    apiObj['secret'] = '';
+    expObj['clash_api'] = apiObj;
+    const cacheRaw: Object | undefined = expObj['cache_file'];
+    const cacheObj: Record<string, Object> = (cacheRaw !== undefined && cacheRaw !== null)
+      ? cacheRaw as Record<string, Object> : {};
+    cacheObj['enabled'] = true;
+    cacheObj['path'] = filesDir + '/cache.db';
+    expObj['cache_file'] = cacheObj;
+    obj['experimental'] = expObj;
     return JSON.stringify(obj, null, 2);
   } catch (e) {
     return text;
@@ -216,8 +288,50 @@ export function trimRuntimeLog(path: string, maxBytes: number, keepBytes: number
   }
 }
 
-/** cache.db 是 bbolt，删条目不会缩文件；超过阈值时在「内核未运行」阶段直接删掉重建 */
-export function trimCacheFile(path: string, maxBytes: number): void {
+/** 单个日志文件的裁剪阈值：超过 max 就只保留尾部 keep 字节 */
+export interface LogLimit {
+  name: string;
+  max: number;
+  keep: number;
+}
+
+/**
+ * 各日志的长度上限集中在这里，免得再出现「某个文件一直涨、没人裁」。
+ * 单位字节。取舍依据：
+ * - kernel.log 是日志页正在看的内容，留 4 MB 够翻很久，界面每 500ms 读一次也不至于卡；
+ * - kernel.prev.log 只是上一次会话的尾巴，2 MB 足够定位「上一轮为什么挂」；
+ * - vpn-test.log 是扩展自己的取证日志，1 MB 远够用；
+ * - warp-trace.log 是 MASQUE 每步一条的追踪，一次排查就能写十几万行，压到 512 KB。
+ */
+export const LOG_LIMITS: LogLimit[] = [
+  { name: 'kernel.log', max: 4 * 1024 * 1024, keep: 512 * 1024 },
+  { name: 'kernel.prev.log', max: 2 * 1024 * 1024, keep: 256 * 1024 },
+  { name: 'go-stderr.log', max: 1024 * 1024, keep: 128 * 1024 },
+  { name: 'vpn-test.log', max: 1024 * 1024, keep: 256 * 1024 },
+  { name: 'vpn-test.log.1', max: 1024 * 1024, keep: 256 * 1024 },
+  { name: 'warp-trace.log', max: 512 * 1024, keep: 128 * 1024 }
+];
+
+/**
+ * 按表裁剪一个目录下的日志。
+ * running=true 时只裁 warp-trace.log：它是 Go 侧 trace() 每次 OpenFile/Close 追加的，
+ * 没有长期持有的 fd，运行期裁剪不会出现「写进已删除 inode」的问题；
+ * 其余文件（kernel.log / go-stderr.log）内核长期持有 fd，运行中一律不碰。
+ */
+export function trimLogsByTable(dir: string, running: boolean = false): void {
+  if (dir.length === 0) {
+    return;
+  }
+  for (let i = 0; i < LOG_LIMITS.length; i++) {
+    const it: LogLimit = LOG_LIMITS[i];
+    if (running && it.name !== 'warp-trace.log') {
+      continue;
+    }
+    trimRuntimeLog(dir + '/' + it.name, it.max, it.keep, false);
+  }
+}
+
+/** cache.db 是 bbolt，删条目不会缩文件；超过阈值时在「内核未运行」阶段直接删掉重建 */export function trimCacheFile(path: string, maxBytes: number): void {
   try {
     if (fs.statSync(path).size > maxBytes) {
       fs.unlinkSync(path);
@@ -278,7 +392,11 @@ export function prepareKernelConfig(filesDir: string, mgr: resourceManager.Resou
   const textVpn: string = util.TextDecoder.create('utf-8').decodeToString(rawVpn);
   writeText(vpnPath, fillPlaceholders(textVpn, filesDir));
 
-  return withKernelLog(fs.readTextSync(configPath), filesDir);
+  // 本地内核也做同样的运行时规范化（clash_api 固定 9090、清 secret、cache_file 路径）：
+  // 之前只有 VPN 派生路径做了，本地回退 + 导入配置时界面/自愈用的 9090 接口全部失效。
+  let text: string = fs.readTextSync(configPath);
+  text = normalizeLocalConfig(text, filesDir);
+  return withKernelLog(text, filesDir);
 }
 
 /**
@@ -420,6 +538,9 @@ export function buildVpnConfigFromActive(filesDir: string, mgr: resourceManager.
   const expObj: Record<string, Object> = (baseObj['experimental'] as Record<string, Object>) ?? {};
   const apiObj: Record<string, Object> = (expObj['clash_api'] as Record<string, Object>) ?? {};
   apiObj['external_controller'] = '127.0.0.1:9090';
+  // 外部导入的配置可能带 clash_api.secret：界面与扩展的本地 API 请求都不带 Authorization，
+  // 留着它会让 /connections、/proxies 等全部 401 —— 健康探针把 401 当无响应 → 反复自愈重启。
+  apiObj['secret'] = '';
   expObj['clash_api'] = apiObj;
   const cacheObj: Record<string, Object> = (expObj['cache_file'] as Record<string, Object>) ?? {};
   cacheObj['enabled'] = true;
@@ -467,53 +588,62 @@ export function kernelDir(filesDir: string, name: string): string {
 export function migrateLegacyLayout(filesDir: string): void {
   const target: string = kernelDir(filesDir, KERNEL_REF1ND);
   const marker: string = target + '/.migrated';
-  if (exists(marker)) {
-    return;
-  }
-  // 旧逻辑已搬过 config.json 但可能半途失败：只补搬内核资产，
-  // 不要动 vpn-desired / ui-bg / recovery 这些属于主进程根目录的文件。
-  if (exists(target + '/' + CONFIG_NAME)) {
-    const assets: string[] = ['providers', RULES_DIR_NAME, 'cache.db', KERNEL_LOG_NAME];
-    for (let i = 0; i < assets.length; i++) {
-      const src: string = filesDir + '/' + assets[i];
-      const dest: string = target + '/' + assets[i];
-      if (exists(src) && !exists(dest)) {
-        try {
-          fs.renameSync(src, dest);
-        } catch (e) {
-          // 单个失败，下次启动再试
-        }
-      }
-    }
-    writeText(marker, 'ok');
-    return;
-  }
+  // 注意：不能因为 .migrated 存在就整个跳过。旧版「快速分支」只搬 4 个内核资产就写下了
+  // .migrated，subscriptions.json / ui-settings.json / 自定义配置仍留在根目录，UI 看不到。
+  // 现在每次启动都扫一遍根目录（幂等：目标已存在的跳过），把残余文件补搬过来。
   let names: string[] = [];
   try {
     names = fs.listFileSync(filesDir);
   } catch (e) {
     names = [];
   }
+  let failed: boolean = false;
   for (let i = 0; i < names.length; i++) {
     const n: string = names[i];
     if (n === KERNEL_FILE || n === KERNEL_REF1ND || n === KERNEL_OFFICIAL) {
       continue;
     }
+    // 原子写的临时文件（xxx.json.tmp 等）：迁移时扩展/看门狗可能正在写它们，
+    // 搬走会让写入方 rename(tmp→path) ENOENT → 预算/日志写入失败。留给写入方自己收尾。
+    if (n.endsWith('.tmp')) {
+      continue;
+    }
+    // 主进程根目录状态文件不参与迁移：vpn-desired / ui-bg / recovery / ui-crash
+    // 的读侧始终按 filesDir 根解析，搬进内核目录会导致「VPN 期望状态丢失、崩溃环保护失效」。
+    // 自愈链路的状态文件（预算 / watchdog.log / vpn-selfheal.log）同样固定在根目录，
+    // 界面、扩展、看门狗三方都按根目录读写，不能被迁移走。
+    if (n === VPN_DESIRED_FILE || n === UI_BG_FILE || n === 'recovery.json' || n === 'ui-crash.log' ||
+      n === 'watchdog.log' || n === 'vpn-selfheal.log' ||
+      n === 'restart-budget-ui.json' || n === 'restart-budget-ext.json' || n === 'restart-budget-watchdog.json') {
+      continue;
+    }
+    const src: string = filesDir + '/' + n;
+    const dest: string = target + '/' + n;
+    // 目标已存在（旧逻辑可能已搬过一部分）：不覆盖、不重复搬。
+    // 旧实现只搬 4 个「内核资产」就写 .migrated，导致 subscriptions.json / 自定义配置 /
+    // ui-settings.json 等永久留在根目录、UI（只读内核目录）再也看不到。
+    // 现在统一遍历所有非白名单文件，逐个「目标不存在才搬」。
+    if (exists(dest)) {
+      continue;
+    }
     try {
-      fs.renameSync(filesDir + '/' + n, target + '/' + n);
+      fs.renameSync(src, dest);
       if (n === VPN_ACTIVE_NAME) {
         // 旧文件里的规则集路径指向迁移前的目录，删掉让启动时重新派生
         try {
-          fs.unlinkSync(target + '/' + n);
+          fs.unlinkSync(dest);
         } catch (e) {
           // 忽略
         }
       }
     } catch (e) {
-      // 单个失败跳过
+      // 单个失败：保留标记不写，下次启动再试（旧实现照样写 ok，失败就永久丢了）
+      failed = true;
     }
   }
-  writeText(marker, 'ok');
+  if (!failed) {
+    writeText(marker, 'ok');
+  }
 }
 
 /** 两套内核模块共用的 API 形状（libentry.so 与 libkernel_official.so 完全一致） */

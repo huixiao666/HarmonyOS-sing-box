@@ -21,6 +21,19 @@ export interface SubItem {
   config: string;
   /** 自动更新间隔，最小 1h */
   interval: string;
+  /**
+   * 最近一次下载订阅时从响应头 subscription-userinfo 解析到的用量快照。
+   * 订阅配置用的是 type=local provider（reF1nd 的 ProviderLocal 不实现
+   * ProviderSubscriptionInfo，/providers/proxies 里没有 subscriptionInfo），
+   * 所以流量/到期只能靠下载响应头这份本地数据来展示。
+   */
+  usedUpload?: number;
+  usedDownload?: number;
+  usedTotal?: number;
+  usedExpire?: number;
+  usageAt?: number;
+  /** 最近一次成功下载订阅内容的时间（自动更新依据 interval 判断是否到期） */
+  updatedAt?: number;
 }
 
 export interface SubUsage {
@@ -28,6 +41,11 @@ export interface SubUsage {
   download: number;
   total: number;
   expire: number;
+}
+
+export interface DownloadResult {
+  content: string;
+  usage: SubUsage | null;
 }
 
 const SUBS_FILE: string = 'subscriptions.json';
@@ -38,6 +56,11 @@ const MIN_INTERVAL: string = '1h';
 function field(obj: Record<string, Object>, key: string): string {
   const v: Object | undefined = obj[key];
   return v === undefined || v === null ? '' : v.toString();
+}
+
+function numField(obj: Record<string, Object>, key: string): number {
+  const n: number = Number(field(obj, key));
+  return Number.isNaN(n) ? 0 : n;
 }
 
 function exists(path: string): boolean {
@@ -107,8 +130,22 @@ function sanitizeConfigFile(raw: string): string {
   return out;
 }
 
-function asRecords(arr: Object[]): Record<string, Object>[] {
-  const out: Record<string, Object>[] = [];
+/**
+ * 运行时状态文件名（与 Index.isReservedConfigName 同一套）：订阅的 config 不能用它们。
+ * listConfigs 会过滤这些文件，但旧账本里的 config 可能已经存成了保留名。
+ */
+const RESERVED_CONFIG_BASES: string[] = ['traffic', 'vpn-config', 'kernel-config', 'dashboard',
+  'subscriptions', 'vpn-active', 'ui-settings', 'proxies', 'vpn-state', 'delay-req', 'delay-res',
+  'warp-masque-identity', 'log-level', 'providers', 'action-req', 'action-res', 'recovery',
+  'vpn-desired', 'restart-budget-ui', 'restart-budget-ext', 'restart-budget-watchdog',
+  'kernel', 'clash-config', 'vpn-restarts'];
+
+function isReservedConfigBase(fileName: string): boolean {
+  const base: string = fileName.endsWith('.json') ? fileName.substring(0, fileName.length - 5) : fileName;
+  return RESERVED_CONFIG_BASES.indexOf(base) >= 0;
+}
+
+function asRecords(arr: Object[]): Record<string, Object>[] {  const out: Record<string, Object>[] = [];
   for (let i = 0; i < arr.length; i++) {
     out.push(arr[i] as Record<string, Object>);
   }
@@ -148,6 +185,7 @@ export function loadSubscriptions(filesDir: string): SubItem[] {
     const root: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
     const items: Object[] = (root['items'] as Object[]) ?? [];
     const out: SubItem[] = [];
+    let renamedCfg: boolean = false;
     for (let i = 0; i < items.length; i++) {
       const it: Record<string, Object> = items[i] as Record<string, Object>;
       const name: string = field(it, 'name');
@@ -158,13 +196,49 @@ export function loadSubscriptions(filesDir: string): SubItem[] {
       // 但 config 是直接拼 filesDir 的文件名，不规范化会写到子目录甚至沙箱外
       const rawTag: string = field(it, 'tag').length > 0 ? field(it, 'tag') : name;
       const rawCfg: string = field(it, 'config').length > 0 ? field(it, 'config') : name + '.json';
+      let cfg: string = sanitizeConfigFile(rawCfg);
+      // 修复前的版本可能把保留名存进 config（如订阅名 subscriptions → subscriptions.json）：
+      // 再进订阅页 rebuild 时 writeTo(item.config) 会把账本/状态文件覆盖 → 改成安全名并写回。
+      if (isReservedConfigBase(cfg)) {
+        let alt: string = 'sub-' + cfg;
+        let seq: number = 2;
+        let clash: boolean = true;
+        while (clash) {
+          clash = false;
+          for (let j = 0; j < out.length; j++) {
+            if (out[j].config === alt) {
+              clash = true;
+              break;
+            }
+          }
+          if (clash) {
+            alt = 'sub-' + seq + '-' + cfg;
+            seq++;
+          }
+        }
+        cfg = alt;
+        renamedCfg = true;
+      }
       out.push({
         name: name,
         url: field(it, 'url'),
         tag: sanitizeTag(rawTag),
-        config: sanitizeConfigFile(rawCfg),
-        interval: field(it, 'interval').length > 0 ? field(it, 'interval') : '24h'
+        config: cfg,
+        interval: field(it, 'interval').length > 0 ? field(it, 'interval') : '24h',
+        usedUpload: numField(it, 'usedUpload'),
+        usedDownload: numField(it, 'usedDownload'),
+        usedTotal: numField(it, 'usedTotal'),
+        usedExpire: numField(it, 'usedExpire'),
+        usageAt: numField(it, 'usageAt'),
+        updatedAt: numField(it, 'updatedAt')
       });
+    }
+    if (renamedCfg) {
+      try {
+        saveSubscriptions(filesDir, out);
+      } catch (e2) {
+        // 写回失败：本次仍用安全名，避免覆盖状态文件
+      }
     }
     return out;
   } catch (e) {
@@ -453,21 +527,15 @@ export async function refreshProvider(base: string, tag: string): Promise<void> 
   }
 }
 
-/** 订阅流量/到期：Clash 兼容接口 /providers/proxies 里带 subscriptionInfo */
-export async function fetchSubscriptionUsage(base: string, tag: string): Promise<SubUsage | null> {
-  const client = http.createHttp();
+/**
+ * 从 /providers/proxies 的原始响应文本里解析某个订阅的用量。
+ * 抽出来是为了两处复用：
+ *   - 本地内核模式：主进程直接请求 9090 拿到文本后解析（fetchSubscriptionUsage）；
+ *   - VPN 模式：主进程连不上 9090，读扩展落盘的 providers.json 解析。
+ */
+export function parseSubscriptionUsage(raw: string, tag: string): SubUsage | null {
   try {
-    const resp = await client.request(base + '/providers/proxies', {
-      method: http.RequestMethod.GET,
-      connectTimeout: 5000,
-      readTimeout: 5000,
-      // 与下载订阅同理：不声明 STRING 时二进制响应会变成 ArrayBuffer
-      expectDataType: http.HttpDataType.STRING
-    });
-    if (resp.responseCode !== 200) {
-      return null;
-    }
-    const root: Record<string, Object> = JSON.parse(resp.result.toString()) as Record<string, Object>;
+    const root: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
     // 接口实际返回的顶层键是 proxies（与 /proxies 一致）；
     // 旧实现只读 providers，map 恒为空，订阅流量/到期永远显示不出来且不报错。
     let map: Record<string, Object> = {};
@@ -500,6 +568,26 @@ export async function fetchSubscriptionUsage(base: string, tag: string): Promise
       total: num('total', 'Total'),
       expire: num('expire', 'Expire')
     };
+  } catch (e) {
+    return null;
+  }
+}
+
+/** 订阅流量/到期：Clash 兼容接口 /providers/proxies 里带 subscriptionInfo */
+export async function fetchSubscriptionUsage(base: string, tag: string): Promise<SubUsage | null> {
+  const client = http.createHttp();
+  try {
+    const resp = await client.request(base + '/providers/proxies', {
+      method: http.RequestMethod.GET,
+      connectTimeout: 5000,
+      readTimeout: 5000,
+      // 与下载订阅同理：不声明 STRING 时二进制响应会变成 ArrayBuffer
+      expectDataType: http.HttpDataType.STRING
+    });
+    if (resp.responseCode !== 200) {
+      return null;
+    }
+    return parseSubscriptionUsage(resp.result.toString(), tag);
   } catch (e) {
     return null;
   } finally {
@@ -543,8 +631,67 @@ export function sanitizeTag(name: string): string {
   return out;
 }
 
+/**
+ * 解析订阅响应头 subscription-userinfo（Clash 生态通用）：
+ *   upload=123; download=456; total=1024; expire=1700000000
+ * 值是字节数 / Unix 秒。字段缺失或没有该头时返回 null。
+ */
+export function parseSubscriptionUserinfo(raw: string): SubUsage | null {
+  if (raw.length === 0) {
+    return null;
+  }
+  let upload: number = 0;
+  let download: number = 0;
+  let total: number = 0;
+  let expire: number = 0;
+  let seen: boolean = false;
+  const parts: string[] = raw.split(';');
+  for (let i = 0; i < parts.length; i++) {
+    const p: string = parts[i].trim();
+    const eq: number = p.indexOf('=');
+    if (eq <= 0) {
+      continue;
+    }
+    const key: string = p.substring(0, eq).trim().toLowerCase();
+    const val: number = Number(p.substring(eq + 1).trim());
+    if (Number.isNaN(val)) {
+      continue;
+    }
+    if (key === 'upload') {
+      upload = val;
+      seen = true;
+    } else if (key === 'download') {
+      download = val;
+      seen = true;
+    } else if (key === 'total') {
+      total = val;
+      seen = true;
+    } else if (key === 'expire') {
+      expire = val;
+      seen = true;
+    }
+  }
+  return seen ? { upload: upload, download: download, total: total, expire: expire } : null;
+}
+
+/** 从响应头里找 subscription-userinfo（大小写不敏感） */
+function usageFromResponseHeader(header: Object): SubUsage | null {
+  try {
+    const hdr: Record<string, Object> = header as Record<string, Object>;
+    const keys: string[] = Object.keys(hdr);
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i].toLowerCase() === 'subscription-userinfo') {
+        return parseSubscriptionUserinfo(hdr[keys[i]].toString());
+      }
+    }
+  } catch (e) {
+    // 头字段缺失/不可读：没有用量信息也不影响订阅使用
+  }
+  return null;
+}
+
 /** 用 App 自己的网络下载订阅原文；UA 跟内核一致，机场会据此返回 sing-box 格式 */
-export async function downloadSubscription(url: string): Promise<string> {
+export async function downloadSubscription(url: string): Promise<DownloadResult> {
   const client = http.createHttp();
   try {
     const resp = await client.request(url, {
@@ -565,7 +712,17 @@ export async function downloadSubscription(url: string): Promise<string> {
     if (text.length > 8 * 1024 * 1024) {
       throw new Error('订阅内容过大（超过 8 MB）');
     }
-    return text;
+    // 机场/WAF/限流可能返回 HTTP 200 的 HTML（登录页/错误页）：直接写入 provider 会让
+    // 内核 local provider 解析失败（下次启动内核直接起不来），界面却显示「已更新」。
+    // 明显是网页就报错，保留旧 provider 文件不动。
+    const head: string = text.trimStart().substring(0, 200).toLowerCase();
+    if (head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('<head') ||
+      head.startsWith('<body') || head.startsWith('<!--')) {
+      throw new Error('订阅返回的是网页（可能被劫持或需要登录），已保留旧节点');
+    }
+    // 订阅用量/到期：当前配置用的是 local provider，/providers/proxies 里不会有
+    // subscriptionInfo，只能在下订阅时顺手记下响应头里的 subscription-userinfo。
+    return { content: text, usage: usageFromResponseHeader(resp.header) };
   } finally {
     client.destroy();
   }
@@ -682,6 +839,17 @@ function splitHostPort(hostPort: string, fallbackPort: number): string[] {
       }
     }
   } else {
+    // 裸 IPv6（未加方括号）：例如 2606:4700::1 —— 整串都是地址，端口用默认值。
+    // 旧实现直接 lastIndexOf(':')，把末组当端口、host 截成 "2606:4700:"（虽然注释声称兼容）。
+    let colons: number = 0;
+    for (let i = 0; i < hostPort.length; i++) {
+      if (hostPort.charAt(i) === ':') {
+        colons++;
+      }
+    }
+    if (colons >= 2) {
+      return [hostPort, fallbackPort.toString()];
+    }
     const colon: number = hostPort.lastIndexOf(':');
     if (colon > 0) {
       host = hostPort.substring(0, colon);
@@ -698,10 +866,24 @@ function queryMap(query: string): Map<string, string> {
   const params: Map<string, string> = new Map<string, string>();
   const parts: string[] = query.split('&');
   for (let i = 0; i < parts.length; i++) {
-    const kv: string[] = parts[i].split('=');
-    if (kv.length === 2) {
-      params.set(kv[0], decodeURIComponent(kv[1]));
+    const part: string = parts[i];
+    if (part.length === 0) {
+      continue;
     }
+    // 只按第一个 '=' 切：值里带 '=' 很常见（base64 的 pbk 末尾、path=/ws?ed=2048）。
+    // 旧实现 parts[i].split('=') 得到 3 段就整条丢弃 → pbk/path 丢失，节点必连不通。
+    const eq: number = part.indexOf('=');
+    const key: string = eq < 0 ? part : part.substring(0, eq);
+    if (key.length === 0) {
+      continue;
+    }
+    let val: string = eq < 0 ? '' : part.substring(eq + 1);
+    try {
+      val = decodeURIComponent(val);
+    } catch (e) {
+      // 非法百分号编码：保留原值，不因一个参数拖垮整个链接
+    }
+    params.set(key, val);
   }
   return params;
 }
@@ -740,6 +922,12 @@ function parseVlessLink(line: string, n: number): Record<string, Object> | null 
   o['server_port'] = port;
   o['uuid'] = uuid;
 
+  // VLESS flow（如 xtls-rprx-vision）：Reality+Vision 节点必需。旧实现丢弃 flow → 握手/协议校验失败。
+  const flow: string = params.get('flow') ?? '';
+  if (flow === 'xtls-rprx-vision') {
+    o['flow'] = flow;
+  }
+
   const security: string = params.get('security') ?? '';
   if (security === 'tls' || security === 'reality') {
     const tls: Record<string, Object> = {};
@@ -747,6 +935,21 @@ function parseVlessLink(line: string, n: number): Record<string, Object> | null 
     const sni: string = params.get('sni') ?? params.get('host') ?? '';
     if (sni.length > 0) {
       tls['server_name'] = sni;
+    }
+    // 自签证书节点：insecure / allowInsecure / skip-cert-verify → tls.insecure。
+    // 旧实现从不读这些参数，自签节点报 x509 错误连不上。
+    // 三个参数可能同时存在且某个是空串（如 insecure=&allowInsecure=1）：?? 只在 nullish 时回退，
+    // 空串会短路 → 取第一个非空值
+    let insecureRaw: string = params.get('insecure') ?? '';
+    if (insecureRaw.length === 0) {
+      insecureRaw = params.get('allowInsecure') ?? '';
+    }
+    if (insecureRaw.length === 0) {
+      insecureRaw = params.get('skip-cert-verify') ?? '';
+    }
+    insecureRaw = insecureRaw.toLowerCase();
+    if (insecureRaw === '1' || insecureRaw === 'true') {
+      tls['insecure'] = true;
     }
     const fp: string = params.get('fp') ?? '';
     if (fp.length > 0) {
@@ -828,7 +1031,16 @@ function parseTrojanLink(line: string, n: number): Record<string, Object> | null
   if (sni.length > 0) {
     tls['server_name'] = sni;
   }
-  const allowInsecure: string = params.get('allowInsecure') ?? params.get('allow_insecure') ?? '';
+  let allowInsecure: string = params.get('allowInsecure') ?? '';
+  if (allowInsecure.length === 0) {
+    allowInsecure = params.get('allow_insecure') ?? '';
+  }
+  if (allowInsecure.length === 0) {
+    allowInsecure = params.get('insecure') ?? '';
+  }
+  if (allowInsecure.length === 0) {
+    allowInsecure = params.get('skip-cert-verify') ?? '';
+  }
   if (allowInsecure === '1' || allowInsecure === 'true') {
     tls['insecure'] = true;
   }
@@ -919,25 +1131,6 @@ function parseShadowsocksLink(line: string, n: number): Record<string, Object> |
 /** 把订阅节点展开成静态配置（官方内核用，不含 providers） */
 export function buildStaticSubscriptionConfig(templateText: string, nodes: Record<string, Object>[]): string {
   const cfg: Record<string, Object> = JSON.parse(templateText) as Record<string, Object>;
-  const tags: string[] = [];
-  const used: string[] = [];
-  for (let i = 0; i < nodes.length; i++) {
-    // 订阅里同名节点极常见（多协议都叫 HK-01）：tag 重复会让 sing-box
-    // 在配置校验阶段直接报 duplicate outbound tag，整份订阅都起不来
-    let tag: string = nodes[i]['tag'].toString();
-    if (tag.length === 0) {
-      tag = '节点' + (i + 1);
-    }
-    let candidate: string = tag;
-    let suffix: number = 2;
-    while (used.indexOf(candidate) >= 0) {
-      candidate = tag + ' #' + suffix;
-      suffix++;
-    }
-    used.push(candidate);
-    nodes[i]['tag'] = candidate;
-    tags.push(candidate);
-  }
   const rewritten: Record<string, Object>[] = [];
   const src: Record<string, Object>[] = (cfg['outbounds'] as Record<string, Object>[]) ?? [];
   // 自动测速组：优先 urltest，其次名字带「自动」的组；模板里都没有就自己建一个。
@@ -963,6 +1156,38 @@ export function buildStaticSubscriptionConfig(templateText: string, nodes: Recor
   if (autoTag.length === 0) {
     autoTag = '🟢 自动-测速';
     autoCreated = true;
+  }
+  // 模板里会保留下来的 outbound tag（组 / DIRECT / block / 自动测速组）要先占位：
+  // 订阅节点若恰好同名（比如 "DIRECT"、"GLOBAL" 或某个组名），只做节点之间的去重会让它
+  // 与模板里的 tag 撞车 → duplicate outbound tag → 整份配置启动失败。
+  const used: string[] = [];
+  for (let i = 0; i < src.length; i++) {
+    const tp: string = (src[i]['type'] ?? '').toString();
+    const tg: string = (src[i]['tag'] ?? '').toString();
+    if ((tp === 'selector' || tp === 'urltest' || tp === 'direct' || tp === 'block') && tg.length > 0) {
+      used.push(tg);
+    }
+  }
+  if (used.indexOf(autoTag) < 0) {
+    used.push(autoTag);
+  }
+  const tags: string[] = [];
+  for (let i = 0; i < nodes.length; i++) {
+    // 订阅里同名节点极常见（多协议都叫 HK-01）：tag 重复会让 sing-box
+    // 在配置校验阶段直接报 duplicate outbound tag，整份订阅都起不来
+    let tag: string = nodes[i]['tag'].toString();
+    if (tag.length === 0) {
+      tag = '节点' + (i + 1);
+    }
+    let candidate: string = tag;
+    let suffix: number = 2;
+    while (used.indexOf(candidate) >= 0) {
+      candidate = tag + ' #' + suffix;
+      suffix++;
+    }
+    used.push(candidate);
+    nodes[i]['tag'] = candidate;
+    tags.push(candidate);
   }
   for (let i = 0; i < src.length; i++) {
     const o: Record<string, Object> = src[i];

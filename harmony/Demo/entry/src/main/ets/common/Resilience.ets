@@ -1,0 +1,230 @@
+import { fileIo as fs } from '@kit.CoreFileKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+
+/**
+ * 后台自愈 / 保活 的公共基础设施。
+ *
+ * 背景（1.0.31 之前的实际缺陷）：
+ *   1. 只有界面进程（Index.ets）轮询 vpn-state.json 心跳来发现 VPN 扩展死掉。
+ *      界面进程一旦被系统回收，就再没有任何人看护扩展 —— vpn-desired.json 还是 true，
+ *      但隧道已经没了，表现为「一直显示已连接、其实全断」且永不自愈。
+ *   2. 扩展进程里内核（Go）挂死时 sbState() 仍返回 running，healthCheck() 看不出来。
+ *   3. 重连预算散落在两个进程里各写一份，窗口/上限不一致，难以统一压制崩溃环。
+ *
+ * 设计要点：
+ *   - 预算按「来源」拆成独立文件（ui / ext / watchdog），彻底避免三个进程并发写同一文件
+ *     造成 lost update（最后写入者覆盖），否则预算会被算少、限制形同虚设。
+ *   - 所有写入都返回是否成功；自愈路径使用 strict 模式 —— 写盘失败时视为「不允许重连」，
+ *     宁可放弃一次自愈，也不能因为写不进去而让预算永远不增长（那会变成无限重启）。
+ */
+
+const DOMAIN: number = 0x0001;
+const TAG: string = 'Resilience';
+
+export const WATCHDOG_LOG_FILE: string = 'watchdog.log';
+export const SELF_HEAL_LOG_FILE: string = 'vpn-selfheal.log';
+export const WATCHDOG_WORK_ID: number = 4101;
+
+/** 默认窗口与上限：10 分钟内最多 5 次自动重连 */
+export const DEFAULT_BUDGET_WINDOW_MS: number = 10 * 60 * 1000;
+export const DEFAULT_BUDGET_MAX: number = 5;
+
+/** 看门狗延迟任务的循环间隔：系统对循环任务要求至少 2 小时，这里取 2 小时 */
+export const WATCHDOG_CYCLE_MS: number = 2 * 60 * 60 * 1000;
+
+/** 每个来源一个独立文件，避免跨进程并发覆盖 */
+function budgetFile(source: string): string {
+  return 'restart-budget-' + source + '.json';
+}
+
+function exists(path: string): boolean {
+  try {
+    return fs.accessSync(path);
+  } catch (e) {
+    return false;
+  }
+}
+
+/** 原子写；返回是否真正落盘（调用方据此决定要不要放行重连） */
+function writeAtomic(path: string, text: string): boolean {
+  try {
+    const tmp: string = path + '.tmp';
+    const f = fs.openSync(tmp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+    try {
+      fs.writeSync(f.fd, text);
+    } finally {
+      fs.closeSync(f);
+    }
+    try {
+      fs.renameSync(tmp, path);
+    } catch (e) {
+      try {
+        fs.unlinkSync(path);
+      } catch (e2) {
+        // 目标不存在
+      }
+      fs.renameSync(tmp, path);
+    }
+    return true;
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'write budget failed: %{public}s', JSON.stringify(e));
+    return false;
+  }
+}
+
+function readList(path: string): number[] {
+  if (!exists(path)) {
+    return [];
+  }
+  try {
+    const raw: string = fs.readTextSync(path);
+    if (raw.length === 0) {
+      return [];
+    }
+    const arr: Object[] = JSON.parse(raw) as Object[];
+    if (!Array.isArray(arr)) {
+      return [];
+    }
+    const list: number[] = [];
+    for (let i = 0; i < arr.length; i++) {
+      const n: number = Number(arr[i]);
+      if (Number.isFinite(n) && n > 0) {
+        list.push(n);
+      }
+    }
+    return list;
+  } catch (e) {
+    return [];
+  }
+}
+
+function writeList(path: string, list: number[]): boolean {
+  return writeAtomic(path, '[' + list.join(',') + ']');
+}
+
+function windowed(list: number[], now: number, windowMs: number): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const age: number = now - list[i];
+    if (age < windowMs && age >= 0) {
+      out.push(list[i]);
+    }
+  }
+  return out;
+}
+
+/**
+ * 判断还能不能再自动重连一次；返回 true 时已经把这次计入预算。
+ * source: 'ui' | 'ext' | 'watchdog'
+ * strict: true 时「写盘失败」返回 false（自愈路径必须用严格模式，否则预算永不增长 → 无限重启）
+ */
+export function consumeRestartBudget(dir: string, source: string,
+  windowMs: number = DEFAULT_BUDGET_WINDOW_MS, max: number = DEFAULT_BUDGET_MAX,
+  strict: boolean = false): boolean {
+  if (dir.length === 0) {
+    return true;
+  }
+  const path: string = dir + '/' + budgetFile(source);
+  const now: number = Date.now();
+  const recent: number[] = windowed(readList(path), now, windowMs);
+  if (recent.length >= max) {
+    // 只回写窗口内的记录，顺手把过期项清掉，避免文件无限增长
+    writeList(path, recent);
+    return false;
+  }
+  recent.push(now);
+  const ok: boolean = writeList(path, recent);
+  if (!ok && strict) {
+    // 严格模式：记不下来就不放行，否则计数丢失会让限制彻底失效
+    return false;
+  }
+  return true;
+}
+
+/** 只查询不消耗 */
+export function restartBudgetLeft(dir: string, source: string,
+  windowMs: number = DEFAULT_BUDGET_WINDOW_MS, max: number = DEFAULT_BUDGET_MAX): number {
+  if (dir.length === 0) {
+    return max;
+  }
+  const recent: number[] = windowed(readList(dir + '/' + budgetFile(source)), Date.now(), windowMs);
+  const left: number = max - recent.length;
+  return left > 0 ? left : 0;
+}
+
+/** 稳定运行足够久之后清空预算，避免偶发抖动长期累积到上限 */
+export function resetRestartBudget(dir: string, source: string): void {
+  if (dir.length === 0) {
+    return;
+  }
+  writeList(dir + '/' + budgetFile(source), []);
+}
+
+/** 用户主动开关 VPN / 恢复出厂时清空所有来源的预算 */
+export function clearAllRestartBudget(dir: string): void {
+  if (dir.length === 0) {
+    return;
+  }
+  const sources: string[] = ['ui', 'ext', 'watchdog'];
+  for (let i = 0; i < sources.length; i++) {
+    try {
+      fs.unlinkSync(dir + '/' + budgetFile(sources[i]));
+    } catch (e) {
+      // 不存在
+    }
+  }
+}
+
+/** 追加一行带时间戳的日志（带 256 KB 上限，超了就截掉前半，避免日志无限增长） */
+export function appendResilienceLog(dir: string, file: string, text: string): void {
+  if (dir.length === 0) {
+    return;
+  }
+  const path: string = dir + '/' + file;
+  try {
+    try {
+      if (fs.statSync(path).size > 256 * 1024) {
+        const raw: string = fs.readTextSync(path);
+        const half: string = raw.substring(Math.floor(raw.length / 2));
+        const nl: number = half.indexOf('\n');
+        const keep: string = nl >= 0 ? half.substring(nl + 1) : half;
+        const tmp: string = path + '.tmp';
+        const w = fs.openSync(tmp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+        try {
+          fs.writeSync(w.fd, keep);
+        } finally {
+          fs.closeSync(w);
+        }
+        try {
+          fs.unlinkSync(path);
+        } catch (e) {
+          // 忽略
+        }
+        fs.renameSync(tmp, path);
+      }
+    } catch (e) {
+      // 文件不存在
+    }
+    const line: string = '[' + new Date().toISOString() + '] ' + text + '\n';
+    const f = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.APPEND);
+    try {
+      fs.writeSync(f.fd, line);
+    } finally {
+      fs.closeSync(f);
+    }
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'append log failed: %{public}s', JSON.stringify(e));
+  }
+}
+
+/** 看门狗日志（单独文件，方便排障时只看自愈链路） */
+export function watchdogLog(dir: string, text: string): void {
+  appendResilienceLog(dir, WATCHDOG_LOG_FILE, text);
+  hilog.info(DOMAIN, TAG, '%{public}s', text);
+}
+
+/** 扩展自愈日志 */
+export function selfHealLog(dir: string, text: string): void {
+  appendResilienceLog(dir, SELF_HEAL_LOG_FILE, text);
+  hilog.info(DOMAIN, TAG, '%{public}s', text);
+}

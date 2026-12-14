@@ -55,6 +55,15 @@
         type: "vpn",
         exported: true,
         label: "$string:EntryAbility_label"
+      },
+      {
+        // 后台看门狗：界面进程被回收后仍能定时检查隧道并在必要时重新拉起 VPN 扩展。
+        // workScheduler 的循环任务由系统统一调度（间隔 ≥ 2 小时），不常驻、不额外耗电。
+        name: "WatchdogExtension",
+        srcEntry: "./ets/watchdog/WatchdogExtension.ets",
+        type: "workScheduler",
+        exported: false,
+        label: "$string:EntryAbility_label"
       }
     ]
   }

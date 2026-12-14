@@ -27,6 +27,10 @@ export interface VpnStateInfo {
   kernel: number;
   restarts: number;
   msg: string;
+  /** 扩展进程自增的会话号：界面据此区分「同一个扩展的新会话」与「新拉起的扩展」 */
+  session?: number;
+  /** 扩展侧自愈次数（内核挂死/退出被扩展自己拉回来的次数），单调递增，界面按增量展示 */
+  selfHeals?: number;
 }
 
 function exists(path: string): boolean {
@@ -60,14 +64,16 @@ export function writeTextAtomic(path: string, text: string): void {
 }
 
 export function writeVpnState(dir: string, phase: string, kernel: number, restarts: number,
-  since: number, msg: string): void {
+  since: number, msg: string, session: number = 0, selfHeals: number = 0): void {
   const info: VpnStateInfo = {
     ts: Date.now(),
     since: since,
     phase: phase,
     kernel: kernel,
     restarts: restarts,
-    msg: msg
+    msg: msg,
+    session: session,
+    selfHeals: selfHeals
   };
   // 心跳每 2 秒写一次，但仍走原子写：
   // 「TRUNC 后 WRITE」之间存在文件长度为 0 的窗口，界面恰好落在窗口里就会读到空文件。
@@ -93,7 +99,9 @@ export function readVpnState(dir: string): VpnStateInfo | null {
       phase: phase,
       kernel: obj['kernel'] === undefined ? 0 : Number(obj['kernel']),
       restarts: obj['restarts'] === undefined ? 0 : Number(obj['restarts']),
-      msg: obj['msg'] === undefined ? '' : obj['msg'].toString()
+      msg: obj['msg'] === undefined ? '' : obj['msg'].toString(),
+      session: obj['session'] === undefined ? 0 : Number(obj['session']),
+      selfHeals: obj['selfHeals'] === undefined ? 0 : Number(obj['selfHeals'])
     };
     return info;
   } catch (e) {
@@ -104,7 +112,10 @@ export function readVpnState(dir: string): VpnStateInfo | null {
 /** 用户期望的 VPN 开关状态：进程被杀后也要能自动恢复 */
 export function writeVpnDesired(filesDir: string, on: boolean): void {
   try {
-    writeTextAtomic(filesDir + '/' + VPN_DESIRED_FILE, on ? '{"on":true}' : '{"on":false}');
+    // 带上写入时间：看门狗据此判断「用户是不是刚刚才开 VPN」，
+    // 避免它刚注册就被系统立即调度时，把还没写出第一份心跳的新扩展误判成已死而重复拉起。
+    writeTextAtomic(filesDir + '/' + VPN_DESIRED_FILE,
+      on ? '{"on":true,"ts":' + Date.now() + '}' : '{"on":false}');
   } catch (e) {
     // 记不住也不影响本次运行
   }
@@ -116,6 +127,22 @@ export function isVpnDesired(filesDir: string): boolean {
     return raw.indexOf('true') >= 0;
   } catch (e) {
     return false;
+  }
+}
+
+/** 读取「用户最后一次把 VPN 置为开」的时间（毫秒）；旧格式/读不到返回 0 */
+export function vpnDesiredAt(filesDir: string): number {
+  try {
+    const raw: string = fs.readTextSync(filesDir + '/' + VPN_DESIRED_FILE);
+    const obj: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+    const ts: Object | undefined = obj['ts'];
+    if (ts === undefined || ts === null) {
+      return 0;
+    }
+    const n: number = Number(ts);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch (e) {
+    return 0;
   }
 }
 
@@ -135,19 +162,10 @@ export function setUiBackground(filesDir: string, background: boolean): void {
 }
 
 export function isUiBackground(filesDir: string): boolean {
-  const path: string = filesDir + '/' + UI_BG_FILE;
-  if (!exists(path)) {
-    return false;
-  }
-  try {
-    const ts: number = Number(fs.readTextSync(path));
-    // 界面进程被系统回收时来不及 onBackground 反向清理，标记会永久残留；
-    // 超过 30 分钟视为过期，避免扩展一直按“后台”降频。
-    if (ts > 0 && Date.now() - ts > 30 * 60 * 1000) {
-      return false;
-    }
-  } catch (e) {
-    // 读不出时间戳就保持旧行为（按后台处理）
-  }
-  return true;
+  // 标记由 onBackground 写入、onForeground 删除；界面存活时每 5 分钟续一次。
+  // 界面进程被系统回收时来不及删标记 —— 这种场景恰恰应该继续按「后台」降频，
+  // 否则扩展会误以为用户在前台，恢复 1 秒一次的统计请求白白耗电。
+  // 旧实现带了 2 小时 TTL：界面进程被杀、没人续写后 TTL 到期自动失效 → 后台降频整个没了。
+  // 用户重新打开 App 时 onForeground 会清标记，不需要 TTL 兜底。
+  return exists(filesDir + '/' + UI_BG_FILE);
 }

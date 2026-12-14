@@ -115,7 +115,11 @@ std::string TakeString(char* p)
 napi_value MakeString(napi_env env, const std::string& text)
 {
     napi_value result = nullptr;
-    napi_create_string_utf8(env, text.c_str(), NAPI_AUTO_LENGTH, &result);
+    // 显式传长度：Go 返回的错误串里若含内嵌 NUL/非法 UTF-8，NAPI_AUTO_LENGTH 会失败；
+    // 创建失败时回退空串，绝不能把 nullptr 当成 JS 字符串返回（会让调用方崩溃）。
+    if (napi_create_string_utf8(env, text.c_str(), text.size(), &result) != napi_ok || result == nullptr) {
+        napi_create_string_utf8(env, "", 0, &result);
+    }
     return result;
 }
 
@@ -133,7 +137,9 @@ napi_value SbStart(napi_env env, napi_callback_info info)
         return MakeString(env, "invalid config");
     }
     std::string config(len + 1, '\0');
-    napi_get_value_string_utf8(env, argv[0], &config[0], len + 1, &len);
+    if (napi_get_value_string_utf8(env, argv[0], &config[0], len + 1, &len) != napi_ok) {
+        return MakeString(env, "invalid config");
+    }
     config.resize(len);
 
     std::string err = TakeString(SBStart(const_cast<char*>(config.c_str())));
@@ -210,6 +216,9 @@ napi_value SbProbeTun(napi_env env, napi_callback_info info)
     }
     int32_t fd = -1;
     napi_get_value_int32(env, argv[0], &fd);
+    if (fd < 0) {
+        return MakeString(env, "invalid fd");
+    }
 
     std::string out;
     char buf[256];

@@ -4,6 +4,8 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { isVpnDesired, setUiBackground } from '../common/VpnState';
+import { watchdogLog, clearAllRestartBudget } from '../common/Resilience';
+import { registerWatchdog, unregisterWatchdog } from '../common/WatchdogWork';
 
 const DOMAIN: number = 0x0000;
 const TAG: string = 'DemoAbility';
@@ -19,8 +21,21 @@ const LIGHT_NAV_BG: string = '#FFFFFF';
 const DARK_CONTENT: string = '#FFFFFF';
 const LIGHT_CONTENT: string = '#1A1A1C';
 
-/** 长时任务在数据流量很低时会被系统取消，8 分钟主动续一次，赶在 10 分钟超时之前 */
-const KEEPALIVE_RENEW_MS: number = 8 * 60 * 1000;
+/**
+ * 长时任务续期周期。
+ * dataTransfer 型长时任务在「数据传输速率低」时会被系统取消（SYSTEM_CANCEL_DATA_TRANSFER_LOW_SPEED），
+ * 系统侧的判定窗口是 10 分钟。旧实现每 8 分钟做一次 stop+start，中间存在一个「无长时任务」的空窗，
+ * 恰好被系统判定时就白续期了。现在改成：
+ *   - 每 5 分钟用 updateBackgroundRunning 原地续期（不销毁任务，没有空窗）；
+ *   - 续期失败才退回 stop+start；
+ *   - 被系统取消时立刻重申请（见 registerCancelListener）。
+ */
+const KEEPALIVE_RENEW_MS: number = 5 * 60 * 1000;
+/** 被系统取消后的重试间隔与次数：太频繁会被系统判为滥用 */
+const KEEPALIVE_RETRY_DELAY_MS: number = 15000;
+const KEEPALIVE_RETRY_MAX: number = 3;
+/** 长时任务类型：字符串形式的重载才能拿回 continuousTaskId（用于原地续期） */
+const BG_MODES: string[] = ['dataTransfer'];
 
 export default class EntryAbility extends UIAbility {
   private windowStage: window.WindowStage | null = null;
@@ -33,8 +48,14 @@ export default class EntryAbility extends UIAbility {
   private retryTimer: number = -1;
   private cancelRetries: number = 0;
   private renewTimer: number = -1;
+  /** 切后台后的延迟复查定时器：用于兜住「刚点启动就切后台」时 desired 尚未写入的窗口 */
+  private bgCheckTimer: number = -1;
   /** errorManager.on 返回的 observerId；不 off 会在能力重建时重复注册、重复记崩溃日志 */
   private errorObserverId: number = -1;
+  /** 当前长时任务的 continuousTaskId：优先用它做原地续期 */
+  private continuousTaskId: number = -1;
+  /** 看门狗是否已注册：避免每次前后台切换都重复 startWork */
+  private watchdogRegistered: boolean = false;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onCreate');
@@ -47,6 +68,9 @@ export default class EntryAbility extends UIAbility {
     }
     this.installCrashGuard(launchParam);
     this.registerCancelListener();
+    // 用户期望 VPN 开着就顺手把看门狗挂上：即使界面进程之后被回收，
+    // 系统仍会定时唤醒看门狗检查隧道（详见 WatchdogExtension.ets）
+    this.syncWatchdog();
   }
 
   onDestroy(): void {
@@ -55,6 +79,10 @@ export default class EntryAbility extends UIAbility {
     if (this.retryTimer >= 0) {
       clearTimeout(this.retryTimer);
       this.retryTimer = -1;
+    }
+    if (this.bgCheckTimer >= 0) {
+      clearTimeout(this.bgCheckTimer);
+      this.bgCheckTimer = -1;
     }
     try {
       backgroundTaskManager.off('continuousTaskCancel');
@@ -73,11 +101,19 @@ export default class EntryAbility extends UIAbility {
     }
     this.stopRenewTimer();
     this.stopKeepAlive();
+    // 注意：这里不注销看门狗。onDestroy 只代表界面 ability 销毁（例如被系统回收），
+    // 此时隧道可能还活着，看门狗必须继续值班；用户主动关 VPN 时才由页面注销。
+    // ui-bg 标记也不要清：界面进程被回收时，扩展恰恰应该继续按「后台」降频；
+    // 若清成 false，扩展会恢复 1s 一次的统计请求白白耗电（用户重开 App 时 onForeground 会清）。
     try {
-      setUiBackground(this.context.filesDir, false);
+      if (isVpnDesired(this.context.filesDir)) {
+        setUiBackground(this.context.filesDir, true);
+      } else {
+        setUiBackground(this.context.filesDir, false);
+      }
     } catch (err) {
       // PC(2in1) 上状态文件/目录不可用时不能打断 ability 启动
-      hilog.warn(DOMAIN, TAG, 'setUiBackground(false) failed: %{public}s', JSON.stringify(err));
+      hilog.warn(DOMAIN, TAG, 'setUiBackground on destroy failed: %{public}s', JSON.stringify(err));
     }
   }
 
@@ -106,10 +142,44 @@ export default class EntryAbility extends UIAbility {
     this.applySystemBars(newConfig.colorMode);
   }
 
+  /**
+   * 系统内存压力回调。
+   *
+   * 后台场景下最常见的一种「被自杀」是：整机内存紧张，系统先杀大内存应用。
+   * 本应用的大头在 VPN 扩展进程（Go 内核），主进程这边能做的很有限，但至少可以：
+   *   1. 主动放弃可重建的缓存（避免成为被清理的候选）；
+   *   2. 在临界级别把「界面在后台」标记刷一次，让扩展立刻进入低频模式，降低整体占用；
+   *   3. 把内存压力写进日志，便于事后判断「VPN 是被系统杀掉的」还是「自己崩的」。
+   * 注意：不能在这里停 VPN —— 用户要的是隧道持续可用。
+   */
+  onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    hilog.warn(DOMAIN, TAG, 'onMemoryLevel=%{public}d', level);
+    try {
+      watchdogLog(this.context.filesDir, '[ui] memory pressure level=' + level);
+    } catch (e) {
+      // 忽略
+    }
+    if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL) {
+      // 临界：立刻让扩展降频，并确保看门狗在位（内存压力下界面进程最可能被回收）
+      try {
+        if (!this.foreground) {
+          setUiBackground(this.context.filesDir, true);
+        }
+      } catch (e) {
+        // 忽略
+      }
+      this.syncWatchdog();
+    }
+  }
+
   onForeground(): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onForeground');
     this.foreground = true;
     this.cancelRetries = 0;
+    if (this.bgCheckTimer >= 0) {
+      clearTimeout(this.bgCheckTimer);
+      this.bgCheckTimer = -1;
+    }
     try {
       setUiBackground(this.context.filesDir, false);
     } catch (err) {
@@ -142,6 +212,26 @@ export default class EntryAbility extends UIAbility {
     if (isVpnDesired(this.context.filesDir)) {
       this.startKeepAlive();
       this.startRenewTimer();
+      // 进入后台时确保看门狗在位（注册是幂等的；已注册时 syncWatchdog 直接返回）
+      this.syncWatchdog();
+    } else {
+      // 刚点「启动」就切后台的窗口：此时 startVpnExtensionAbility 还没 resolve，
+      // writeVpnDesired(true) 还没落盘，onBackground 这一瞬间读到 desired=false。
+      // 若就此不管，整个后台期间都不会有长时任务。这里延迟复查一次，把漏掉的补上。
+      if (this.bgCheckTimer >= 0) {
+        clearTimeout(this.bgCheckTimer);
+      }
+      this.bgCheckTimer = setTimeout(() => {
+        this.bgCheckTimer = -1;
+        if (this.destroyed || this.foreground) {
+          return;
+        }
+        if (isVpnDesired(this.context.filesDir)) {
+          this.startKeepAlive();
+          this.startRenewTimer();
+          this.syncWatchdog();
+        }
+      }, 3000);
     }
   }
 
@@ -319,6 +409,33 @@ export default class EntryAbility extends UIAbility {
       return;
     }
     try {
+      const agent: WantAgent | null = await this.buildWantAgent();
+      if (agent === null) {
+        return;
+      }
+      if (this.destroyed || this.foreground) {
+        return;
+      }
+      // 用字符串数组形式的重载：它能返回 ContinuousTaskNotification（带 continuousTaskId），
+      // 而 BackgroundMode 枚举那个重载返回 Promise<void>，拿不到 ID 就没法原地续期。
+      const notif: backgroundTaskManager.ContinuousTaskNotification =
+        await backgroundTaskManager.startBackgroundRunning(this.context, BG_MODES, agent);
+      this.keepAliveOn = true;
+      // 启动成功即重置取消重试计数：下一次被系统取消时还能获得完整重试额度
+      this.cancelRetries = 0;
+      // 记下任务 ID：续期时用它做 updateBackgroundRunning，避免 stop+start 的空窗
+      if (notif !== undefined && notif !== null && notif.continuousTaskId !== undefined) {
+        this.continuousTaskId = notif.continuousTaskId;
+      }
+      hilog.info(DOMAIN, TAG, '%{public}s', 'continuous task started (dataTransfer)');
+    } catch (e) {
+      // 失败不影响 VPN：隧道本体在 vpn 扩展进程里，由系统托管
+      hilog.warn(DOMAIN, TAG, 'start continuous task failed: %{public}s', JSON.stringify(e));
+    }
+  }
+
+  private async buildWantAgent(): Promise<WantAgent | null> {
+    try {
       const info: wantAgent.WantAgentInfo = {
         wants: [{
           bundleName: this.context.abilityInfo.bundleName,
@@ -328,15 +445,50 @@ export default class EntryAbility extends UIAbility {
         requestCode: 0,
         wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
       };
-      const agent: WantAgent = await wantAgent.getWantAgent(info);
-      await backgroundTaskManager.startBackgroundRunning(this.context,
-        backgroundTaskManager.BackgroundMode.DATA_TRANSFER, agent);
-      this.keepAliveOn = true;
-      hilog.info(DOMAIN, TAG, '%{public}s', 'continuous task started (dataTransfer)');
+      return await wantAgent.getWantAgent(info);
     } catch (e) {
-      // 失败不影响 VPN：隧道本体在 vpn 扩展进程里，由系统托管
-      hilog.warn(DOMAIN, TAG, 'start continuous task failed: %{public}s', JSON.stringify(e));
+      hilog.warn(DOMAIN, TAG, 'getWantAgent failed: %{public}s', JSON.stringify(e));
+      return null;
     }
+  }
+
+  /**
+   * 原地续期：用 updateBackgroundRunning 刷新长时任务。
+   *
+   * 旧实现是 stopBackgroundRunning + startBackgroundRunning，中间有一段「没有长时任务」的窗口，
+   * 系统正好在窗口里做低速率判定就会把它当成「用户不要了」，续期白做；
+   * 而且频繁 stop/start 会让通知栏闪一下。
+   * updateBackgroundRunning 不销毁任务、不闪通知，是官方推荐的续期方式。
+   * 若 update 失败（系统拒绝等）才退回 stop+start。
+   */
+  private async doRenewKeepAlive(): Promise<void> {
+    if (this.destroyed) {
+      return;
+    }
+    if (this.foreground || !isVpnDesired(this.context.filesDir)) {
+      return;
+    }
+    if (!this.keepAliveOn) {
+      // 上一次被系统取消、且连续重试次数已用尽（maybeRetryKeepAlive 不再重试）：
+      // 续期定时器是最后一道保险，必须在这里把它重新拉起来。
+      // 旧实现每次续期都会无条件 stop→start，所以能自愈；改造成原地续期后不能丢掉这条路径。
+      await this.doStartKeepAlive();
+      return;
+    }
+    // 原地续期要用与创建任务匹配的 updateBackgroundRunning(context, bgModes: string[]) 重载：
+    // 它明确允许更新由 startBackgroundRunning(context, bgModes, wantAgent) 创建的任务。
+    // （ContinuousTaskRequest 那个重载只能更新同重载创建的任务，而且对 dataTransfer 类型直接失败，
+    //   之前的实现混用了两个重载，结果每次 update 都进 catch 回退 stop→start，等于没改。）
+    try {
+      await backgroundTaskManager.updateBackgroundRunning(this.context, BG_MODES);
+      hilog.info(DOMAIN, TAG, '%{public}s', 'continuous task renewed in place');
+      return;
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'update continuous task failed, fallback to restart: %{public}s', JSON.stringify(e));
+    }
+    // 退回「先停后起」：同一个串行队列，顺序必然是 stop → start
+    await this.doStopKeepAlive();
+    await this.doStartKeepAlive();
   }
 
   private async doStopKeepAlive(): Promise<void> {
@@ -346,10 +498,12 @@ export default class EntryAbility extends UIAbility {
     try {
       await backgroundTaskManager.stopBackgroundRunning(this.context);
       this.keepAliveOn = false;
+      this.continuousTaskId = -1;
       hilog.info(DOMAIN, TAG, '%{public}s', 'continuous task stopped');
     } catch (e) {
       // 停止失败也置回 false：否则后续 start 会永远被「已在运行」拦掉
       this.keepAliveOn = false;
+      this.continuousTaskId = -1;
       hilog.warn(DOMAIN, TAG, 'stop continuous task failed: %{public}s', JSON.stringify(e));
     }
   }
@@ -370,38 +524,72 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
-  /** 数据流量低时 dataTransfer 长时任务会被系统取消；每 8 分钟重开一次续命 */
+  /** 数据流量低时 dataTransfer 长时任务会被系统取消；每 5 分钟原地续期一次 */
   private renewKeepAlive(): void {
-    if (this.foreground || !isVpnDesired(this.context.filesDir)) {
+    if (this.foreground) {
       this.stopRenewTimer();
       return;
     }
-    // 顺手刷新“界面在后台”标记的时间戳，避免长期后台时被 30 分钟 TTL 误判为前台
+    if (!isVpnDesired(this.context.filesDir)) {
+      // 后台期间 VPN 被自动停掉了（FAILED 重试耗尽 / 掉线放弃等都会写 desired=false）：
+      // 旧实现只停续期定时器，长时任务与通知会一直挂到用户回前台，这里要一起收掉。
+      this.stopRenewTimer();
+      this.stopKeepAlive();
+      this.syncWatchdog();
+      return;
+    }
+    // 顺手刷新“界面在后台”标记的时间戳，避免长期后台时被 TTL 误判为前台
     try {
       setUiBackground(this.context.filesDir, true);
     } catch (err) {
       // PC(2in1) 上状态文件/目录不可用时不能打断 ability 启动
       hilog.warn(DOMAIN, TAG, 'setUiBackground(true) failed: %{public}s', JSON.stringify(err));
     }
-    // 同一个串行队列，顺序必然是 stop → start
-    this.stopKeepAlive();
-    this.startKeepAlive();
+    // 入队到同一个串行链：与 cancel 回调、前后台切换天然串行
+    this.queueKeepAlive(async (): Promise<void> => {
+      await this.doRenewKeepAlive();
+    });
+    // 顺带同步一次看门狗（用户可能刚在页面里关掉又开）
+    this.syncWatchdog();
   }
 
   private maybeRetryKeepAlive(): void {
     if (this.foreground || !isVpnDesired(this.context.filesDir)) {
       return;
     }
-    if (this.cancelRetries >= 2) {
+    if (this.cancelRetries >= KEEPALIVE_RETRY_MAX) {
       return;
     }
     this.cancelRetries++;
+    if (this.retryTimer >= 0) {
+      clearTimeout(this.retryTimer);
+    }
     this.retryTimer = setTimeout(() => {
       this.retryTimer = -1;
       if (!this.destroyed && !this.foreground && isVpnDesired(this.context.filesDir)) {
         this.startKeepAlive();
       }
-    }, 20000);
+    }, KEEPALIVE_RETRY_DELAY_MS);
+  }
+
+  /**
+   * 让看门狗延迟任务与「用户是否想要 VPN」保持一致。
+   * 注册是幂等的（同 workId 先 stopWork 再 startWork），这里再用标志位挡掉重复调用。
+   */
+  private syncWatchdog(): void {
+    const dir: string = this.context.filesDir;
+    const want: boolean = isVpnDesired(dir);
+    if (want) {
+      if (this.watchdogRegistered) {
+        return;
+      }
+      const bundle: string = this.context.abilityInfo.bundleName;
+      this.watchdogRegistered = registerWatchdog(dir, bundle);
+    } else if (this.watchdogRegistered) {
+      unregisterWatchdog(dir, this.context.abilityInfo.bundleName);
+      this.watchdogRegistered = false;
+      clearAllRestartBudget(dir);
+    }
   }
 
   private applySystemBars(mode?: ConfigurationConstant.ColorMode): void {

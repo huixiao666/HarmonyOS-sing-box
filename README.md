@@ -13,13 +13,13 @@
 - 官方内核不支持订阅的 `providers` 字段，所以在官方模式下添加订阅会自动把节点展开成静态配置；
 - 升级时旧数据会自动迁移到 `files/ref1nd/`。
 
-详见 [docs/WHATS-NEW-1.0.2.md](docs/WHATS-NEW-1.0.2.md)；1.0.3 的后台保活、防崩溃、数据体积、聊天页主题、鸿蒙化改动见 [docs/WHATS-NEW-1.0.3.md](docs/WHATS-NEW-1.0.3.md)；1.0.6 修复了「启动服务被误判为失败」的问题，见 [docs/WHATS-NEW-1.0.6.md](docs/WHATS-NEW-1.0.6.md)。
+详见 [docs/WHATS-NEW-1.0.2.md](docs/WHATS-NEW-1.0.2.md)；1.0.3 的后台保活、防崩溃、数据体积、聊天页主题、鸿蒙化改动见 [docs/WHATS-NEW-1.0.3.md](docs/WHATS-NEW-1.0.3.md)；1.0.6 修复了「启动服务被误判为失败」的问题，见 [docs/WHATS-NEW-1.0.6.md](docs/WHATS-NEW-1.0.6.md)。；**1.0.8（开发版 1.0.31）** 的后台保活 + 崩溃自愈、UI 官方化与真机修复见 [docs/RELEASE-NOTES-1.0.31.md](docs/RELEASE-NOTES-1.0.31.md)。
 
 ## 下载
 
 | 安装包 | 内核 | 订阅 |
 | --- | --- | --- |
-| `HarmonyOS-sing-box-1.0.6-alpha16-dual-unsigned.hap` | 官方 `1.15.0-alpha.16` + [reF1nd](https://github.com/reF1nd/sing-box) `1.15.0-alpha.16-reF1nd.1` 双内核 | ✅（reF1nd 模式支持 providers） |
+| `HarmonyOS-sing-box-1.0.8-beta1-dual-unsigned.hap` | 官方 `1.15.0-beta.1` + [reF1nd](https://github.com/reF1nd/sing-box) `1.15.0-beta.1-reF1nd` 双内核 | ✅（reF1nd 模式支持 providers） |
 
 最新版本：<https://github.com/huixiao666/HarmonyOS-sing-box/releases/latest>
 
@@ -50,7 +50,7 @@
 - 原配置的 DNS、分流规则、规则集原样保留——规则只引用组名，换订阅不用改规则。
 
 > `providers` 是 [reF1nd/sing-box](https://github.com/reF1nd/sing-box) 分支独有的能力（上游 SagerNet 版没有），
-> 本项目内核因此使用该分支：`1.15.0-alpha.16-reF1nd.1`，细节见 `docs/KERNEL.md`。
+> 本项目内核因此使用该分支：`1.15.0-beta.1-reF1nd`，细节见 `docs/KERNEL.md`。
 
 订阅下载单独指定了 DNS（UDP 223.5.5.5 + `ipv4_only`）：系统解析器在纯 IPv4 网络上可能只回
 AAAA，直连 dial 会失败并让内核启动直接 FATAL；provider 的健康检查默认关掉，延迟测试交给
@@ -79,7 +79,7 @@ urltest，冷启动约 2s（开启健康检查时实测要 40s+）。
 - **远程控制**：只保存服务器地址，未接远程协议；
 - **通知**：两个开关只保存偏好，未接系统通知；
 - **特权增强**：没有 ROOT / LSPosed，隐藏设置、接口重命名仅展示；
-- 内核为 sing-box `1.15.0-alpha.16-reF1nd.1`（预发布版），配置字段随上游变化，升级见 `docs/KERNEL.md`；
+- 内核为 sing-box `1.15.0-beta.1-reF1nd`（预发布版），配置字段随上游变化，升级见 `docs/KERNEL.md`；
 - 订阅只在 **reF1nd 内核**下有效（上游没有 `providers`），换成官方内核后配置里要删掉 `providers`。
 
 ## 目录
@@ -108,15 +108,15 @@ docs/                  构建、签名、内核说明
 
    | 预编译内核 | 说明 |
    | --- | --- |
-   | `libsbbridge-alpha16.a` | 官方 `1.15.0-alpha.16` 内核 |
-   | `libsbbridge-alpha16-ref1nd.a` | reF1nd 内核（带订阅 providers） |
+   | `sing-box-1.0.8-core-libs.zip` → `libsbbridge.a` | reF1nd `1.15.0-beta.1-reF1nd` 内核（带订阅 providers），构建为 `libentry.so` |
+   | 同上 → `libsbbridge_official.a` | 官方 `1.15.0-beta.1` 内核，构建为 `libkernel_official.so` |
 
-   把下载的 `.a` 放到 `harmony/Demo/entry/libs/arm64-v8a/libsbbridge.a` 即可直接构建 HAP。
+   把下载的 `.a` 放到 `harmony/Demo/entry/libs/arm64-v8a/` 即可直接构建 HAP。
 
    想自己编（需要 Go 1.26 + OpenHarmony NDK）：
 
    ```powershell
-   powershell -File tools/update-core.ps1 -Version 1.15.0-alpha.16-reF1nd.1 -Repo reF1nd/sing-box -SkipHap
+   powershell -File tools/update-core.ps1 -Version 1.15.0-beta.1-reF1nd -Repo reF1nd/sing-box -SkipHap
    ```
 
 2. 用 DevEco Studio 打开 `harmony/Demo`，配置签名（见下）；
@@ -144,8 +144,8 @@ Release 里的 `singbox-1.0.0-release.hap` 是**发布证书**签名，profile �
 
 ## 内核与补丁
 
-内核 `1.15.0-alpha.16-reF1nd.1`（[reF1nd/sing-box](https://github.com/reF1nd/sing-box)，
-在上游 `1.15.0-alpha.16` 基础上加了订阅源 `providers` 等能力），并打了几个 HarmonyOS 必需的补丁：
+内核 `1.15.0-beta.1-reF1nd`（[reF1nd/sing-box](https://github.com/reF1nd/sing-box)，
+在上游 `1.15.0-beta.1` 基础上加了订阅源 `providers` 等能力），并打了几个 HarmonyOS 必需的补丁：
 
 - `option/tun.go` + `protocol/tun/inbound.go`：把系统 VPN 扩展拿到的 tun fd 传进 sing-tun；
 - `route/network.go`：鸿蒙禁止 netlink，禁用网络监视器（否则日志每秒刷 `netlinkrib: permission denied`）；
@@ -158,9 +158,9 @@ Release 里的 `singbox-1.0.0-release.hap` 是**发布证书**签名，profile �
 
 ```powershell
 # 官方版
-powershell -File tools/update-core.ps1 -Version 1.15.0-alpha.16 -SkipHap
+powershell -File tools/update-core.ps1 -Version 1.15.0-beta.1 -SkipHap
 # reF1nd 版（自动追加 ref1nd 构建标签）
-powershell -File tools/update-core.ps1 -Version 1.15.0-alpha.16-reF1nd.1 -Repo reF1nd/sing-box -SkipHap
+powershell -File tools/update-core.ps1 -Version 1.15.0-beta.1-reF1nd -Repo reF1nd/sing-box -SkipHap
 ```
 
 细节见 `docs/KERNEL.md`。

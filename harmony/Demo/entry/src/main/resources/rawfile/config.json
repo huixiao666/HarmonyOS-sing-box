@@ -1,6 +1,6 @@
 {
   "log": {
-    "level": "trace",
+    "level": "info",
     "timestamp": true
   },
   "dns": {
@@ -11,11 +11,21 @@
         "predefined": {
           "cloudflare-dns.com": [
             "1.1.1.1",
-            "1.0.0.1"
+            "1.0.0.1",
+            "2606:4700:4700::1111",
+            "2606:4700:4700::1001"
+          ],
+          "one.one.one.one": [
+            "1.1.1.1",
+            "1.0.0.1",
+            "2606:4700:4700::1111",
+            "2606:4700:4700::1001"
           ],
           "dns.google": [
             "8.8.8.8",
-            "8.8.4.4"
+            "8.8.4.4",
+            "2001:4860:4860::8888",
+            "2001:4860:4860::8844"
           ],
           "raw.githubusercontent.com": [
             "185.199.108.133",
@@ -38,10 +48,42 @@
       },
       {
         "type": "https",
+        "tag": "cfq-dns",
+        "detour": "📦 sing-box",
+        "domain_resolver": "hosts_fix",
+        "server": "cloudflare-dns.com",
+        "path": "/dns-query"
+      },
+      {
+        "type": "tls",
+        "tag": "cfo-dns",
+        "detour": "📦 sing-box",
+        "domain_resolver": "hosts_fix",
+        "server": "one.one.one.one",
+        "server_port": 853
+      },
+      {
+        "type": "https",
         "tag": "google-dns",
         "detour": "📦 sing-box",
         "domain_resolver": "hosts_fix",
         "server": "dns.google"
+      },
+      {
+        "type": "https",
+        "tag": "google-doh",
+        "detour": "📦 sing-box",
+        "domain_resolver": "hosts_fix",
+        "server": "dns.google",
+        "path": "/dns-query"
+      },
+      {
+        "type": "tls",
+        "tag": "google-dot",
+        "detour": "📦 sing-box",
+        "domain_resolver": "hosts_fix",
+        "server": "dns.google",
+        "server_port": 853
       },
       {
         "type": "fakeip",
@@ -84,8 +126,7 @@
           ".biliimg.com",
           ".acgvideo.com",
           ".deepseek.com",
-          ".deepseek.chat",
-          ".deepseeksvc.com"
+          ".deepseek.chat"
         ],
         "server": "pkpk-dns"
       },
@@ -127,8 +168,28 @@
       },
       {
         "action": "evaluate",
+        "server": "cfq-dns",
+        "tag": "cfq"
+      },
+      {
+        "action": "evaluate",
+        "server": "cfo-dns",
+        "tag": "cfo"
+      },
+      {
+        "action": "evaluate",
         "server": "google-dns",
         "tag": "gg"
+      },
+      {
+        "action": "evaluate",
+        "server": "google-doh",
+        "tag": "ggh"
+      },
+      {
+        "action": "evaluate",
+        "server": "google-dot",
+        "tag": "ggt"
       },
       {
         "match_response": "cf",
@@ -136,7 +197,27 @@
         "race": true
       },
       {
+        "match_response": "cfo",
+        "action": "respond",
+        "race": true
+      },
+      {
+        "match_response": "cfq",
+        "action": "respond",
+        "race": true
+      },
+      {
         "match_response": "gg",
+        "action": "respond",
+        "race": true
+      },
+      {
+        "match_response": "ggh",
+        "action": "respond",
+        "race": true
+      },
+      {
+        "match_response": "ggt",
         "action": "respond",
         "race": true
       },
@@ -148,7 +229,7 @@
         "server": "fakeip"
       }
     ],
-    "final": "google-dns",
+    "final": "cf-dns",
     "strategy": "prefer_ipv4",
     "timeout": "10s",
     "cache_capacity": 8192,
@@ -553,13 +634,6 @@
         "outbound": "DIRECT"
       },
       {
-        "ip_cidr": [
-          "36.156.231.30/32",
-          "116.205.40.114/32"
-        ],
-        "outbound": "DIRECT"
-      },
-      {
         "domain_suffix": [
           ".googlevideo.com",
           ".googleusercontent.com",
@@ -714,7 +788,7 @@
       }
     ],
     "final": "🚦 FINAL",
-    "auto_detect_interface": false,
+    "auto_detect_interface": true,
     "default_domain_resolver": "pkpk-dns",
     "default_http_client": "rule"
   },

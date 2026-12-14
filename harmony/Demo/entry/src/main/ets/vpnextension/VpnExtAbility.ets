@@ -6,12 +6,26 @@ import { hidebug } from '@kit.PerformanceAnalysisKit';
 import { http } from '@kit.NetworkKit';
 import nativeProbe from 'libentry.so';
 import officialProbe from 'libkernel_official.so';
-import { prepareKernelConfig, trimKernelLogs, withKernelLog, VPN_ACTIVE_NAME, getActiveKernel, kernelDir, KERNEL_OFFICIAL, KernelApi, fixLegacyPaths, trimRuntimeLog, trimCacheFile } from '../common/KernelConfig';
+import { prepareKernelConfig, trimKernelLogs, withKernelLog, VPN_ACTIVE_NAME, getActiveKernel, kernelDir, KERNEL_OFFICIAL, KernelApi, fixLegacyPaths, trimRuntimeLog, trimCacheFile, trimLogsByTable } from '../common/KernelConfig';
 import { writeVpnState, writeTextAtomic, isUiBackground,
   VPN_PHASE_STARTING, VPN_PHASE_RUNNING, VPN_PHASE_FAILED, VPN_PHASE_STOPPED } from '../common/VpnState';
+import { consumeRestartBudget, resetRestartBudget, selfHealLog } from '../common/Resilience';
 
 const LOG_NAME: string = 'vpn-test.log';
 const LOG_MAX_BYTES: number = 512 * 1024;
+
+/**
+ * 内核「挂死」判定阈值。
+ * healthCheck 每 2 秒跑一次，通过 Clash API 的 /connections 是否还能返回 200 判断内核是否真的活着：
+ * Go 侧 SBState() 只反映内部状态变量，goroutine 死锁/卡在 tun 读上时它仍然是 running。
+ * 连续 3 次（约 6 秒）请求失败/超时才判定挂死 —— 单次失败可能只是内核正在重启路由或机器卡顿。
+ */
+const KERNEL_PROBE_TIMEOUT_MS: number = 2500;
+const KERNEL_PROBE_MAX_FAIL: number = 3;
+/** 自愈后给内核的稳定期：这段时间内不再自愈，避免抖动时连环重启 */
+const SELF_HEAL_COOLDOWN_MS: number = 45 * 1000;
+/** 原地自愈的上限（10 分钟内），超过就上报 failed 让界面重建整个 VPN 会话 */
+const SELF_HEAL_MAX: number = 3;
 
 export default class VpnExtAbility extends VpnExtensionAbility {
   private connection: vpnExtension.VpnConnection | null = null;
@@ -35,13 +49,68 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private proxiesInFlight: boolean = false;
   private statsSeq: number = 0;
   private proxySeq: number = 0;
+  /** 运行期日志裁剪节拍：每 30 秒看一眼 warp-trace.log（见 trimLogsByTable） */
+  private trimSeq: number = 0;
   private lastLogRotateAt: number = 0;
   /** 上一次写入的状态文件内容：没变化就不重复落盘，省 IO 与闪存写入 */
   private lastTrafficText: string = '';
   private lastProxiesText: string = '';
+  /** 测速下单：主进程写 delay-req.json，这里按序测完逐个回写 delay-res.json */
+  private delayInFlight: boolean = false;
+  private delayLastId: number = 0;
 
   /** 所有周期任务都登记在这里，onDestroy 统一清掉（旧实现直接漏掉了） */
   private timers: number[] = [];
+  /** 退避重连用的 setTimeout 句柄：销毁后必须取消，不能在无主进程里继续拉起连接 */
+  private retryTimers: number[] = [];
+
+  // ---------------- 自愈（内核崩溃/挂死自动原地重启） ----------------
+  /** 内核存活探针连续失败次数 */
+  private probeFail: number = 0;
+  /** 上一次成功探测到内核活着的时间 */
+  private lastProbeOkAt: number = 0;
+  /** 上一次自愈的时间（冷却用） */
+  private lastSelfHealAt: number = 0;
+  /** 本扩展进程内自愈次数（单调递增，写进心跳给界面/看门狗看） */
+  private selfHeals: number = 0;
+  /**
+   * 「当前故障窗口内」的自愈次数，用于判断是否已经反复失败。
+   * 与 selfHeals 分开：稳定运行 2 分钟后清零，这样早上的几次抖动不会让晚上的真实故障无法自愈；
+   * 而 selfHeals 保持单调，界面按增量展示「本次运行累计自愈 N 次」。
+   */
+  private selfHealsInWindow: number = 0;
+  /** 自愈进行中：此时不再接受新的自愈请求 */
+  private selfHealing: boolean = false;
+  /** 最近一次探测失败原因（写进日志与状态，便于定位） */
+  private lastProbeError: string = '';
+  /** 本进程的会话号：每次成功启动内核 +1，写进心跳让外部能区分会话 */
+  private session: number = 0;
+  /** 当前持有的 tun fd：自愈时复用它原地重启内核；-1 表示没有 */
+  private tunFd: number = -1;
+  /** 内核存活探针是否在途 */
+  private probeInFlight: boolean = false;
+  /** 上一次统计请求（/connections）成功的时间：它成功即等于内核活着，可复用为存活证据 */
+  private lastStatsOkAt: number = 0;
+  /** 本轮会话是否已经做过「稳定后清空预算」，避免每秒钟都去写文件 */
+  private budgetResetDone: boolean = false;
+  /** 自愈级别：0 未自愈 / 1 软自愈（重建连接） / 2 硬自愈（重建整个会话）。防止两级之间反复升级 */
+  private healLevel: number = 0;
+  /** 自愈代数：每次升级 +1，用来让旧的兜底定时器失效，避免迟到的回调再触发一次自愈 */
+  private healSeq: number = 0;
+  /** 连接代号：每次 openConnection 递增，用来让旧轮次的异步回调失效 */
+  private connGen: number = 0;
+
+  // ---------------- 界面文件下单（VPN 模式下主进程连不上 127.0.0.1:9090） ----------------
+  /** select/mode 动作队列：主进程写 action-req.json，扩展执行后回写 action-res.json */
+  private actionLastId: number = 0;
+  private actionInFlight: boolean = false;
+  /** /providers/proxies 拉取（订阅流量/到期）：写入 providers.json 供界面解析 */
+  private providersInFlight: boolean = false;
+  private lastProvidersText: string = '';
+  /** GET /configs：把内核当前 Clash 模式写入 clash-config.json 供界面同步 */
+  private configInFlight: boolean = false;
+  /** 启动总超时守护（conn.create / protectProcessNet 卡死时收口） */
+  private startGuardTimer: number = -1;
 
   onCreate(want: Want): void {
     this.destroying = false;
@@ -49,6 +118,13 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.since = Date.now();
     this.lastError = '';
     this.restarts = 0;
+    this.probeFail = 0;
+    this.selfHeals = 0;
+    this.selfHealsInWindow = 0;
+    this.selfHealing = false;
+    this.healLevel = 0;
+    this.healSeq = 0;
+    this.lastSelfHealAt = 0;
     try {
       const ctx: VpnExtensionContext = this.context;
       this.filesPath = ctx.filesDir;
@@ -95,12 +171,12 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       running = 0;
     }
     if (running === 1 && attempt < 10) {
-      setTimeout(() => {
+      this.addRetryTimer(setTimeout(() => {
         if (this.destroying) {
           return;
         }
         this.openConnectionAfterStaleStop(attempt + 1);
-      }, 100);
+      }, 100));
       return;
     }
     this.openConnection(0);
@@ -110,6 +186,12 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.destroying = true;
     this.log('VpnExtAbility onDestroy');
     this.clearTimers();
+    if (this.startGuardTimer >= 0) {
+      clearTimeout(this.startGuardTimer);
+      this.startGuardTimer = -1;
+    }
+    this.selfHealing = false;
+    this.probeInFlight = false;
     this.phase = VPN_PHASE_STOPPED;
     try {
       // 先停内核（它会关闭 tun 相关资源），再销毁 VPN 连接
@@ -127,6 +209,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.writeStateNow();
     const conn: vpnExtension.VpnConnection | null = this.connection;
     this.connection = null;
+    this.tunFd = -1;
     if (conn !== null) {
       conn.destroy().then(() => {
         this.log('vpn destroyed');
@@ -139,6 +222,34 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private openConnection(attempt: number): void {
     if (this.destroying) {
       return;
+    }
+    // 连接代号：每次 openConnection 递增。自愈升级轮次/失败重试后，
+    // 旧轮次还在飞的 then/catch/poll 回调凭它判断「自己已过期」直接退出，
+    // 避免旧回调回头调 fail() 或 onKernelRunning() 干扰新轮次。
+    this.connGen++;
+    const gen: number = this.connGen;
+    if (this.startGuardTimer >= 0) {
+      clearTimeout(this.startGuardTimer);
+      this.startGuardTimer = -1;
+    }
+    // 启动总超时：conn.create / protectProcessNet 若一直不 settle，旧实现会永久停在 STARTING
+    // （healthCheck 在非 RUNNING 直接 return、看门狗又把 starting 当活着 → 没有任何人收口）。
+    // 40 秒还没进入 RUNNING 就走 fail()，界面/看门狗按失败处理。
+    this.startGuardTimer = setTimeout(() => {
+      this.startGuardTimer = -1;
+      if (this.destroying || gen !== this.connGen) {
+        return;
+      }
+      if (this.phase === VPN_PHASE_RUNNING || this.phase === VPN_PHASE_FAILED) {
+        return;
+      }
+      this.log('start guard timeout: still ' + this.phase + ' after 40s');
+      this.fail('启动超时（系统 VPN 接口无响应）');
+    }, 40000);
+    // 防御：若还残留旧连接（正常路径都先 drop 过），先销毁再 create，
+    // 否则系统会以 2203002（VPN exist already）拒绝新连接。
+    if (this.connection !== null) {
+      this.dropConnection(this.connection);
     }
     try {
       const ctx: VpnExtensionContext = this.context;
@@ -165,17 +276,19 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       };
 
       conn.create(config).then(async (fd: number) => {
-        if (this.destroying || conn !== this.connection) {
+        if (this.destroying || gen !== this.connGen || conn !== this.connection) {
           // 会话已被新的连接替换或正在销毁：把这条多余的连接收掉，避免泄漏
           this.dropConnection(conn);
           return;
         }
         this.log('vpn created, fd=' + fd);
+        // 记下 fd：内核自愈时要复用同一个 tun 通道原地重启
+        this.tunFd = fd;
         // 关键：先让本进程（内核）的出站流量绕过 VPN，否则会回环导致全断网。
         // 必须等 protectProcessNet 完成再启动内核：内核一起来就会做出站连接（订阅下载/节点测速），
         // 抢在保护生效前建立的 socket 会再次进入 tun，形成「节点IP → direct → 又变 inbound」的自环。
         const protectedOk: boolean = await this.protectProcess(conn);
-        if (this.destroying || conn !== this.connection) {
+        if (this.destroying || gen !== this.connGen || conn !== this.connection) {
           return;
         }
         if (!protectedOk) {
@@ -183,19 +296,27 @@ export default class VpnExtAbility extends VpnExtensionAbility {
           this.fail('进程流量保护失败（protectProcessNet）');
           return;
         }
-        this.startKernelWithTun(fd, attempt);
+        // fresh 只在「本轮首次启动」为 true：失败重试不能再把刚写下的失败日志
+        // 搬成 kernel.prev.log 并裁掉（否则排障时看不到第一次失败现场）；
+        // 自愈重建也传 false —— 要看的就是崩溃前那份 kernel.log。
+        this.startKernelWithTun(fd, attempt, attempt === 0 && !this.selfHealing);
       }).catch((e: Object) => {
         this.log('create failed: ' + JSON.stringify(e));
         // 失败的连接对象先销毁，再退避重建，否则每次重试都会漏一个 VpnConnection
         this.dropConnection(conn);
-        if (this.destroying) {
+        if (this.destroying || gen !== this.connGen) {
+          // 过期的失败回调：新轮次已经在跑，不要在这里再重试/上报
           return;
         }
         if (attempt < 2) {
           // 开机/切换网络瞬间系统 VPN 服务可能还没准备好，退避后重建
-          setTimeout(() => {
+          this.addRetryTimer(setTimeout(() => {
+            if (this.destroying || gen !== this.connGen) {
+              // 期间已经升级到新轮次：这次重试作废，别去覆盖新连接
+              return;
+            }
             this.openConnection(attempt + 1);
-          }, 1200 * (attempt + 1));
+          }, 1200 * (attempt + 1)));
         } else {
           this.fail('系统 VPN 接口创建失败：' + JSON.stringify(e));
         }
@@ -204,9 +325,12 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       this.log('onCreate exception: ' + (e as Error).message);
       this.dropConnection(this.connection);
       if (attempt < 2) {
-        setTimeout(() => {
+        this.addRetryTimer(setTimeout(() => {
+          if (this.destroying || gen !== this.connGen) {
+            return;
+          }
           this.openConnection(attempt + 1);
-        }, 1200 * (attempt + 1));
+        }, 1200 * (attempt + 1)));
       } else {
         this.fail('系统 VPN 接口创建异常：' + (e as Error).message);
       }
@@ -220,6 +344,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     }
     if (this.connection === conn) {
       this.connection = null;
+      // 连接没了，fd 也随之失效：自愈不能再复用
+      this.tunFd = -1;
     }
     try {
       conn.destroy().then(() => {
@@ -251,9 +377,11 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     if (this.destroying) {
       return;
     }
-    this.log('enter startKernelWithTun, fd=' + fd);
+    this.log('enter startKernelWithTun, fd=' + fd + ', fresh=' + fresh);
     try {
       const ctx: VpnExtensionContext = this.context;
+      this.filesPath = ctx.filesDir;
+      this.tunFd = fd;
       fixLegacyPaths(this.dirPath);
       prepareKernelConfig(this.dirPath, ctx.resourceManager);
       // bbolt 的 cache.db 不会自己缩容：太大就在启动前删掉重建（fakeip 会重新解析，代价很小）
@@ -312,11 +440,16 @@ export default class VpnExtAbility extends VpnExtensionAbility {
    * 启动失败（配置写错、端口占用等）时用同一个 tun fd 再试两次：
    * sing-box 在 Start() 失败路径上还没接管 fd，重试是安全的；
    * 两次都失败才上报 failed，由界面收掉 VPN，避免留下一个「连着但不通」的空壳。
+   *
+   * 自愈路径（selfHealing=true）下，这里的失败会走到 fail()，
+   * 而 fail() 会先把第 1 级升级成第 2 级（重建整个会话），只有第 2 级也失败才真正上报。
    */
   private async pollKernelState(fd: number, attempt: number): Promise<void> {
+    // 记下当前连接代号：期间若发生了新的 openConnection（自愈升级/重试），本轮循环就该作废
+    const gen: number = this.connGen;
     for (let i = 0; i < 20; i++) {
       await this.sleep(1000);
-      if (this.destroying) {
+      if (this.destroying || gen !== this.connGen) {
         return;
       }
       const st: number = this.api.sbState();
@@ -332,9 +465,13 @@ export default class VpnExtAbility extends VpnExtensionAbility {
           // 失败后 sing-box 可能已 close 掉 tun fd，fd 号会被日志/原子写复用；
           // 复用同一个 fd 再启动会读错对象。销毁连接、重建拿新 fd，并把 attempt 传下去。
           this.dropConnection(this.connection);
-          setTimeout(() => {
+          this.addRetryTimer(setTimeout(() => {
+            if (this.destroying || gen !== this.connGen) {
+              // 期间已升级到新轮次（healRebuild 重建了连接）：旧重试作废
+              return;
+            }
             this.openConnection(attempt + 1);
-          }, 1500 + attempt * 1500);
+          }, 1500 + attempt * 1500));
         } else {
           this.fail('内核启动失败：' + err);
         }
@@ -351,21 +488,46 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   }
 
   private onKernelRunning(): void {
+    // 起来了：撤掉启动总超时守护
+    if (this.startGuardTimer >= 0) {
+      clearTimeout(this.startGuardTimer);
+      this.startGuardTimer = -1;
+    }
     // 新会话第一轮必须重写状态文件（旧值可能是上个会话留下的）
     this.lastTrafficText = '';
     this.lastProxiesText = '';
+    this.lastProvidersText = '';
     this.phase = VPN_PHASE_RUNNING;
     this.since = Date.now();
     this.restarts = 0;
     this.lastError = '';
+    this.session++;
+    // 自愈/重建后重置探针：新内核需要一点时间把 Clash API 拉起来
+    this.probeFail = 0;
+    this.lastProbeOkAt = Date.now();
+    this.lastStatsOkAt = 0;
+    this.lastProbeError = '';
+    this.selfHealing = false;
+    this.healLevel = 0;
+    this.healSeq++;
+    this.budgetResetDone = false;
     this.writeStateNow();
-    this.log('kernel state: running');
+    this.log('kernel state: running (session=' + this.session + ')');
     this.startStatistics();
+    // 内核刚起来就拉一次 /providers/proxies，别让订阅用量等满一个 20 秒周期
+    this.providersTick();
+    this.clashConfigTick();
   }
 
   /** 启动失败：写心跳让界面立刻感知并收掉 VPN，不要再空转 */
   private fail(msg: string): void {
     if (this.destroying) {
+      return;
+    }
+    // 自愈途中第 1 轮失败 → 先升级到第 2 轮（重建整个 VPN 会话），不要直接放弃。
+    // 第 2 轮也失败时 healLevel 已是 2，不会再次进入这里，因此不会形成升级循环。
+    if (this.selfHealing && this.healLevel < 2) {
+      this.escalateHeal(msg);
       return;
     }
     // 走到这里时 VPN 接口通常已经建好、系统默认路由已指向 tun。
@@ -377,28 +539,257 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       this.log('sbStop in fail failed: ' + (e as Error).message);
     }
     this.dropConnection(this.connection);
+    this.tunFd = -1;
+    this.probeFail = 0;
+    this.selfHealing = false;
+    this.healLevel = 0;
+    this.healSeq++;
+    // 让旧轮次还在飞的异步回调（create/protect/poll）失效：fail 之后它们不应再改状态
+    this.connGen++;
     this.phase = VPN_PHASE_FAILED;
     this.lastError = msg;
     this.restarts++;
+    // since 表示「当前 phase 的起始时刻」：进入 failed 时更新。
+    // 否则 failed 期间心跳每 2 秒还在写（ts 永远是新的），
+    // 看门狗/界面就没法用 ts 判断「这个 failed 已经持续了多久」。
+    this.since = Date.now();
     this.writeStateNow();
     this.log('FAILED: ' + msg);
+    this.appendSelfHealLog('failed: ' + msg);
   }
 
-  /** 运行后内核意外停止：只能上报，让界面重建整个 VPN 会话（fd 可能已失效，不能原地重启） */
+  /**
+   * 运行期健康检查（每 2 秒一次）。
+   *
+   * 旧实现只看 sbState()：Go 侧 state 变量在内核 goroutine 死锁、卡在 tun 读、
+   * 或路由表被系统清掉时仍然是 stateRunning，于是「界面显示已连接、实际全断网」永远不会自愈。
+   *
+   * 现在做两级判定：
+   *   1. sbState() != running → 内核已经明确退出/失败，立刻处理；
+   *   2. sbState() == running 但 Clash API 连续 3 次（约 6 秒）拿不到 200 → 判定挂死。
+   * 两种都走 selfHeal()：先软自愈（重建连接拿新 tun fd 并重启内核），失败再硬自愈（重建会话），
+   * 都失败才上报 failed，由界面/看门狗接手。
+   */
   private healthCheck(): void {
-    if (this.destroying || this.phase !== VPN_PHASE_RUNNING) {
+    if (this.destroying || this.selfHealing) {
+      return;
+    }
+    if (this.phase !== VPN_PHASE_RUNNING) {
       return;
     }
     try {
       const st: number = this.api.sbState();
       if (st !== 2) {
         this.log('kernel lost while running, state=' + st);
-        // 复用 fail()：它会 sbStop + 销毁 VpnConnection。
-        // 只置 phase 不销毁连接时，界面进程被回收后整机流量会灌进死 tun。
-        this.fail('内核意外停止 (state=' + st + ')');
+        // 复用 fail() 的语义，但先尝试自愈：fd 失效时 selfHeal 会退回 fail()
+        this.selfHeal('内核意外停止 (state=' + st + ')');
+        return;
       }
     } catch (e) {
       // 忽略
+    }
+    this.probeKernelAlive();
+  }
+
+  /**
+   * 探针：直接打 Clash API 的 /connections。
+   * 这是内核真正在工作的证据 —— 能返回 200 说明 Go 调度器、路由、API 服务都活着。
+   *
+   * 注意：statsTick() 每秒也在打同一个接口，它成功就等于内核活着。
+   * 所以这里先看 lastStatsOkAt，最近 5 秒内统计成功过就跳过，避免重复发请求白耗电。
+   */
+  private probeKernelAlive(): void {
+    if (Date.now() - this.lastStatsOkAt < 5000) {
+      // 统计轮询刚刚证明内核活着，不需要额外探针
+      this.probeFail = 0;
+      return;
+    }
+    // 上一个探针还没回来就跳过这一轮，避免请求堆积
+    if (this.probeInFlight) {
+      return;
+    }
+    this.probeInFlight = true;
+    let client: http.HttpRequest | null = null;
+    try {
+      client = http.createHttp();
+      const req: http.HttpRequest = client;
+      req.request('http://127.0.0.1:9090/connections', {
+        method: http.RequestMethod.GET,
+        connectTimeout: KERNEL_PROBE_TIMEOUT_MS,
+        readTimeout: KERNEL_PROBE_TIMEOUT_MS,
+        expectDataType: http.HttpDataType.STRING
+      }).then((resp) => {
+        this.probeInFlight = false;
+        req.destroy();
+        if (this.destroying || this.phase !== VPN_PHASE_RUNNING) {
+          return;
+        }
+        if (resp.responseCode === 200) {
+          this.probeFail = 0;
+          this.lastProbeOkAt = Date.now();
+          return;
+        }
+        this.onProbeFail('HTTP ' + resp.responseCode);
+      }).catch((e: Object) => {
+        this.probeInFlight = false;
+        req.destroy();
+        if (this.destroying || this.phase !== VPN_PHASE_RUNNING) {
+          return;
+        }
+        this.onProbeFail(JSON.stringify(e));
+      });
+    } catch (e) {
+      this.probeInFlight = false;
+      try {
+        if (client !== null) {
+          client.destroy();
+        }
+      } catch (e2) {
+        // ignore
+      }
+      this.onProbeFail((e as Error).message);
+    }
+  }
+
+  private onProbeFail(reason: string): void {
+    this.lastProbeError = reason;
+    this.probeFail++;
+    // 刚启动/刚自愈的前 20 秒不判死：内核可能还在初始化路由与 API
+    const warmup: boolean = this.lastProbeOkAt === 0 || Date.now() - this.lastProbeOkAt < 20000;
+    if (this.probeFail < KERNEL_PROBE_MAX_FAIL) {
+      this.log('kernel probe failed (' + this.probeFail + '/' + KERNEL_PROBE_MAX_FAIL + '): ' + reason);
+      return;
+    }
+    if (warmup && this.probeFail < KERNEL_PROBE_MAX_FAIL * 3) {
+      // 冷启动阶段放宽到 9 次（约 18 秒）
+      this.log('kernel probe failed during warmup (' + this.probeFail + '): ' + reason);
+      return;
+    }
+    this.log('kernel unresponsive, probe failed ' + this.probeFail + ' times: ' + reason);
+    this.selfHeal('内核无响应（Clash API 连续失败：' + reason + '）');
+  }
+
+  /**
+   * 自愈：内核崩溃/挂死后把它拉回来。
+   *
+   * 【关键约束】sing-tun 在 `NativeTun.Close()` 里会 `common.Close(t.tunFile)`，
+   * 而 `Box.Close()`（即 sbStop）一定会走到这里 —— 也就是说 **sbStop() 之后 tun fd 已被关闭**，
+   * fd 号会被后续的 open/日志/原子写复用，绝不可能拿它重新 sbStart。
+   * （早期实现曾尝试「复用同一个 fd 原地重启」，实测必然失败：sbProbeTun 的
+   *   `F_GETFL=-1 errno=9` 恰好证明 fd 已失效，而它输出的 `fd=N` 前缀会让粗糙判断误判为可用。）
+   *
+   * 又因为 `VpnConnection.create()` 在旧连接未 destroy 时会返回 2203002（exist already），
+   * 所以唯一的重建方式就是「销毁旧连接 → 重新 create 拿新 fd → 重启内核」。
+   * 这里给两轮机会：
+   *   第 1 轮 healRebuild(seq, 1)：销毁旧连接 → 700ms → 重新建连接并启动内核。
+   *   第 2 轮 healRebuild(seq, 2)：第 1 轮失败后升级一次（fail() 里 escalateHeal）。
+   * 两轮都失败才真正 fail() 上报，交给界面/看门狗决定是否重建。
+   *
+   * 三层防死循环：冷却（45s）→ 窗口内次数上限（3 次）→ 持久化预算（10 分钟 5 次，严格模式）。
+   */
+  private selfHeal(reason: string): void {
+    if (this.destroying || this.selfHealing) {
+      return;
+    }
+    const now: number = Date.now();
+    if (now - this.lastSelfHealAt < SELF_HEAL_COOLDOWN_MS) {
+      this.log('self-heal skipped (cooldown): ' + reason);
+      return;
+    }
+    if (this.selfHealsInWindow >= SELF_HEAL_MAX) {
+      this.log('self-heal exhausted (' + this.selfHealsInWindow + '/' + SELF_HEAL_MAX + '), escalating: ' + reason);
+      this.fail('内核反复异常（已自愈 ' + this.selfHealsInWindow + ' 次）：' + reason);
+      return;
+    }
+    // 严格模式：预算写不进盘就不放行，否则计数丢失会让限制彻底失效（无限重启）
+    // 预算/日志统一落在 filesDir 根目录（与界面、看门狗同一份），不能写进内核子目录。
+    if (!consumeRestartBudget(this.filesPath, 'ext', 10 * 60 * 1000, SELF_HEAL_MAX + 2, true)) {
+      this.log('self-heal budget exhausted or unwritable, escalating: ' + reason);
+      this.fail('内核反复异常（重连预算耗尽）：' + reason);
+      return;
+    }
+    this.selfHealing = true;
+    this.healLevel = 1;
+    this.healSeq++;
+    this.selfHeals++;
+    this.selfHealsInWindow++;
+    this.lastSelfHealAt = now;
+    this.probeFail = 0;
+    this.appendSelfHealLog('self-heal #' + this.selfHeals + ' (window ' + this.selfHealsInWindow +
+      '/' + SELF_HEAL_MAX + ') start: ' + reason);
+    this.phase = VPN_PHASE_STARTING;
+    this.writeStateNow();
+    this.healRebuild(this.healSeq, 1);
+  }
+
+  /**
+   * 重建一轮：sbStop → 销毁旧连接（tun fd 随之失效）→ 等待系统回收 → openConnection 拿新 fd。
+   * round=1 是首轮（失败后由 fail() 升级）；round=2 是最后一轮（再失败就上报 failed）。
+   */
+  private healRebuild(seq: number, round: number): void {
+    if (this.destroying || seq !== this.healSeq) {
+      return;
+    }
+    this.appendSelfHealLog('heal round ' + round + ': rebuild vpn connection');
+    // 先停掉僵死内核（会关掉旧 tun fd，之后旧 fd 一律作废）
+    try {
+      this.api.sbStop();
+    } catch (e) {
+      this.log('sbStop in heal failed: ' + (e as Error).message);
+    }
+    this.tunFd = -1;
+    // 销毁旧连接：它的 tun fd 已经废了，继续持有只会让系统侧残留一条死通道；
+    // 而且不 destroy 的话下一个 create 会报 2203002（VPN exist already）。
+    this.dropConnection(this.connection);
+    // 给系统 VPN 服务一点时间回收旧通道，再重建
+    const delay: number = round === 1 ? 700 : 1200;
+    this.addRetryTimer(setTimeout(() => {
+      if (this.destroying || seq !== this.healSeq) {
+        return;
+      }
+      // openConnection 成功后走 startKernelWithTun → pollKernelState → onKernelRunning，
+      // onKernelRunning 里会把 selfHealing/healLevel 复位。
+      // 失败时 openConnection 自己的重试会再试，最终走到 fail() → 由 fail() 决定升级还是上报。
+      this.openConnection(0);
+      // 兜底：这一轮 30 秒仍未 running（例如 create 的 promise 一直不回）也要有结论
+      this.addRetryTimer(setTimeout(() => {
+        if (this.destroying || seq !== this.healSeq || !this.selfHealing ||
+          this.phase === VPN_PHASE_RUNNING) {
+          return;
+        }
+        if (this.healLevel < 2) {
+          this.escalateHeal('round1 timeout');
+        } else {
+          this.selfHealing = false;
+          this.healLevel = 0;
+          this.healSeq++;
+          this.fail('自愈失败：重建 VPN 会话后内核仍未运行');
+        }
+      }, 30000));
+    }, delay));
+  }
+
+  /**
+   * 第 1 轮失败 → 升级到第 2 轮。
+   * 幂等：healLevel 已经是 2 时直接返回，避免多处同时升级。
+   */
+  private escalateHeal(why: string): void {
+    if (this.destroying || this.healLevel >= 2) {
+      return;
+    }
+    this.healLevel = 2;
+    this.healSeq++;
+    const seq: number = this.healSeq;
+    this.appendSelfHealLog('round1 failed (' + why + '), escalate to round2');
+    this.healRebuild(seq, 2);
+  }
+
+  private appendSelfHealLog(text: string): void {
+    try {
+      // filesDir 根目录：界面「自愈记录」页读的就是这里
+      selfHealLog(this.filesPath, text);
+    } catch (e) {
+      // 日志失败不影响自愈
     }
   }
 
@@ -445,6 +836,25 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       this.proxiesTick();
     }, 3000));
 
+    this.addTimer(setInterval(() => {
+      this.delayTick();
+    }, 1000));
+
+    // 界面文件下单：选组/切节点/切模式（500ms 轮询一次，纯读一个小文件）
+    this.addTimer(setInterval(() => {
+      this.actionTick();
+    }, 500));
+
+    // 订阅用量：拉 /providers/proxies 写 providers.json（主进程读它算用量/到期）
+    this.addTimer(setInterval(() => {
+      this.providersTick();
+    }, 20000));
+
+    // 同步内核当前 Clash 模式（GET /configs → clash-config.json）
+    this.addTimer(setInterval(() => {
+      this.clashConfigTick();
+    }, 15000));
+
     // 这里不再挂「运行期每 30s 裁日志」的定时器：内核以 O_APPEND 持有 kernel.log 的 fd，
     // 运行中做「.tmp + rename」覆盖会让内核继续写旧 inode，日志表现为「回退/消失」。
     // 裁剪改到 onDestroy 里「停止内核后一次」，启动前那一次由 trimKernelLogs 负责。
@@ -455,8 +865,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
    * 运行中一律直接返回、不写盘（原因见 trimRuntimeLog 的注释）。
    */
   private trimRuntimeLogs(running: boolean): void {
-    trimRuntimeLog(this.dirPath + '/kernel.log', 4 * 1024 * 1024, 512 * 1024, running);
-    trimRuntimeLog(this.dirPath + '/go-stderr.log', 1024 * 1024, 128 * 1024, running);
+    // 运行中只会裁 warp-trace.log（Go 侧每次 OpenFile/Close，没有长期 fd），
+    // kernel.log / go-stderr.log 内核还持有 fd，running=true 时自动跳过。
+    trimLogsByTable(this.dirPath, running);
   }
 
   private statsTick(): void {
@@ -464,6 +875,12 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       return;
     }
     this.statsSeq = (this.statsSeq + 1) % 300;
+    // warp-trace.log 由 Go 侧每步追加且没人裁，一次 MASQUE 排查就能写十几万行；
+    // 每 30 秒压一次，只留尾部 128 KB，且只碰这一个文件（安全原因见 trimLogsByTable）。
+    this.trimSeq = (this.trimSeq + 1) % 30;
+    if (this.trimSeq === 0) {
+      trimLogsByTable(this.dirPath, true);
+    }
     // 后台时 1s -> 5s，避免「每秒一次 HTTP + 落盘」被系统当成高耗电应用
     if (isUiBackground(this.filesPath) && this.statsSeq % 5 !== 0) {
       return;
@@ -485,6 +902,21 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         expectDataType: http.HttpDataType.STRING
       }).then((resp) => {
         if (resp.responseCode === 200) {
+          // 统计请求本身就是内核活着的证据：探针失败计数直接清零，
+          // 避免「健康检查恰好赶上内核忙」被误判成挂死
+          this.probeFail = 0;
+          this.lastProbeOkAt = Date.now();
+          this.lastStatsOkAt = Date.now();
+          // 稳定运行 2 分钟后清空自愈额度：偶发抖动不应该长期累积到上限，
+          // 否则一次持续一整天的会话里，早上的几次抖动会让晚上的真实故障无法自愈。
+          // selfHeals（累计展示值）保持单调，只清窗口计数与持久化预算。
+          if (!this.budgetResetDone && this.phase === VPN_PHASE_RUNNING &&
+            Date.now() - this.since > 120000 && this.selfHealsInWindow > 0) {
+            this.budgetResetDone = true;
+            this.selfHealsInWindow = 0;
+            resetRestartBudget(this.filesPath, 'ext');
+            this.log('stable 2min, self-heal budget reset');
+          }
           let text: string = resp.result.toString();
           // 顺手把扩展进程里的 goroutine 数、真实 RSS 并进 traffic.json
           try {
@@ -585,10 +1017,357 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     }
   }
 
+  /**
+   * 界面侧的「测速」在这里代跑。
+   * 原因：VPN 起来后内核跑在扩展进程里，主进程访问不到它的 127.0.0.1:9090，
+   * 主进程发起的 /delay 请求必然连接失败，表现为「所有节点测试失败」。
+   * 所以改成文件下单：主进程写 delay-req.json（{id,names}），
+   * 这里逐个测完就立刻回写 delay-res.json，界面按 id 认领并实时更新。
+   */
+  private async delayTick(): Promise<void> {
+    if (this.phase !== VPN_PHASE_RUNNING || this.delayInFlight) {
+      return;
+    }
+    let raw: string = '';
+    try {
+      raw = fs.readTextSync(this.dirPath + '/delay-req.json');
+    } catch (e) {
+      return;
+    }
+    let id: number = 0;
+    let ts: number = 0;
+    const names: string[] = [];
+    try {
+      const obj: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+      id = Number((obj['id'] ?? 0).toString());
+      ts = Number((obj['ts'] ?? 0).toString());
+      const arr: Object[] = (obj['names'] ?? []) as Object[];
+      for (let i = 0; i < arr.length; i++) {
+        names.push(arr[i].toString());
+      }
+    } catch (e) {
+      return;
+    }
+    if (names.length === 0 || id <= this.delayLastId) {
+      return;
+    }
+    this.delayLastId = id;
+    // 同一 id 的结果已经 done（典型：扩展重建后 delayLastId 归零，而上一轮 delay-req 还在盘上）：
+    // 不能重放整批 —— 界面已按 done 收尾，重放会打乱 applied 计数并占住 delayInFlight。
+    try {
+      const prevRaw: string = fs.readTextSync(this.dirPath + '/delay-res.json');
+      const prevObj: Record<string, Object> = JSON.parse(prevRaw) as Record<string, Object>;
+      const prevId: number = Number((prevObj['id'] ?? 0).toString());
+      const prevDone: boolean = (prevObj['done'] ?? false).toString() === 'true';
+      if (prevId === id && prevDone) {
+        this.log('delay req already done, skipped');
+        return;
+      }
+    } catch (e) {
+      // 没有旧结果文件
+    }
+    // 扩展重建后 delayLastId 归零会重放上一次的 delay-req；时间戳太旧的直接丢掉。
+    // 必须补一条 done 终态：否则界面会一直轮询到自己的 deadline（N×13s+10s，可能几分钟）。
+    if (ts > 0 && Date.now() - ts > 120000) {
+      this.log('delay req expired, skipped');
+      try {
+        writeTextAtomic(this.dirPath + '/delay-res.json',
+          '{"id":' + id + ',"done":true,"results":[],"expired":true}');
+      } catch (e) {
+        // ignore
+      }
+      return;
+    }
+    this.delayInFlight = true;
+    const resPath: string = this.dirPath + '/delay-res.json';
+    const parts: string[] = [];
+    try {
+      // 串行测速：并发会把出口带宽打满，延迟反而虚高
+      let cancelled: boolean = false;
+      for (let i = 0; i < names.length; i++) {
+        // 自愈/停止会让 phase 离开 RUNNING：旧实现继续逐个傻等（每个最多 12 秒），
+        // delayInFlight 被长期占住，自愈后的新测速只能排队 → 界面超时报「测速失败」。
+        if (this.phase !== VPN_PHASE_RUNNING || this.destroying) {
+          cancelled = true;
+          break;
+        }
+        const delay: number = await this.delayOne(names[i]);
+        parts.push('{"name":' + JSON.stringify(names[i]) + ',"delay":' + delay + '}');
+        // 每测完一个就落盘，界面能一个接一个地刷新，不用等整批
+        writeTextAtomic(resPath, '{"id":' + id + ',"done":' + (i === names.length - 1) +
+          ',"results":[' + parts.join(',') + ']}');
+      }
+      if (cancelled) {
+        writeTextAtomic(resPath, '{"id":' + id + ',"done":true,"results":[' + parts.join(',') + ']}');
+        this.log('delay test cancelled (phase left RUNNING)');
+      } else {
+        this.log('delay test done: ' + names.length + ' node(s)');
+      }
+    } catch (e) {
+      this.log('delay test failed: ' + (e as Error).message);
+    } finally {
+      this.delayInFlight = false;
+    }
+  }
+
+  /** 单个节点的延迟测试，失败返回 0（界面按「—」显示） */
+  private delayOne(name: string): Promise<number> {
+    return new Promise<number>((resolve: (v: number) => void) => {
+      let client: http.HttpRequest | null = null;
+      try {
+        client = http.createHttp();
+        const req: http.HttpRequest = client;
+        const url: string = 'http://127.0.0.1:9090/proxies/' + encodeURIComponent(name) +
+          '/delay?timeout=8000&url=' + encodeURIComponent('http://www.gstatic.com/generate_204');
+        req.request(url, {
+          method: http.RequestMethod.GET,
+          connectTimeout: 2000,
+          // 内核最多等 8 秒，客户端必须比它更久，否则慢节点会被自己先掐断
+          readTimeout: 12000,
+          expectDataType: http.HttpDataType.STRING
+        }).then((resp) => {
+          let d: number = 0;
+          try {
+            if (resp.responseCode === 200) {
+              const o: Record<string, Object> = JSON.parse(resp.result.toString()) as Record<string, Object>;
+              d = Number((o['delay'] ?? 0).toString());
+            }
+          } catch (e) {
+            d = 0;
+          }
+          req.destroy();
+          resolve(d);
+        }).catch(() => {
+          req.destroy();
+          resolve(0);
+        });
+      } catch (e) {
+        try {
+          if (client !== null) {
+            client.destroy();
+          }
+        } catch (e2) {
+          // ignore
+        }
+        resolve(0);
+      }
+    });
+  }
+
+  /**
+   * 界面「文件下单」动作处理：选组/切节点（PUT /proxies/<group>）与切 Clash 模式（PATCH /configs?mode=）。
+   *
+   * 背景：VPN 模式下内核在扩展进程，主进程连不上 127.0.0.1:9090。
+   * 旧实现 UI 直接调 this.api.select / setMode → 等 5 秒超时 →「切换失败」；
+   * 这块功能在 VPN 模式（主模式）下等于完全不能用。仿 delay-req 改成：
+   *   主进程写 action-req.json {id, kind:'select'|'mode', group, target, mode}
+   *   扩展执行后回写 action-res.json {id, ok, error}
+   */
+  private actionTick(): void {
+    if (this.phase !== VPN_PHASE_RUNNING || this.actionInFlight) {
+      return;
+    }
+    let raw: string = '';
+    try {
+      raw = fs.readTextSync(this.dirPath + '/action-req.json');
+    } catch (e) {
+      return;
+    }
+    let id: number = 0;
+    let ts: number = 0;
+    let kind: string = '';
+    let group: string = '';
+    let target: string = '';
+    let mode: string = '';
+    try {
+      const obj: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+      id = Number((obj['id'] ?? 0).toString());
+      ts = Number((obj['ts'] ?? 0).toString());
+      kind = (obj['kind'] ?? '').toString();
+      group = (obj['group'] ?? '').toString();
+      target = (obj['target'] ?? '').toString();
+      mode = (obj['mode'] ?? '').toString();
+    } catch (e) {
+      return;
+    }
+    if (id <= this.actionLastId || kind.length === 0) {
+      return;
+    }
+    this.actionLastId = id;
+    // 过期请求（UI 只等 6 秒）或扩展重建后遗留的旧 req 一律不执行：
+    // 否则「界面已回滚超时，内核却在之后被改掉」，甚至每次重开 VPN 都重放上一次的 select/mode。
+    if (ts <= 0 || Date.now() - ts > 5000) {
+      this.writeActionResult(id, false, 'expired');
+      return;
+    }
+    let url: string = '';
+    let method: http.RequestMethod = http.RequestMethod.GET;
+    let body: string = '';
+    if (kind === 'select') {
+      url = 'http://127.0.0.1:9090/proxies/' + encodeURIComponent(group);
+      method = http.RequestMethod.PUT;
+      body = '{"name":' + JSON.stringify(target) + '}';
+    } else if (kind === 'mode') {
+      // sing-box 的 PATCH /configs 只解析 JSON body（{mode:"..."}），不读 query 参数；
+      // 空 body 会返回 400。旧写法 `?mode=` 根本切不了模式。
+      url = 'http://127.0.0.1:9090/configs';
+      method = http.RequestMethod.PATCH;
+      body = '{"mode":' + JSON.stringify(mode) + '}';
+    } else {
+      return;
+    }
+    this.actionInFlight = true;
+    let client: http.HttpRequest | null = null;
+    try {
+      client = http.createHttp();
+      const req: http.HttpRequest = client;
+      const opts: http.HttpRequestOptions = {
+        method: method,
+        connectTimeout: 3000,
+        readTimeout: 3000,
+        header: { 'Content-Type': 'application/json' },
+        extraData: body,
+        expectDataType: http.HttpDataType.STRING
+      };
+      req.request(url, opts).then((resp) => {
+        this.actionInFlight = false;
+        req.destroy();
+        const ok: boolean = resp.responseCode === 200 || resp.responseCode === 204;
+        this.writeActionResult(id, ok, ok ? '' : ('HTTP ' + resp.responseCode));
+      }).catch((e: Object) => {
+        this.actionInFlight = false;
+        req.destroy();
+        this.writeActionResult(id, false, JSON.stringify(e));
+      });
+    } catch (e) {
+      this.actionInFlight = false;
+      try {
+        if (client !== null) {
+          client.destroy();
+        }
+      } catch (e2) {
+        // ignore
+      }
+      this.writeActionResult(id, false, (e as Error).message);
+    }
+  }
+
+  private writeActionResult(id: number, ok: boolean, error: string): void {
+    try {
+      writeTextAtomic(this.dirPath + '/action-res.json',
+        '{"id":' + id + ',"ok":' + (ok ? 'true' : 'false') + ',"error":' + JSON.stringify(error) + '}');
+    } catch (e) {
+      // ignore
+    }
+    this.log('action ' + id + ' => ' + (ok ? 'ok' : 'fail: ' + error));
+  }
+
+  /**
+   * 拉 /providers/proxies（订阅用量/到期所在），落盘 providers.json 供主进程解析。
+   * VPN 模式下主进程连不上 9090，不落盘的话订阅用量永远为空。
+   */
+  private providersTick(): void {
+    if (this.phase !== VPN_PHASE_RUNNING || this.providersInFlight) {
+      return;
+    }
+    this.providersInFlight = true;
+    let client: http.HttpRequest | null = null;
+    try {
+      client = http.createHttp();
+      const req: http.HttpRequest = client;
+      req.request('http://127.0.0.1:9090/providers/proxies', {
+        method: http.RequestMethod.GET,
+        connectTimeout: 2000,
+        readTimeout: 2000,
+        expectDataType: http.HttpDataType.STRING
+      }).then((resp) => {
+        this.providersInFlight = false;
+        req.destroy();
+        if (resp.responseCode === 200) {
+          const body: string = resp.result.toString();
+          if (body !== this.lastProvidersText) {
+            this.lastProvidersText = body;
+            writeTextAtomic(this.dirPath + '/providers.json', body);
+          }
+        }
+      }).catch(() => {
+        this.providersInFlight = false;
+        req.destroy();
+      });
+    } catch (e) {
+      this.providersInFlight = false;
+      try {
+        if (client !== null) {
+          client.destroy();
+        }
+      } catch (e2) {
+        // ignore
+      }
+    }
+  }
+
+  /**
+   * GET /configs → clash-config.json：把内核当前 Clash 模式落盘给界面。
+   * 界面 this.mode 默认 'rule' 且从不同步内核；切到 global/direct 后 App 重启（或内核从
+   * cache.db 恢复模式）时 UI 会一直显示 rule 而内核其实是别的模式。
+   */
+  private clashConfigTick(): void {
+    if (this.phase !== VPN_PHASE_RUNNING || this.configInFlight) {
+      return;
+    }
+    this.configInFlight = true;
+    let client: http.HttpRequest | null = null;
+    try {
+      client = http.createHttp();
+      const req: http.HttpRequest = client;
+      // ts 用「发请求时」的时间：若这次 GET 在 PATCH 之前发出、却在 PATCH 之后才返回，
+      // 它读到的还是旧 mode；带请求时间戳才能让 UI 的 ts<modeChangedAt 判据把它丢掉。
+      const startedAt: number = Date.now();
+      req.request('http://127.0.0.1:9090/configs', {
+        method: http.RequestMethod.GET,
+        connectTimeout: 2000,
+        readTimeout: 2000,
+        expectDataType: http.HttpDataType.STRING
+      }).then((resp) => {
+        this.configInFlight = false;
+        req.destroy();
+        if (resp.responseCode === 200) {
+          try {
+            const o: Record<string, Object> = JSON.parse(resp.result.toString()) as Record<string, Object>;
+            const m: string = (o['mode'] ?? '').toString();
+            if (m.length > 0) {
+              // ts 给界面判断新旧：刚切完 mode 时不能被旧文件回滚
+              writeTextAtomic(this.dirPath + '/clash-config.json',
+                '{"mode":' + JSON.stringify(m) + ',"ts":' + startedAt + '}');
+            }
+          } catch (e) {
+            // 响应不是 JSON：下次再试
+          }
+        }
+      }).catch(() => {
+        this.configInFlight = false;
+        req.destroy();
+      });
+    } catch (e) {
+      this.configInFlight = false;
+      try {
+        if (client !== null) {
+          client.destroy();
+        }
+      } catch (e2) {
+        // ignore
+      }
+    }
+  }
+
   private lastNet: string = '';
 
   private addTimer(id: number): void {
     this.timers.push(id);
+  }
+
+  private addRetryTimer(id: number): void {
+    this.retryTimers.push(id);
   }
 
   private clearTimers(): void {
@@ -600,6 +1379,14 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       }
     }
     this.timers = [];
+    for (let i = 0; i < this.retryTimers.length; i++) {
+      try {
+        clearTimeout(this.retryTimers[i]);
+      } catch (e) {
+        // 忽略
+      }
+    }
+    this.retryTimers = [];
   }
 
   private writeStateNow(): void {
@@ -607,7 +1394,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       return;
     }
     try {
-      writeVpnState(this.dirPath, this.phase, this.api.sbState(), this.restarts, this.since, this.lastError);
+      writeVpnState(this.dirPath, this.phase, this.api.sbState(), this.restarts, this.since, this.lastError,
+        this.session, this.selfHeals);
     } catch (e) {
       // 心跳失败不影响 VPN
     }

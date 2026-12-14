@@ -34,6 +34,8 @@ func (ohosPlatform) UsePlatformAutoDetectInterfaceControl() bool { return true }
 // 从而避免 sing-box 自己的出站流量再次进入 tun（回环）。
 func (ohosPlatform) AutoDetectInterfaceControl(fd int) error {
 	rc := int(C.ohos_bind_socket(C.int(fd)))
+	// 诊断：确认每个出站 socket 是否真的被绑到物理网卡、返回值是多少
+	trace("bind fd=%d rc=%d", fd, rc)
 	if rc != 0 {
 		return fmt.Errorf("ohos_bind_socket(%d) rc=%d", fd, rc)
 	}
@@ -58,6 +60,9 @@ func (ohosPlatform) UsePlatformNetworkInterfaces() bool { return false }
 func (ohosPlatform) NetworkInterfaces() ([]adapter.NetworkInterface, error) { return nil, nil }
 
 func (ohosPlatform) UnderNetworkExtension() bool { return false }
+
+// UnderAppStore is new since beta.1; OHOS has no App Store sandbox.
+func (ohosPlatform) UnderAppStore() bool { return false }
 
 func (ohosPlatform) NetworkExtensionIncludeAllNetworks() bool { return false }
 

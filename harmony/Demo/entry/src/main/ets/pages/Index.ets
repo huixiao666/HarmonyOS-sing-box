@@ -10428,6 +10428,11 @@ struct Index {
     }
     this.resetIface();
     if (this.localProxyOnly) { this.startLocalKernel(); return; }
+    // 用户手动点「启动」是明确意图：清掉上一轮自动重连的计数 / 持久化预算。
+    // 否则「ui gave up restart」之后手动再开，掉一次线就会被立刻再次放弃（无法自愈）。
+    this.vpnRestartCount = 0;
+    this.vpnRestartAt = 0;
+    clearAllRestartBudget(this.filesRoot());
     this.starting = true;
     this.statusText = '启动中…';
     this.startVpn(true);

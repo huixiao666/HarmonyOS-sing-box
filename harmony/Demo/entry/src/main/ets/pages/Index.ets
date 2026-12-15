@@ -951,9 +951,6 @@ struct Index {
           .width('100%')
         }
         .width('100%')
-        .padding(14)
-        .borderRadius(16)
-        .backgroundColor(CARD_INNER)
       }
     }
     .padding(16)

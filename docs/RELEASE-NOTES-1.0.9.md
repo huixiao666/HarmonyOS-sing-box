@@ -46,7 +46,7 @@
 | 检查 | 结果 |
 |---|---|
 | 双内核编译（official / reF1nd，均 `with_tailscale`） | 通过；`libsbbridge_official.a` 199,610,634 B，`libsbbridge.a` 208,280,474 B |
-| 完整 HAP 构建（1.0.9 未签名，`versionName 1.0.9` / `versionCode 1000009`） | 通过，151,549,536 B |
+| 完整 HAP 构建（1.0.9 未签名，`versionName 1.0.9` / `versionCode 1000009`） | 通过，151,553,330 B |
 | `tools/verify-release.ps1 -ExpectKernel auto -AllowUnsigned` | **PASS（0 项警告）** |
 | Node 单元测试（frontend / review / boundaries） | 14 项全部通过 |
 | Go 宿主测试（official 与 reF1nd 两套源树） | 两套均 `ok` |
@@ -58,7 +58,7 @@
 
 | 文件 | 大小 | SHA256 |
 |---|---:|---|
-| `HarmonyOS-sing-box-1.0.9-beta1-dual-unsigned.hap` | 151,549,536 B | `25416fb28f5c3a5fb81e4e7be7933e18e55a4e35071deb29b9f34d792a63bd7d` |
+| `HarmonyOS-sing-box-1.0.9-beta1-dual-unsigned.hap` | 151,553,330 B | `ffe6afcb72eda52a95014e7a230a96576d3b2b152aec61fb137d1fd36a83c4a9` |
 | `sing-box-1.0.9-core-libs.zip`（含两套 with_tailscale 内核） | 101,481,923 B | `48b08c11b981c2dce06297594b6b63e1957501034a965efaa07fa4c8e03ee1a2` |
 
 ## 已知限制（来自 PR #2 的说明）

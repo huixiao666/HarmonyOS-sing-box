@@ -839,17 +839,18 @@ struct Index {
   @Builder
   ConfigCard() {
     Column({ space: 12 }) {
-      Row() {
+      Row({ space: 8 }) {
+        this.Icon($r('app.media.ic_config_a'), 17, 1)
         Text('配置')
-          .fontSize(20)
-          .fontWeight(FontWeight.Bold)
+          .fontSize(16)
+          .fontWeight(FontWeight.Medium)
           .fontColor(TEXT)
         Blank()
         Text('＋')
           .fontSize(22)
           .fontColor(TEXT)
-          .width(40)
-          .height(40)
+          .width(36)
+          .height(36)
           .textAlign(TextAlign.Center)
           .borderRadius(12)
           .backgroundColor(CARD_BTN)
@@ -858,6 +859,8 @@ struct Index {
           })
       }
       .width('100%')
+
+      this.Hairline()
 
       if (this.configs.length === 0) {
         Text('无配置')
@@ -870,7 +873,8 @@ struct Index {
         Column({ space: 8 }) {
           Row({ space: 8 }) {
             Text(this.activeConfig.replace('.json', ''))
-              .fontSize(17)
+              .fontSize(18)
+              .fontWeight(FontWeight.Medium)
               .fontColor(TEXT)
               .maxLines(1)
               .layoutWeight(1)
@@ -905,14 +909,14 @@ struct Index {
               this.openConfigList();
             })
 
-          Row({ space: 6 }) {
+          Row({ space: 8 }) {
             Blank()
-            Row() {
-              this.Icon($r('app.media.ic_edit'), 18, 0.9)
+            Row({ space: 4 }) {
+              this.Icon($r('app.media.ic_edit'), 16, 0.9)
+              Text('编辑').fontSize(12).fontColor(TEXT)
             }
-            .width(40)
-            .height(34)
-            .justifyContent(FlexAlign.Center)
+            .height(32)
+            .padding({ left: 10, right: 12 })
             .borderRadius(10)
             .backgroundColor(CARD_BTN)
             .onClick(() => {
@@ -923,12 +927,12 @@ struct Index {
             })
 
             if (this.configIsRemote(this.activeConfig)) {
-              Row() {
-                this.Icon($r('app.media.ic_swap'), 18, 0.9)
+              Row({ space: 4 }) {
+                this.Icon($r('app.media.ic_swap'), 16, 0.9)
+                Text('刷新').fontSize(12).fontColor(TEXT)
               }
-              .width(40)
-              .height(34)
-              .justifyContent(FlexAlign.Center)
+              .height(32)
+              .padding({ left: 10, right: 12 })
               .borderRadius(10)
               .backgroundColor(CARD_BTN)
               .onClick(() => {
@@ -936,12 +940,12 @@ struct Index {
               })
             }
 
-            Row() {
-              this.Icon($r('app.media.ic_share'), 18, 0.9)
+            Row({ space: 4 }) {
+              this.Icon($r('app.media.ic_share'), 16, 0.9)
+              Text('分享').fontSize(12).fontColor(TEXT)
             }
-            .width(40)
-            .height(34)
-            .justifyContent(FlexAlign.Center)
+            .height(32)
+            .padding({ left: 10, right: 12 })
             .borderRadius(10)
             .backgroundColor(CARD_BTN)
             .onClick(() => {

@@ -1,0 +1,65 @@
+name: Bug 反馈
+description: 报告使用中遇到的问题
+title: "[Bug] "
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先搜索现有 Issue，避免重复。
+        请**不要**贴订阅链接、节点地址/UUID、token 等敏感信息，日志请先删掉这些内容。
+  - type: textarea
+    id: what
+    attributes:
+      label: 问题描述
+      description: 发生了什么？期望的结果是什么？
+      placeholder: 例如：启动 VPN 后节点一直显示「—」，希望测速正常。
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App 版本
+      placeholder: "1.0.9"
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: 设备 / 系统
+      placeholder: "HUAWEI CAS-AL50 · OpenHarmony 7.0.0.111 · API 26"
+    validations:
+      required: true
+  - type: dropdown
+    id: kernel
+    attributes:
+      label: 内核
+      options:
+        - official
+        - reF1nd
+        - 不确定
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 越具体越好
+      placeholder: |
+        1. 导入配置 …
+        2. 启动 VPN …
+        3. …
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / 截图
+      description: 应用内「日志」页或 kernel.log 的片段（请先去掉敏感信息）
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 确认
+      options:
+        - label: 我已经搜索过现有 Issue，确认没有重复
+        - label: 我已删掉日志中的订阅链接 / 节点 / token 等敏感信息
+        - label: 用的不是修改过的内核或旧版本（或已在上面说明）

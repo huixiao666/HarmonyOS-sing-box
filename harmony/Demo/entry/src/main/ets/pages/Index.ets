@@ -867,57 +867,71 @@ struct Index {
           .fontSize(14)
           .fontColor(TEXT_DIM)
           .width('100%')
-          .height(52)
+          .height(60)
           .textAlign(TextAlign.Center)
       } else {
-        Column({ space: 8 }) {
-          Row({ space: 8 }) {
-            Text(this.activeConfig.replace('.json', ''))
-              .fontSize(18)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(TEXT)
-              .maxLines(1)
-              .layoutWeight(1)
-            if (this.configIsRemote(this.activeConfig)) {
-              Text('远程')
-                .fontSize(10)
-                .fontColor(ACCENT)
-                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                .backgroundColor($r('app.color.accent_soft'))
-                .borderRadius(8)
-            } else {
-              Text('本地')
-                .fontSize(10)
-                .fontColor(TEXT_DIM)
-                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                .backgroundColor(CARD_BTN)
-                .borderRadius(8)
+        Column({ space: 14 }) {
+          Row({ space: 12 }) {
+            Column() {
+              this.Icon($r('app.media.ic_config_a'), 22, 1)
             }
-            Image($r('app.media.ic_chevron')).width(12).height(12).opacity(0.35)
+            .width(46)
+            .height(46)
+            .borderRadius(14)
+            .backgroundColor($r('app.color.accent_soft'))
+            .justifyContent(FlexAlign.Center)
+
+            Column({ space: 5 }) {
+              Row({ space: 6 }) {
+                Text(this.activeConfig.replace('.json', ''))
+                  .fontSize(19)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(TEXT)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
+                if (this.configIsRemote(this.activeConfig)) {
+                  Text('远程')
+                    .fontSize(10)
+                    .fontColor(ACCENT)
+                    .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                    .backgroundColor($r('app.color.accent_soft'))
+                    .borderRadius(8)
+                } else {
+                  Text('本地')
+                    .fontSize(10)
+                    .fontColor(TEXT_DIM)
+                    .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                    .backgroundColor(CARD_BTN)
+                    .borderRadius(8)
+                }
+                Image($r('app.media.ic_chevron')).width(12).height(12).opacity(0.35)
+              }
+              .width('100%')
+
+              Text(this.configMeta(this.activeConfig))
+                .fontSize(12)
+                .fontColor(TEXT_DIM)
+                .width('100%')
+                .maxLines(1)
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
           }
           .width('100%')
           .onClick(() => {
             this.openConfigList();
           })
 
-          Text(this.configMeta(this.activeConfig))
-            .fontSize(11)
-            .fontColor(TEXT_DIM)
-            .width('100%')
-            .maxLines(1)
-            .onClick(() => {
-              this.openConfigList();
-            })
-
           Row({ space: 8 }) {
-            Blank()
-            Row({ space: 4 }) {
+            Row({ space: 6 }) {
               this.Icon($r('app.media.ic_edit'), 16, 0.9)
-              Text('编辑').fontSize(12).fontColor(TEXT)
+              Text('编辑').fontSize(13).fontColor(TEXT)
             }
-            .height(32)
-            .padding({ left: 10, right: 12 })
-            .borderRadius(10)
+            .layoutWeight(1)
+            .height(40)
+            .justifyContent(FlexAlign.Center)
+            .borderRadius(12)
             .backgroundColor(CARD_BTN)
             .onClick(() => {
               // 卡片显示的是 activeConfig，编辑的也必须是它；
@@ -927,26 +941,28 @@ struct Index {
             })
 
             if (this.configIsRemote(this.activeConfig)) {
-              Row({ space: 4 }) {
+              Row({ space: 6 }) {
                 this.Icon($r('app.media.ic_swap'), 16, 0.9)
-                Text('刷新').fontSize(12).fontColor(TEXT)
+                Text('刷新').fontSize(13).fontColor(TEXT)
               }
-              .height(32)
-              .padding({ left: 10, right: 12 })
-              .borderRadius(10)
+              .layoutWeight(1)
+              .height(40)
+              .justifyContent(FlexAlign.Center)
+              .borderRadius(12)
               .backgroundColor(CARD_BTN)
               .onClick(() => {
                 this.refreshConfigByName(this.activeConfig);
               })
             }
 
-            Row({ space: 4 }) {
+            Row({ space: 6 }) {
               this.Icon($r('app.media.ic_share'), 16, 0.9)
-              Text('分享').fontSize(12).fontColor(TEXT)
+              Text('分享').fontSize(13).fontColor(TEXT)
             }
-            .height(32)
-            .padding({ left: 10, right: 12 })
-            .borderRadius(10)
+            .layoutWeight(1)
+            .height(40)
+            .justifyContent(FlexAlign.Center)
+            .borderRadius(12)
             .backgroundColor(CARD_BTN)
             .onClick(() => {
               this.shareConfig();

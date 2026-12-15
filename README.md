@@ -13,13 +13,13 @@
 - 官方内核不支持订阅的 `providers` 字段，所以在官方模式下添加订阅会自动把节点展开成静态配置；
 - 升级时旧数据会自动迁移到 `files/ref1nd/`。
 
-详见 [docs/WHATS-NEW-1.0.2.md](docs/WHATS-NEW-1.0.2.md)；1.0.3 的后台保活、防崩溃、数据体积、聊天页主题、鸿蒙化改动见 [docs/WHATS-NEW-1.0.3.md](docs/WHATS-NEW-1.0.3.md)；1.0.6 修复了「启动服务被误判为失败」的问题，见 [docs/WHATS-NEW-1.0.6.md](docs/WHATS-NEW-1.0.6.md)。；**1.0.8（开发版 1.0.31）** 的后台保活 + 崩溃自愈、UI 官方化与真机修复见 [docs/RELEASE-NOTES-1.0.31.md](docs/RELEASE-NOTES-1.0.31.md)；**1.0.9** 合并 PR #2（@aixmoyu）：Tailscale 端点工具 / Taildrop / SSH 终端，见 [docs/RELEASE-NOTES-1.0.9.md](docs/RELEASE-NOTES-1.0.9.md)。
+详见 [docs/WHATS-NEW-1.0.2.md](docs/WHATS-NEW-1.0.2.md)；1.0.3 的后台保活、防崩溃、数据体积、聊天页主题、鸿蒙化改动见 [docs/WHATS-NEW-1.0.3.md](docs/WHATS-NEW-1.0.3.md)；1.0.6 修复了「启动服务被误判为失败」的问题，见 [docs/WHATS-NEW-1.0.6.md](docs/WHATS-NEW-1.0.6.md)。；**1.0.8（开发版 1.0.31）** 的后台保活 + 崩溃自愈、UI 官方化与真机修复见 [docs/RELEASE-NOTES-1.0.31.md](docs/RELEASE-NOTES-1.0.31.md)；**1.0.9** 合并 PR #2（@aixmoyu）：Tailscale 端点工具 / Taildrop / SSH 终端，见 [docs/RELEASE-NOTES-1.0.9.md](docs/RELEASE-NOTES-1.0.9.md)。；**1.1.0** 新增 OpenVPN（.ovpn）导入、默认完整配置模板、with_openvpn 双内核，见 [docs/RELEASE-NOTES-1.1.0.md](docs/RELEASE-NOTES-1.1.0.md)。
 
 ## 下载
 
 | 安装包 | 内核 | 订阅 |
 | --- | --- | --- |
-| `HarmonyOS-sing-box-1.0.9-beta1-dual-unsigned.hap` | 官方 `1.15.0-beta.1` + [reF1nd](https://github.com/reF1nd/sing-box) `1.15.0-beta.1-reF1nd` 双内核 | ✅（reF1nd 模式支持 providers） |
+| `HarmonyOS-sing-box-1.1.0-beta1-dual-unsigned.hap` | 官方 `1.15.0-beta.1` + [reF1nd](https://github.com/reF1nd/sing-box) `1.15.0-beta.1-reF1nd` 双内核 | ✅（reF1nd 模式支持 providers） |
 
 最新版本：<https://github.com/huixiao666/HarmonyOS-sing-box/releases/latest>
 
@@ -34,6 +34,7 @@
 - **节点**：单节点测延迟、多选测速、全部测速，延迟按档位着色；
 - **工具**：网络质量（URL / 串行 / HTTP3 / 最大运行时间）、STUN 测试、崩溃/内存不足/电源报告；
 - **Tailscale（1.0.9，由 @aixmoyu 贡献）**：端点状态 / 登录 / 出口节点 / Ping，Taildrop 文件互传，SSH 终端（xterm.js，多会话、主题、字体）；
+- **OpenVPN（1.1.0）**：配置列表 →「导入 OpenVPN（.ovpn）」→ 粘贴 .ovpn 链接（VPN Gate 确认页链接也行，自动抓 UDP+TCP 合并）或选本地 .ovpn → 自动转成 sing-box openvpn-client endpoint 配置（完整分流模板、域名先解析成 IP、VPN Gate 自动 vpn/vpn + auth_retry=nointeract）；内核默认带 with_openvpn。
 - **设置**：应用、核心、服务、配置覆盖、远程控制、特权增强，以及文档/源代码/赞助外链；
 - 深浅色跟随系统；设置持久化到 `files/ui-settings.json`。
 
@@ -109,7 +110,7 @@ docs/                  构建、签名、内核说明
 
    | 预编译内核 | 说明 |
    | --- | --- |
-   | `sing-box-1.0.9-core-libs.zip` → `libsbbridge.a` | reF1nd `1.15.0-beta.1-reF1nd` 内核（带订阅 providers），构建为 `libentry.so` |
+   | `sing-box-1.1.0-core-libs.zip` → `libsbbridge.a` | reF1nd `1.15.0-beta.1-reF1nd` 内核（带订阅 providers），构建为 `libentry.so` |
    | 同上 → `libsbbridge_official.a` | 官方 `1.15.0-beta.1` 内核，构建为 `libkernel_official.so` |
 
    把下载的 `.a` 放到 `harmony/Demo/entry/libs/arm64-v8a/` 即可直接构建 HAP。

@@ -1,5 +1,10 @@
 # 鸿蒙 PC（2in1）为什么打不开：完整排查记录
 
+> **2026-12-12 更新：下文是旧构建的历史排查，不再把“应用无法修复 Go 加载”视为当前结论。** Tailscale.3 使用构建 overlay 为 OHOS constructor 提供安全 argc/argv，并通过每模块 C 动态 TLS 保存 Go 的 g，停止抹除 TLS 重定位。双库在 API 26 ARM64 手机模拟器已加载并完成 UI／gRPC 联调；2in1 真机和本记录原设备尚未重测，不能据此断言其已修复或一定不可运行。见 [模拟器验证](TAILSCALE-EMULATOR-VALIDATION.md)。
+
+
+> tailscale.4 补充：手机 API 26 模拟器已用真实订阅验证双内核本机 Tailscale 初始化，通过 OHOS NetManager 替代沙箱拒绝的 netlink 网卡枚举。该证据不覆盖本报告的 2in1 设备。见[实际配置验证](TAILSCALE-ANDROID-ALIGNMENT.md)。
+
 > 适用机型：HUAWEI MateBook Fold | ULTIMATE DESIGN（`SLM-W32`，麒麟 X90 Plus）
 > 系统：HarmonyOS 7.0.0.111（API 26）
 > 结论：**不是本项目的 bug，是当前鸿蒙 PC 系统的两处限制叠加**

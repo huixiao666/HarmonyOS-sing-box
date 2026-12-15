@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	box "github.com/sagernet/sing-box"
@@ -22,8 +23,9 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/route"
-	"github.com/sagernet/sing/service"
 	singjson "github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/filemanager"
 )
 
 type platformWriter struct{}
@@ -42,25 +44,21 @@ const (
 	stateStarting = 1
 	stateRunning  = 2
 	stateFailed   = 3
+	stateStopping = 4
 )
 
 var (
-	mu       sync.Mutex
-	instance *box.Box
-	lastErr  string
-	lastLog  string
-	logDir   string
-	state    = stateStopped
+	mu               sync.Mutex
+	instance         *box.Box
+	lastErr          string
+	lastLog          string
+	logDir           string
+	state                   = stateStopped
+	generation       uint64 = uint64(time.Now().UnixMilli())
+	startAccess      sync.Mutex
+	runCancel        context.CancelFunc
+	tailscaleControl *tailscaleServer
 )
-
-func setState(s int, msg string) {
-	mu.Lock()
-	state = s
-	if msg != "" {
-		lastErr = msg
-	}
-	mu.Unlock()
-}
 
 func redirectStderr() {
 	if logDir == "" {
@@ -100,47 +98,92 @@ func SBReadLog() *C.char {
 //
 //export SBStart
 func SBStart(configJSON *C.char) *C.char {
-	route.DisableNetworkMonitor = true
+	restoreProcessEnvironment()
+	route.DisableNetworkMonitor = false
 	redirectStderr()
 	content := C.GoString(configJSON)
 
 	mu.Lock()
-	if state == stateStarting || state == stateRunning {
+	if state == stateStarting || state == stateRunning || state == stateStopping {
 		mu.Unlock()
 		return C.CString("")
 	}
+	generation++
+	session := generation
+	runContext, cancel := context.WithCancel(context.Background())
+	runCancel = cancel
+	workDir := logDir
 	state = stateStarting
 	lastErr = ""
 	mu.Unlock()
 
 	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				setState(stateFailed, fmt.Sprintf("panic: %v", r))
+		startAccess.Lock()
+		defer startAccess.Unlock()
+		// runCancel owns the context until SBStop.
+		fail := func(message string) {
+			mu.Lock()
+			defer mu.Unlock()
+			if generation == session {
+				state = stateFailed
+				lastErr = message
 			}
-		}()
-		ctx := include.Context(context.Background())
-	service.MustRegister[adapter.PlatformInterface](ctx, ohosPlatform{})
-		options, err := singjson.UnmarshalExtendedContext[option.Options](ctx, []byte(content))
-		if err != nil {
-			setState(stateFailed, "parse config: "+err.Error())
+		}
+		if runContext.Err() != nil {
 			return
 		}
+		defer func() {
+			if r := recover(); r != nil {
+				fail(fmt.Sprintf("panic: %v", r))
+			}
+		}()
+		ctx := include.Context(runContext)
+		ctx = filemanager.WithDefault(ctx, workDir, workDir, os.Getuid(), os.Getgid())
+		service.MustRegister[adapter.PlatformInterface](ctx, &ohosPlatform{})
+		options, err := singjson.UnmarshalExtendedContext[option.Options](ctx, []byte(content))
+		if err != nil {
+			fail("parse config: " + err.Error())
+			cancel()
+			return
+		}
+		prepareTailscaleDirectories(options.Endpoints)
 		inst, err := box.New(box.Options{
 			Context:           ctx,
 			Options:           options,
 			PlatformLogWriter: platformWriter{},
 		})
 		if err != nil {
-			setState(stateFailed, "create instance: "+err.Error())
+			fail("create instance: " + err.Error())
+			cancel()
 			return
 		}
 		if err = inst.Start(); err != nil {
 			_ = inst.Close()
-			setState(stateFailed, "start: "+err.Error())
+			fail("start: " + err.Error())
+			cancel()
+			return
+		}
+		if runContext.Err() != nil {
+			_ = inst.Close()
+			return
+		}
+		control, err := newTailscaleServer(runContext, inst, workDir, session)
+		if err != nil {
+			_ = inst.Close()
+			fail("tailscale control: " + err.Error())
+			cancel()
 			return
 		}
 		mu.Lock()
+		if generation != session {
+			mu.Unlock()
+			if control != nil {
+				control.close()
+			}
+			_ = inst.Close()
+			return
+		}
+		tailscaleControl = control
 		instance = inst
 		state = stateRunning
 		mu.Unlock()
@@ -151,16 +194,42 @@ func SBStart(configJSON *C.char) *C.char {
 //export SBStop
 func SBStop() *C.char {
 	mu.Lock()
+	if state == stateStopping {
+		mu.Unlock()
+		return C.CString("")
+	}
+	generation++
+	if runCancel != nil {
+		runCancel()
+		runCancel = nil
+	}
+	control := tailscaleControl
+	tailscaleControl = nil
 	inst := instance
 	instance = nil
 	state = stateStopped
+	if inst != nil {
+		state = stateStopping
+	}
+	stopSession := generation
 	mu.Unlock()
+	if control != nil {
+		control.close()
+	}
 	if inst == nil {
 		return C.CString("")
 	}
-	if err := inst.Close(); err != nil {
-		setState(stateStopped, "stop: "+err.Error())
-		return C.CString(lastErr)
+	err := inst.Close()
+	mu.Lock()
+	if generation == stopSession {
+		state = stateStopped
+		if err != nil {
+			lastErr = "stop: " + err.Error()
+		}
+	}
+	mu.Unlock()
+	if err != nil {
+		return C.CString("stop: " + err.Error())
 	}
 	return C.CString("")
 }

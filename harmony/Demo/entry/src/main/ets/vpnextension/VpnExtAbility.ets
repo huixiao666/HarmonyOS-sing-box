@@ -1,3 +1,4 @@
+import { TailscaleNotifications } from '../common/TailscaleNotifications';
 import { VpnExtensionAbility, VpnExtensionContext, vpnExtension } from '@kit.NetworkKit';
 import { Want } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
@@ -6,7 +7,7 @@ import { hidebug } from '@kit.PerformanceAnalysisKit';
 import { http } from '@kit.NetworkKit';
 import nativeProbe from 'libentry.so';
 import officialProbe from 'libkernel_official.so';
-import { prepareKernelConfig, trimKernelLogs, withKernelLog, VPN_ACTIVE_NAME, getActiveKernel, kernelDir, KERNEL_OFFICIAL, KernelApi, fixLegacyPaths, trimRuntimeLog, trimCacheFile, trimLogsByTable } from '../common/KernelConfig';
+import { prepareKernelConfig, trimKernelLogs, withKernelLog, VPN_ACTIVE_NAME, getActiveKernel, kernelDir, KERNEL_OFFICIAL, KernelApi, fixLegacyPaths, trimRuntimeLog, trimCacheFile, trimLogsByTable, vpnClashApiBase } from '../common/KernelConfig';
 import { writeVpnState, writeTextAtomic, isUiBackground,
   VPN_PHASE_STARTING, VPN_PHASE_RUNNING, VPN_PHASE_FAILED, VPN_PHASE_STOPPED } from '../common/VpnState';
 import { consumeRestartBudget, resetRestartBudget, selfHealLog } from '../common/Resilience';
@@ -28,6 +29,7 @@ const SELF_HEAL_COOLDOWN_MS: number = 45 * 1000;
 const SELF_HEAL_MAX: number = 3;
 
 export default class VpnExtAbility extends VpnExtensionAbility {
+  private tailscaleNotifications: TailscaleNotifications = new TailscaleNotifications();
   private connection: vpnExtension.VpnConnection | null = null;
   private memPssKb: number = 0;
   private memRssKb: number = 0;
@@ -35,6 +37,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   /** 当前内核的数据目录（files/ref1nd 或 files/official） */
   private dirPath: string = '';
   private filesPath: string = '';
+  private clashApiBase: string = 'http://127.0.0.1:9090';
   /** 本进程实际使用的内核模块（启动时定死，运行中不允许切内核） */
   private api: KernelApi = nativeProbe as KernelApi;
 
@@ -129,6 +132,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       const ctx: VpnExtensionContext = this.context;
       this.filesPath = ctx.filesDir;
       this.dirPath = kernelDir(ctx.filesDir, getActiveKernel(ctx.filesDir));
+      this.clashApiBase = vpnClashApiBase(this.dirPath);
       this.api = this.isOfficial() ? (officialProbe as KernelApi) : (nativeProbe as KernelApi);
       this.log('VpnExtAbility onCreate');
       // 上一次扩展实例可能留了一个还在跑的 Go 内核（同一进程内 ability 重建），
@@ -140,6 +144,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     } catch (e) {
       this.log('init state failed: ' + (e as Error).message);
     }
+    this.tailscaleNotifications.start(this.dirPath, true);
     this.writeStateNow();
     this.addTimer(setInterval(() => {
       this.writeStateNow();
@@ -183,6 +188,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   }
 
   onDestroy(): void {
+    this.tailscaleNotifications.stop();
     this.destroying = true;
     this.log('VpnExtAbility onDestroy');
     this.clearTimers();
@@ -894,7 +900,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     try {
       client = http.createHttp();
       const req: http.HttpRequest = client;
-      req.request('http://127.0.0.1:9090/connections', {
+      req.request(this.clashApiBase + '/connections', {
         method: http.RequestMethod.GET,
         connectTimeout: 2000,
         readTimeout: 2000,
@@ -979,7 +985,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     try {
       client = http.createHttp();
       const req: http.HttpRequest = client;
-      req.request('http://127.0.0.1:9090/proxies', {
+      req.request(this.clashApiBase + '/proxies', {
         method: http.RequestMethod.GET,
         connectTimeout: 2000,
         readTimeout: 2000,

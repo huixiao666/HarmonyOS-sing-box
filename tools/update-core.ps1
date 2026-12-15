@@ -139,31 +139,38 @@ try {
         Where-Object { $_.FullName -match 'tcpip\\link\\fdbased' } |
         ForEach-Object {
             $c = [IO.File]::ReadAllText($_.FullName)
-            if ($c -match 'OHOS patch') { return }
-            $re = [regex]'if err := unix\.Fstat\(fd, &stat\); err != nil \{\s*return false, err\s*\}'
+            if ($c.Contains('// OHOS TUN metadata permission fallback')) { $patched++; return }
+            $re = [regex]'(if err := unix\.Fstat\(fd, &stat\); err != nil \{\s*)(return false, (?:err|fmt\.Errorf\("unix\.Fstat\(%v,\.\.\.\) failed: %v", fd, err\)))'
             if ($re.IsMatch($c)) {
-                $rep = "if err := unix.Fstat(fd, &stat); err != nil {`n`t`t// OHOS patch: VPN tun fd 不允许 fstat，按非 socket 处理`n`t`treturn false, nil`n`t}"
-                $c = $re.Replace($c, $rep, 1)
+                $c = $re.Replace($c, [System.Text.RegularExpressions.MatchEvaluator]{ param($m)
+                    $m.Groups[1].Value + "// OHOS TUN metadata permission fallback`n`t`tif err == unix.EPERM || err == unix.EACCES {`n`t`t`treturn false, nil`n`t`t}`n`t`t" + $m.Groups[2].Value
+                }, 1)
                 [IO.File]::WriteAllText($_.FullName, $c, (New-Object System.Text.UTF8Encoding($false)))
                 $patched++
                 Write-Host "  patched $($_.FullName)"
             }
         }
-    if ($patched -eq 0) { Write-Host '  no unpatched IsSocketFD found (ok if already patched)' }
+    if ($patched -eq 0) { throw 'gVisor IsSocketFD patch anchor missing; refusing an unpatched OHOS kernel' }
+
+    # Tailscale UDP binding also uses UDPEgressPool with OHOS network monitoring disabled.
+    & (Join-Path $Root 'tools\patch-sing-tun.ps1') -Root $Root
+
+    & (Join-Path $Root 'tools\patch-warp-masque.ps1') -Src $srcDir
 
     Write-Step "Build libsbbridge.a"
     # 不直接用 release/DEFAULT_BUILD_TAGS：它带 with_naive_outbound（Cronet 静态库，OHOS 链接会缺符号）、
-    # with_tailscale / with_openvpn 等手机上用不到的重依赖。按需精简，可用 -Tags 覆盖。
+    # Tailscale 是工具页端点能力必需项；其余标签可用 -Tags 覆盖。
     $buildTags = $Tags
     if (-not $buildTags) {
-        $buildTags = 'with_gvisor,with_quic,with_utls,with_clash_api,with_wireguard,with_dhcp,with_acme'
+        $buildTags = 'with_gvisor,with_quic,with_utls,with_clash_api,with_tailscale,with_wireguard,with_dhcp,with_acme'
     }
     # reF1nd 分支的 PlatformInterface 签名不同，用 ref1nd 标签切换适配文件
     if (($Version -match 'reF1nd' -or $Repo -match 'reF1nd') -and $buildTags -notmatch 'ref1nd') {
         $buildTags = "$buildTags,ref1nd"
     }
     Write-Host "  tags: $buildTags"
-    & $go build -buildmode=c-archive -tags $buildTags `
+    $runtimeOverlay = & (Join-Path $Root 'tools/go-runtime-overlay.ps1') -Go $go -Source $srcDir -Root $Root
+    & $go build "-overlay=$runtimeOverlay" -buildmode=c-archive -tags $buildTags `
         -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=$Version' -checklinkname=0" `
         -o $out ./ohosbridge
     if ($LASTEXITCODE -ne 0) { throw 'go build failed' }

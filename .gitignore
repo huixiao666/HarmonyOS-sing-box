@@ -8,6 +8,7 @@
 
 # native kernel archive (large, distribute via Release)
 harmony/Demo/entry/libs/arm64-v8a/*.a
+harmony/Demo/entry/libs/arm64-v8a/libsbbridge*.h
 
 # signing material
 *.p12

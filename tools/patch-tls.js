@@ -1,6 +1,5 @@
-// 把 libentry.so 里 R_AARCH64_TLS_TPREL64 重定位改成 R_AARCH64_NONE。
-// 原因：OpenHarmony 的 musl 动态加载器拒绝 dlopen 的模块里出现 initial-exec TLS 重定位，
-// 而 Go 运行时会生成一条 TPREL64。若该槽位未被实际使用（Go 的 cgo 回调路径），置空即可。
+// Validate OHOS loader compatibility. Runtime overlays must remove IE TLS
+// at source; never turn an unresolved TLS relocation into an offset of zero.
 const fs = require('fs');
 
 const R_AARCH64_TLS_TPREL64 = 1030;
@@ -18,7 +17,7 @@ const eShoff = Number(buf.readBigUInt64LE(0x28));
 const eShentsize = buf.readUInt16LE(0x3a);
 const eShnum = buf.readUInt16LE(0x3c);
 
-let patched = 0;
+let unsupported = 0;
 for (let i = 0; i < eShnum; i++) {
   const off = eShoff + i * eShentsize;
   const shType = buf.readUInt32LE(off + 4);
@@ -32,17 +31,13 @@ for (let i = 0; i < eShnum; i++) {
     const rInfo = Number(buf.readBigUInt64LE(ro + 8));
     const type = rInfo % 4294967296;
     if (type === R_AARCH64_TLS_TPREL64) {
-      const sym = Math.floor(rInfo / 4294967296);
-      buf.writeBigUInt64LE(0n, ro + 8); // type = R_AARCH64_NONE, sym = 0
-      patched++;
-      console.log(`patched rela at 0x${buf.readBigUInt64LE(ro).toString(16)} (sym=${sym})`);
+      unsupported++;
+      console.error(`unsupported initial-exec TLS at 0x${buf.readBigUInt64LE(ro).toString(16)}`);
     }
   }
 }
 
-if (patched > 0) {
-  fs.writeFileSync(file, buf);
-  console.log(`patched ${patched} TLS relocation(s) in ${file}`);
-} else {
-  console.log('no TLS relocation found, nothing to do');
+if (unsupported > 0) {
+  throw new Error(`Found ${unsupported} initial-exec TLS relocations; rebuild with the OHOS Go runtime overlay`);
 }
+console.log('OHOS dynamic TLS check passed: ' + file);

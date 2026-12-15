@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"syscall"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
@@ -19,13 +20,16 @@ import (
 	"github.com/sagernet/sing/common/logger"
 )
 
-// ohosPlatform 只实现"给 socket 绑物理网络"这一件事，
-// 其余能力一律关闭，让 sing-box 走自己的实现。
-type ohosPlatform struct{}
+// OHOS supplies physical-network binding and interface snapshots.
+// Unsupported platform capabilities continue to use the core implementations.
+type ohosPlatform struct{ networkManager adapter.NetworkManager }
 
-var _ adapter.PlatformInterface = ohosPlatform{}
+var _ adapter.PlatformInterface = (*ohosPlatform)(nil)
 
-func (ohosPlatform) Initialize(networkManager adapter.NetworkManager) error { return nil }
+func (p *ohosPlatform) Initialize(networkManager adapter.NetworkManager) error {
+	p.networkManager = networkManager
+	return nil
+}
 
 func (ohosPlatform) UsePlatformAutoDetectInterfaceControl() bool { return true }
 
@@ -34,8 +38,6 @@ func (ohosPlatform) UsePlatformAutoDetectInterfaceControl() bool { return true }
 // 从而避免 sing-box 自己的出站流量再次进入 tun（回环）。
 func (ohosPlatform) AutoDetectInterfaceControl(fd int) error {
 	rc := int(C.ohos_bind_socket(C.int(fd)))
-	// 诊断：确认每个出站 socket 是否真的被绑到物理网卡、返回值是多少
-	trace("bind fd=%d rc=%d", fd, rc)
 	if rc != 0 {
 		return fmt.Errorf("ohos_bind_socket(%d) rc=%d", fd, rc)
 	}
@@ -49,15 +51,20 @@ func (ohosPlatform) UsePlatformInterface() bool { return false }
 
 func (ohosPlatform) ProcessPlatformOptions(options option.TunPlatformOptions) error { return nil }
 
-func (ohosPlatform) UsePlatformDefaultInterfaceMonitor() bool { return false }
+func (ohosPlatform) UsePlatformDefaultInterfaceMonitor() bool { return true }
 
-func (ohosPlatform) CreateDefaultInterfaceMonitor(logger logger.Logger) tun.DefaultInterfaceMonitor {
-	return nil
+func (p *ohosPlatform) CreateDefaultInterfaceMonitor(logger logger.Logger) tun.DefaultInterfaceMonitor {
+	monitor := newPlatformInterfaceMonitor(readPlatformNetworks)
+	monitor.updateInterfaces = func() error { return p.networkManager.UpdateInterfaces() }
+	return monitor
 }
 
-func (ohosPlatform) UsePlatformNetworkInterfaces() bool { return false }
+func (ohosPlatform) UsePlatformNetworkInterfaces() bool { return true }
 
-func (ohosPlatform) NetworkInterfaces() ([]adapter.NetworkInterface, error) { return nil, nil }
+func (ohosPlatform) NetworkInterfaces() ([]adapter.NetworkInterface, error) {
+	state, err := readPlatformNetworks()
+	return state.Interfaces, err
+}
 
 func (ohosPlatform) UnderNetworkExtension() bool { return false }
 
@@ -110,7 +117,7 @@ func (ohosPlatform) LookupSFTPServer() (string, error) { return "", nil }
 
 func (ohosPlatform) ReadSystemSSHHostKey() ([]byte, error) { return nil, nil }
 
-func (ohosPlatform) TailscaleHostname() string { return "" }
+func (ohosPlatform) TailscaleHostname() string { return "sing-box-ohos" }
 
 func (ohosPlatform) UsePlatformBridge() bool { return false }
 
@@ -127,4 +134,21 @@ func (ohosPlatform) CreateAutoRedirect(options adapter.AutoRedirectOptions) (ada
 //export SBCaptureDefaultNet
 func SBCaptureDefaultNet() C.int {
 	return C.ohos_capture_default_net()
+}
+
+func prepareWarpNetwork() error {
+	if rc := int(C.ohos_capture_default_net()); rc != 0 {
+		return fmt.Errorf("capture physical network: %d", rc)
+	}
+	return nil
+}
+
+func warpSocketControl(_, _ string, conn syscall.RawConn) error {
+	var bindError error
+	if err := conn.Control(func(fd uintptr) {
+		bindError = (ohosPlatform{}).AutoDetectInterfaceControl(int(fd))
+	}); err != nil {
+		return err
+	}
+	return bindError
 }

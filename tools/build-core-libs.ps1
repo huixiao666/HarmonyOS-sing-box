@@ -4,7 +4,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [string]$OutName = 'libsbbridge.a',
-    [string]$Tags = 'with_gvisor,with_quic,with_utls,with_clash_api,with_tailscale,with_wireguard,with_dhcp,with_acme',
+    [string]$Tags = 'with_gvisor,with_quic,with_utls,with_clash_api,with_tailscale,with_wireguard,with_dhcp,with_acme,with_openvpn',
     [string]$Root = '',
     [switch]$NoCopy
 )

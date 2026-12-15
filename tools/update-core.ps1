@@ -162,7 +162,7 @@ try {
     # Tailscale 是工具页端点能力必需项；其余标签可用 -Tags 覆盖。
     $buildTags = $Tags
     if (-not $buildTags) {
-        $buildTags = 'with_gvisor,with_quic,with_utls,with_clash_api,with_tailscale,with_wireguard,with_dhcp,with_acme'
+        $buildTags = 'with_gvisor,with_quic,with_utls,with_clash_api,with_tailscale,with_wireguard,with_dhcp,with_acme,with_openvpn'
     }
     # reF1nd 分支的 PlatformInterface 签名不同，用 ref1nd 标签切换适配文件
     if (($Version -match 'reF1nd' -or $Repo -match 'reF1nd') -and $buildTags -notmatch 'ref1nd') {

@@ -158,7 +158,7 @@ def main():
         target_flags = f'--target=aarch64-linux-ohos --sysroot={ndk / "sysroot"}'
         env.update(GOOS='linux', GOARCH='arm64', CGO_ENABLED='1', CC=str(clang),
                    CGO_CFLAGS=target_flags + ' -D__MUSL__', CGO_LDFLAGS=target_flags + ' -fuse-ld=lld')
-        tags = 'with_gvisor,with_quic,with_utls,with_clash_api,with_tailscale,with_wireguard,with_dhcp,with_acme'
+        tags = 'with_gvisor,with_quic,with_utls,with_clash_api,with_tailscale,with_wireguard,with_dhcp,with_acme,with_openvpn'
         if variant == 'ref1nd':
             tags += ',ref1nd'
         output = args.output_dir.resolve() / filename

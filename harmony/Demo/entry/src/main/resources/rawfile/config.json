@@ -247,6 +247,21 @@
   ],
   "inbounds": [
     {
+      "type": "tun",
+      "tag": "tun-in",
+      "mtu": 1400,
+      "address": "30.0.0.1/30",
+      "dns_mode": "hijack",
+      "auto_route": true,
+      "route_exclude_address": [
+        "192.168.0.0/16",
+        "172.16.0.0/12",
+        "10.0.0.0/8"
+      ],
+      "udp_timeout": "5m0s",
+      "udp_nat_max": 4096
+    },
+    {
       "type": "mixed",
       "tag": "mixed-in",
       "listen": "127.0.0.1",
@@ -262,54 +277,9 @@
       "type": "selector",
       "tag": "📦 sing-box",
       "outbounds": [
-        "🟢 自动-测速",
-        "🔵 自动-稳定",
-        "节点1",
-        "节点2",
-        "节点3",
-        "节点4",
-        "节点5",
-        "节点6",
-        "节点7",
-        "节点8"
+        "DIRECT"
       ],
-      "default": "🟢 自动-测速"
-    },
-    {
-      "type": "urltest",
-      "tag": "🟢 自动-测速",
-      "outbounds": [
-        "节点1",
-        "节点2",
-        "节点3",
-        "节点4",
-        "节点5",
-        "节点6",
-        "节点7",
-        "节点8"
-      ],
-      "url": "http://www.gstatic.com/generate_204",
-      "interval": "3m0s",
-      "tolerance": 30,
-      "idle_timeout": "20m0s"
-    },
-    {
-      "type": "urltest",
-      "tag": "🔵 自动-稳定",
-      "outbounds": [
-        "节点1",
-        "节点2",
-        "节点3",
-        "节点4",
-        "节点5",
-        "节点6",
-        "节点7",
-        "节点8"
-      ],
-      "url": "http://www.gstatic.com/generate_204",
-      "interval": "5m0s",
-      "tolerance": 50,
-      "idle_timeout": "30m0s"
+      "default": "DIRECT"
     },
     {
       "type": "selector",
@@ -390,190 +360,6 @@
     {
       "type": "block",
       "tag": "❌ REJECT-DROP"
-    },
-    {
-      "type": "vless",
-      "tag": "节点1",
-      "server": "node1.example.com",
-      "server_port": 2096,
-      "uuid": "00000000-0000-0000-0000-000000000000",
-      "network": "tcp",
-      "tls": {
-        "enabled": true,
-        "server_name": "example.com",
-        "utls": {
-          "enabled": true,
-          "fingerprint": "chrome"
-        }
-      },
-      "transport": {
-        "type": "ws",
-        "path": "/",
-        "headers": {
-          "Host": "example.com"
-        }
-      }
-    },
-    {
-      "type": "vless",
-      "tag": "节点2",
-      "server": "node2.example.com",
-      "server_port": 2096,
-      "uuid": "00000000-0000-0000-0000-000000000000",
-      "network": "tcp",
-      "tls": {
-        "enabled": true,
-        "server_name": "example.com",
-        "utls": {
-          "enabled": true,
-          "fingerprint": "chrome"
-        }
-      },
-      "transport": {
-        "type": "ws",
-        "path": "/",
-        "headers": {
-          "Host": "example.com"
-        }
-      }
-    },
-    {
-      "type": "vless",
-      "tag": "节点3",
-      "server": "node3.example.com",
-      "server_port": 2083,
-      "uuid": "00000000-0000-0000-0000-000000000000",
-      "network": "tcp",
-      "tls": {
-        "enabled": true,
-        "server_name": "example.com",
-        "utls": {
-          "enabled": true,
-          "fingerprint": "chrome"
-        }
-      },
-      "transport": {
-        "type": "ws",
-        "path": "/",
-        "headers": {
-          "Host": "example.com"
-        }
-      }
-    },
-    {
-      "type": "vless",
-      "tag": "节点4",
-      "server": "node4.example.com",
-      "server_port": 2087,
-      "uuid": "00000000-0000-0000-0000-000000000000",
-      "network": "tcp",
-      "tls": {
-        "enabled": true,
-        "server_name": "example.com",
-        "utls": {
-          "enabled": true,
-          "fingerprint": "chrome"
-        }
-      },
-      "transport": {
-        "type": "ws",
-        "path": "/",
-        "headers": {
-          "Host": "example.com"
-        }
-      }
-    },
-    {
-      "type": "vless",
-      "tag": "节点5",
-      "server": "node5.example.com",
-      "server_port": 8443,
-      "uuid": "00000000-0000-0000-0000-000000000000",
-      "network": "tcp",
-      "tls": {
-        "enabled": true,
-        "server_name": "example.com",
-        "utls": {
-          "enabled": true,
-          "fingerprint": "chrome"
-        }
-      },
-      "transport": {
-        "type": "ws",
-        "path": "/",
-        "headers": {
-          "Host": "example.com"
-        }
-      }
-    },
-    {
-      "type": "vless",
-      "tag": "节点6",
-      "server": "node6.example.com",
-      "server_port": 8443,
-      "uuid": "00000000-0000-0000-0000-000000000000",
-      "network": "tcp",
-      "tls": {
-        "enabled": true,
-        "server_name": "example.com",
-        "utls": {
-          "enabled": true,
-          "fingerprint": "chrome"
-        }
-      },
-      "transport": {
-        "type": "ws",
-        "path": "/",
-        "headers": {
-          "Host": "example.com"
-        }
-      }
-    },
-    {
-      "type": "vless",
-      "tag": "节点7",
-      "server": "node7.example.com",
-      "server_port": 8443,
-      "uuid": "00000000-0000-0000-0000-000000000000",
-      "network": "tcp",
-      "tls": {
-        "enabled": true,
-        "server_name": "example.com",
-        "utls": {
-          "enabled": true,
-          "fingerprint": "chrome"
-        }
-      },
-      "transport": {
-        "type": "ws",
-        "path": "/",
-        "headers": {
-          "Host": "example.com"
-        }
-      }
-    },
-    {
-      "type": "vless",
-      "tag": "节点8",
-      "server": "node8.example.com",
-      "server_port": 2096,
-      "uuid": "00000000-0000-0000-0000-000000000000",
-      "network": "tcp",
-      "tls": {
-        "enabled": true,
-        "server_name": "example.com",
-        "utls": {
-          "enabled": true,
-          "fingerprint": "chrome"
-        }
-      },
-      "transport": {
-        "type": "ws",
-        "path": "/",
-        "headers": {
-          "Host": "example.com"
-        }
-      }
     }
   ],
   "route": {
@@ -634,6 +420,21 @@
         "outbound": "DIRECT"
       },
       {
+        "ip_cidr": [
+          "36.156.231.30/32",
+          "116.205.40.114/32"
+        ],
+        "outbound": "DIRECT"
+      },
+      {
+        "package_name": [
+          "com.android.vending",
+          "com.google.android.gms",
+          "com.google.android.gsf"
+        ],
+        "outbound": "📦 sing-box"
+      },
+      {
         "domain_suffix": [
           ".googlevideo.com",
           ".googleusercontent.com",
@@ -664,6 +465,37 @@
       {
         "domain_suffix": "cdn.jsdelivr.net",
         "outbound": "DIRECT"
+      },
+      {
+        "package_name": [
+          "com.deepseek.chat",
+          "com.tencent.mm",
+          "com.tencent.mobileqq",
+          "com.taobao.taobao",
+          "com.eg.android.AlipayGphone",
+          "com.ss.android.ugc.aweme",
+          "com.sohu.inputmethod.sogou.xiaomi",
+          "tv.danmaku.bili",
+          "com.baidu.searchbox",
+          "com.xunmeng.pinduoduo",
+          "com.sina.weibo",
+          "com.xingin.xhs",
+          "com.kuaishou.nebula",
+          "com.zhihu.android",
+          "com.tencent.qqlive",
+          "com.qiyi.video",
+          "com.alibaba.android.rimet",
+          "com.jingdong.app.mall",
+          "com.sankuai.meituan",
+          "com.douban.frodo",
+          "com.UCMobile",
+          "com.tencent.wework",
+          "com.netease.cloudmusic",
+          "cn.wps.moffice_eng",
+          "com.unionpay",
+          "com.bankcomm."
+        ],
+        "outbound": "🇨🇳 国内流量"
       },
       {
         "rule_set": "microsoft-cn",
@@ -705,6 +537,16 @@
           "185.76.151.0/24"
         ],
         "outbound": "📠 Telegram"
+      },
+      {
+        "package_name": [
+          "com.android.vending",
+          "com.google.android.gms",
+          "com.google.android.gsf",
+          "com.google.android.providers.downloads",
+          "com.google.android.providers.downloads.ui"
+        ],
+        "outbound": "🧭 Google Services"
       },
       {
         "rule_set": "geosite-googlefcm",
@@ -750,6 +592,35 @@
           ".android.com"
         ],
         "outbound": "📦 sing-box"
+      },
+      {
+        "package_name": [
+          "ai.perplexity.app.android",
+          "com.chrome.beta",
+          "com.larus.wolf",
+          "com.twitter.android",
+          "com.google.android.youtube",
+          "com.google.android.apps.maps",
+          "com.instagram.android",
+          "com.facebook.katana",
+          "com.facebook.orca",
+          "com.whatsapp",
+          "org.telegram.messenger",
+          "org.telegram.group",
+          "com.discord",
+          "com.reddit.frontpage",
+          "com.spotify.music",
+          "com.netflix.mediaclient",
+          "com.google.android.gm",
+          "com.google.android.apps.docs",
+          "com.google.android.apps.photos",
+          "com.google.android.apps.translate",
+          "com.google.android.keep",
+          "com.snapchat.android",
+          "com.tiktok.",
+          "com.valourifyv12."
+        ],
+        "outbound": "📦 sing-box"
       }
     ],
     "rule_set": [
@@ -777,14 +648,14 @@
           "geosite-googlefcm",
           "geosite-category-ads-all"
         ],
-        "path": "__RULES_DIR__/{tag}.srs"
+        "path": "/data/storage/el2/base/haps/entry/files/official/abc/{tag}.srs"
       },
       {
         "type": "local",
         "tag": [
           "AWAvenue-Ads"
         ],
-        "path": "__RULES_DIR__/{tag}.json"
+        "path": "/data/storage/el2/base/haps/entry/files/official/abc/{tag}.json"
       }
     ],
     "final": "🚦 FINAL",
@@ -798,12 +669,6 @@
       "path": "__FILES_DIR__/cache.db",
       "store_dns": true,
       "store_fakeip": true
-    },
-    "clash_api": {
-      "external_controller": "127.0.0.1:9090",
-      "access_control_allow_origin": [
-        "*"
-      ]
     }
   }
 }

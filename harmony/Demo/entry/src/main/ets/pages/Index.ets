@@ -23,6 +23,7 @@ import { prepareKernelConfig, trimKernelLogs, getKernelLogLevel, setKernelLogLev
 import { SubItem, loadSubscriptions, saveSubscriptions, buildSubscriptionConfig,
   completeSubscriptionConfig, renderSubscriptionConfig, downloadSubscription, writeProviderFile, providerFilePath, fetchSubscriptionUsage, parseSubscriptionUsage, SubUsage,
   formatBytes, parseNodeLinks, buildStaticSubscriptionConfig, sanitizeTag } from '../common/Subscriptions';
+import { downloadOvpnText, convertOvpnToSingBoxConfig, isOvpnText, resolveOvpnHosts } from '../common/OvpnImport';
 import { VpnStateInfo, readVpnState, isVpnDesired, writeVpnDesired, isUiBackground,
   writeTextAtomic,
   VPN_PHASE_STARTING, VPN_PHASE_RUNNING, VPN_PHASE_FAILED, VPN_PHASE_STOPPED } from '../common/VpnState';
@@ -381,6 +382,12 @@ struct Index {
   /** 编辑页的 JSON 实时校验结果（'' 表示合法） */
   @State editorError: string = '';
   @State showConfigPanel: boolean = false;
+  @State showOvpnDialog: boolean = false;
+  @State ovpnUrl: string = '';
+  @State ovpnUser: string = '';
+  @State ovpnPass: string = '';
+  @State ovpnBusy: boolean = false;
+  @State ovpnError: string = '';
   @State showService: boolean = false;
   @State vpnOn: boolean = false;
   @State serviceMsg: string = '未启用';
@@ -744,6 +751,9 @@ struct Index {
       }
       if (this.showConfigPanel) {
         this.ConfigMenu()
+      }
+      if (this.showOvpnDialog) {
+        this.OvpnDialog()
       }
       if (this.showDashSettings) {
         this.DashSettings()
@@ -5857,6 +5867,22 @@ struct Index {
             this.showConfigList = false;
             this.openSubscriptions();
           })
+
+          Row({ space: 12 }) {
+            this.Icon($r('app.media.ic_upload'), 18, 0.8)
+            Text('导入 OpenVPN（.ovpn）').fontSize(15).fontColor(TEXT)
+            Blank()
+            Image($r('app.media.ic_chevron')).width(13).height(13).opacity(0.3)
+          }
+          .width('100%')
+          .height(52)
+          .padding({ left: 14, right: 14 })
+          .borderRadius(14)
+          .backgroundColor(CARD)
+          .onClick(() => {
+            this.showConfigList = false;
+            this.openOvpnDialog();
+          })
         }
         .width('100%')
         .padding({ left: 16, right: 16, bottom: 24 })
@@ -5982,6 +6008,27 @@ struct Index {
           this.openSubscriptions();
         })
 
+        Row({ space: 14 }) {
+          Image($r('app.media.ic_upload')).width(19).height(19).opacity(0.9)
+          Column({ space: 3 }) {
+            Text('OpenVPN（.ovpn 链接）').fontSize(16).fontColor(TEXT)
+            Text('粘贴 .ovpn 链接，下载后自动转成配置').fontSize(11).fontColor(TEXT_DIM)
+          }
+          .alignItems(HorizontalAlign.Start)
+          Blank()
+          Image($r('app.media.ic_chevron')).width(15).height(15).opacity(0.35)
+        }
+        .width('100%')
+        .height(64)
+        .padding({ left: 16, right: 16 })
+        .borderRadius(14)
+        .backgroundColor(CARD_INNER)
+        .margin({ top: 8 })
+        .onClick(() => {
+          this.showConfigPanel = false;
+          this.openOvpnDialog();
+        })
+
         Button('取消')
           .width('100%')
           .height(46)
@@ -5994,6 +6041,105 @@ struct Index {
       }
       .width('92%')
       .padding({ left: 16, right: 16, bottom: 16 })
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
+  }
+
+  // ---------------- OpenVPN (.ovpn) 下载导入 ----------------
+
+  @Builder
+  OvpnDialog() {
+    Column() {
+      Column({ space: 10 }) {
+        Row() {
+          Text('导入 OpenVPN（.ovpn）').fontSize(17).fontColor(TEXT)
+          Blank()
+          Text('关闭').fontSize(14).fontColor(TEXT_DIM).onClick(() => {
+            if (!this.ovpnBusy) {
+              this.showOvpnDialog = false;
+            }
+          })
+        }
+        .width('100%')
+
+        Text('粘贴 .ovpn 文件的下载链接（VPN Gate 页面上的「OpenVPN 配置文件」链接也行）。下载后自动转换成 sing-box 配置。')
+          .fontSize(12).fontColor(TEXT_DIM).width('100%')
+
+        TextInput({ text: this.ovpnUrl, placeholder: 'https://…/config.ovpn' })
+          .width('100%').height(48).fontSize(14).fontColor(TEXT).placeholderColor(TEXT_DIM)
+          .backgroundColor(CARD_INNER).borderRadius(12)
+          .onChange((v: string) => {
+            this.ovpnUrl = v;
+            this.ovpnError = '';
+          })
+
+        Row({ space: 8 }) {
+          TextInput({ text: this.ovpnUser, placeholder: '用户名（可选）' })
+            .layoutWeight(1).height(44).fontSize(13).fontColor(TEXT).placeholderColor(TEXT_DIM)
+            .backgroundColor(CARD_INNER).borderRadius(12)
+            .onChange((v: string) => {
+              this.ovpnUser = v;
+              this.ovpnError = '';
+            })
+          TextInput({ text: this.ovpnPass, placeholder: '密码（可选）' })
+            .layoutWeight(1).height(44).fontSize(13).fontColor(TEXT).placeholderColor(TEXT_DIM)
+            .type(InputType.Password)
+            .backgroundColor(CARD_INNER).borderRadius(12)
+            .onChange((v: string) => {
+              this.ovpnPass = v;
+              this.ovpnError = '';
+            })
+        }
+        .width('100%')
+
+        Text('VPN Gate 的配置会自动用公开账号 vpn / vpn；其它需要认证的服务请在上面填写。')
+          .fontSize(11).fontColor(TEXT_DIM).width('100%')
+
+        if (this.ovpnError !== '') {
+          Text(this.ovpnError).fontSize(12).fontColor($r('app.color.danger')).width('100%')
+        }
+
+        Button('选择本地 .ovpn 文件')
+          .width('100%')
+          .height(42)
+          .backgroundColor(CARD_BTN)
+          .fontColor(TEXT)
+          .enabled(!this.ovpnBusy)
+          .onClick(() => {
+            this.ovpnPickFile();
+          })
+
+        Row({ space: 10 }) {
+          Button('取消')
+            .layoutWeight(1)
+            .height(44)
+            .backgroundColor(CARD_BTN)
+            .fontColor(TEXT)
+            .enabled(!this.ovpnBusy)
+            .onClick(() => {
+              if (!this.ovpnBusy) {
+                this.showOvpnDialog = false;
+              }
+            })
+          Button(this.ovpnBusy ? '下载中…' : '下载并导入')
+            .layoutWeight(1)
+            .height(44)
+            .backgroundColor(ACCENT)
+            .enabled(!this.ovpnBusy)
+            .onClick(() => {
+              this.ovpnDownloadAndImport();
+            })
+        }
+        .width('100%')
+      }
+      .width('88%')
+      .padding(18)
       .backgroundColor(CARD)
       .borderRadius(22)
     }
@@ -7601,6 +7747,92 @@ struct Index {
     this.refreshConfigs();
     this.saveUiSettings();
     toast('已删除 ' + name.replace('.json', ''));
+  }
+
+  private openOvpnDialog(): void {
+    this.ovpnUrl = '';
+    this.ovpnUser = '';
+    this.ovpnPass = '';
+    this.ovpnError = '';
+    this.ovpnBusy = false;
+    this.showOvpnDialog = true;
+  }
+
+  private looksVpnGateHint(url: string, text: string): boolean {
+    const s: string = (url + '\n' + text).toLowerCase();
+    return s.includes('vpngate') || s.includes('opengw.net') || s.includes('softether');
+  }
+
+  private async commitOvpn(ovpnText: string, url: string): Promise<void> {
+    let user: string = this.ovpnUser.trim();
+    let pass: string = this.ovpnPass;
+    if (user === '' && pass === '' && this.looksVpnGateHint(url, ovpnText)) {
+      // VPN Gate 的 .ovpn 里 auth-user-pass 是注释掉的，但服务器实际要 vpn / vpn（实测）
+      user = 'vpn';
+      pass = 'vpn';
+    }
+    const ipMap: Record<string, string> = await resolveOvpnHosts(ovpnText);
+    const ctx2: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    const rawTpl: Uint8Array = ctx2.resourceManager.getRawFileContentSync('config.json');
+    const tplText: string = util.TextDecoder.create('utf-8').decodeToString(rawTpl);
+    const res = convertOvpnToSingBoxConfig(ovpnText, user, pass, ipMap, tplText);
+    JSON.parse(res.config);
+    const name: string = this.nextConfigName('OpenVPN');
+    this.writeTo(name, res.config);
+    this.activeConfig = name;
+    this.editingFile = name;
+    this.refreshConfigs();
+    this.saveUiSettings();
+    this.showOvpnDialog = false;
+    this.ovpnUrl = '';
+    this.ovpnUser = '';
+    this.ovpnPass = '';
+    toast('已导入 ' + name.replace('.json', '') + '：' + res.summary.server + ':' + res.summary.port + ' ' + res.summary.network);
+  }
+
+  private async ovpnDownloadAndImport(): Promise<void> {
+    if (this.ovpnBusy) {
+      return;
+    }
+    const url: string = this.ovpnUrl.trim();
+    if (url === '') {
+      this.ovpnError = '请输入 .ovpn 链接';
+      return;
+    }
+    this.ovpnBusy = true;
+    this.ovpnError = '';
+    try {
+      const text: string = await downloadOvpnText(url);
+      await this.commitOvpn(text, url);
+    } catch (e) {
+      this.ovpnError = '导入失败：' + (e as Error).message;
+    }
+    this.ovpnBusy = false;
+  }
+
+  private async ovpnPickFile(): Promise<void> {
+    if (this.ovpnBusy) {
+      return;
+    }
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      const dp: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
+      const opts: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
+      opts.maxSelectNumber = 1;
+      opts.fileSuffixFilters = ['.ovpn'];
+      const uris: string[] = await dp.select(opts);
+      if (uris.length === 0) {
+        return;
+      }
+      const content: string = this.readUriText(uris[0]);
+      if (!isOvpnText(content)) {
+        this.ovpnError = '选择的文件不是 .ovpn 配置';
+        return;
+      }
+      await this.commitOvpn(content, uris[0]);
+    } catch (e) {
+      this.ovpnError = '读取失败：' + (e as Error).message;
+    }
   }
 
   private async importConfig(): Promise<void> {

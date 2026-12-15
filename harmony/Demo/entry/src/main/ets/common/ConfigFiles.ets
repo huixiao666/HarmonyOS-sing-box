@@ -21,10 +21,13 @@ export function stageConfigurationBackup(directory: string, destination: string,
     if (fs.accessSync(source) && fs.statSync(source).isFile()) { fs.copyFileSync(source, destination + '/' + name); }
   }
   if (providers.length > 0) { fs.mkdirSync(destination + '/providers'); }
+  // 路径分隔符归一化：Windows 上 path.join 产出反斜杠，而目录前缀用的是 '/'。
+  const normalizedDirectory: string = directory.replace(/\\/g, '/');
   for (const source of providers) {
-    const prefix: string = directory + '/providers/';
-    if (!source.startsWith(prefix)) { continue; }
-    const name: string = source.substring(prefix.length);
+    const normalizedSource: string = source.replace(/\\/g, '/');
+    const prefix: string = normalizedDirectory + '/providers/';
+    if (!normalizedSource.startsWith(prefix)) { continue; }
+    const name: string = normalizedSource.substring(prefix.length);
     if (name.includes('/') || name.includes('\\') || name === '..') { continue; }
     if (fs.accessSync(source) && fs.statSync(source).isFile()) { fs.copyFileSync(source, destination + '/providers/' + name); }
   }

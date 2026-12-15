@@ -3,6 +3,7 @@
 import importlib.util
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -12,6 +13,7 @@ spec.loader.exec_module(kernels)
 
 
 class GvisorPatchTest(unittest.TestCase):
+    @unittest.skipIf(sys.platform == 'win32', 'real OS FD semantics rely on unix syscall.Fstat; run on Linux/macOS')
     def test_supported_upstream_forms_and_fd_errors(self):
         for result in ['err', 'fmt.Errorf("unix.Fstat(%v,...) failed: %v", fd, err)']:
             with self.subTest(result=result), tempfile.TemporaryDirectory() as temp:

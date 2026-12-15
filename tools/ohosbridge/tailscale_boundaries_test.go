@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -346,7 +347,8 @@ func TestControlSocketProtocolErrorsAndRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0600 {
+	// Windows does not apply Unix socket permission bits (Mode().Perm() reports 0666).
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 		t.Fatalf("private socket permissions: %v", info.Mode())
 	}
 	if _, err = newTailscaleControl(context.Background(), nil, directory, true); err == nil {

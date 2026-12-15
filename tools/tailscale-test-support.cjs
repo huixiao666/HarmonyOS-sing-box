@@ -24,6 +24,8 @@ function common(file, fileIo) {
   if (name === '@kit.ArkTS') return { util: {}, buffer: {} };
   if (name === '@kit.NetworkKit') return { http: {} };
   if (name === '@kit.LocalizationKit') return {};
+  // 1.0.31 KernelConfig 从 VpnState 取两个状态文件名常量（merges PR#2 后的新增 import）
+  if (name === './VpnState') return { VPN_DESIRED_FILE: 'vpn-desired.json', UI_BG_FILE: 'ui-bg' };
   throw Error('Unexpected import ' + name);
  } }, file);
 }

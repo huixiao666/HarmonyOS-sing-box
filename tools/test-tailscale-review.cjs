@@ -138,11 +138,11 @@ async function subscriptionControllers() {
  const item={name:'example',config:'example.json',tag:'example',url:'https://example.com',interval:'24h',mode:'full'};
  const {Index}=compiled('export class Index {\n'+methods('pages/Index',['updateSubscription','rebuildSubscriptionConfigs','listConfigs'])+'\n}',{
   fs:{accessSync:p=>p.replace('/data/','') in files,readTextSync:()=>files.provider,statSync:()=>({isFile:()=>true}),listFileSync:()=>['example.json','tailscale-terminal.json','vpn-state.json','ui-settings.json']},
-  renderSubscriptionConfig:sub.renderSubscriptionConfig,downloadSubscription:async()=>downloaded,providerFilePath:()=>'/provider',
+  renderSubscriptionConfig:sub.renderSubscriptionConfig,downloadSubscription:async()=>({content:downloaded,usage:null}),providerFilePath:()=>'/provider',
   writeProviderFile:(_d,_i,c)=>{files.provider=c;},saveSubscriptions:()=>{},toast:t=>toasts.push(t),isKernelConfigFile:common('ConfigFiles',{}).isKernelConfigFile
  });
  const controller=Object.assign(new Index(),{subs:[item],ctxDir:()=>'/data',isOfficialKernel:()=>false,subConfigTemplate:()=>template,
-  writeTo:(name,content)=>{files[name]=content;},loadSubUsage:()=>{}});
+  writeTo:(name,content)=>{files[name]=content;},loadSubUsage:()=>{},subUpdating:[],markSubUpdated:()=>{},applySubUsage:()=>{}});
  await controller.updateSubscription(item);assert.equal(JSON.parse(files['example.json']).route,undefined,'full JSON update retained old route');
  downloaded='socks://node.example.com:1080';const before=files['example.json'];await controller.updateSubscription(item);
  assert.equal(files['example.json'],before);assert(toasts.at(-1).startsWith('更新失败：'),'invalid full source reported success');

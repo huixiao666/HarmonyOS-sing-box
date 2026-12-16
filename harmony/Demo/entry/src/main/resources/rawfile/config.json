@@ -648,14 +648,14 @@
           "geosite-googlefcm",
           "geosite-category-ads-all"
         ],
-        "path": "/data/storage/el2/base/haps/entry/files/official/abc/{tag}.srs"
+          "path": "__RULES_DIR__/{tag}.srs"
       },
       {
         "type": "local",
         "tag": [
           "AWAvenue-Ads"
         ],
-        "path": "/data/storage/el2/base/haps/entry/files/official/abc/{tag}.json"
+          "path": "__RULES_DIR__/{tag}.json"
       }
     ],
     "final": "🚦 FINAL",

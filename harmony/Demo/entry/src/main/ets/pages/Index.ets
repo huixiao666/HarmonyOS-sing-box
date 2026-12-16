@@ -18,8 +18,9 @@ import { FaultLogger } from '@kit.PerformanceAnalysisKit';
 import { ClashApi, ProxyEntry, toast, parseProxies } from '../common/ClashApi';
 import { prepareKernelConfig, trimKernelLogs, getKernelLogLevel, setKernelLogLevel,
   buildVpnConfigFromActive, proxyOnlyConfig, getActiveKernel, setActiveKernel, kernelDir, migrateLegacyLayout, fixLegacyPaths,
+  validateKernelConfig,
   trimRuntimeLog, trimCacheFile, trimLogsByTable, vpnClashApiBase, vpnClashController,
-  KERNEL_REF1ND, KERNEL_OFFICIAL, KernelApi } from '../common/KernelConfig';
+  KERNEL_REF1ND, KERNEL_OFFICIAL, KernelApi, readClashSecret } from '../common/KernelConfig';
 import { SubItem, loadSubscriptions, saveSubscriptions, buildSubscriptionConfig,
   completeSubscriptionConfig, renderSubscriptionConfig, downloadSubscription, writeProviderFile, providerFilePath, fetchSubscriptionUsage, parseSubscriptionUsage, SubUsage,
   formatBytes, parseNodeLinks, buildStaticSubscriptionConfig, sanitizeTag } from '../common/Subscriptions';
@@ -32,6 +33,7 @@ import { watchdogLog, consumeRestartBudget,
   resetRestartBudget, clearAllRestartBudget } from '../common/Resilience';
 import { WarpEndpoint, WarpPoll, WARP_STATE_IDLE, WARP_STATE_RUNNING,
   WARP_STATE_DONE, WARP_STATE_FAILED, buildWarpMasqueConfig } from '../common/Warp';
+import { BpSize, BreakpointWatcher, breakpointOf, screenWidthVp } from '../common/Breakpoints';
 
 // 语义色全部走资源（base 为浅色、dark 为深色），跟随系统深浅色自动切换
 const BG: ResourceColor = $r('app.color.bg');
@@ -188,6 +190,22 @@ struct Index {
   @StorageLink('tailscaleOpen') @Watch('openTailscaleTools') tailscaleOpen: string = '';
   @State tab: number = 0;
   private openTailscaleTools(): void { if (this.tailscaleOpen) { this.tab = 2; } }
+  /**
+   * 响应式断点（鸿蒙 7.0 多设备适配）。
+   *
+   * 应用声明了 tablet 设备类型，但之前没有任何断点逻辑 —— 平板/折叠屏上只是把
+   * 手机布局等比放大：内容被拉得过宽、一行塞下过多元素、点按目标过大。
+   *
+   * 三档（vp）：sm < 600（手机竖屏） / md 600~840（折叠展开、手机横屏） /
+   *            lg >= 840（平板、2in1、折叠屏完全展开）。
+   *
+   * 用 @State 而非普通字段：断点变化要触发整页重排。
+   */
+  @State bpSize: string = BpSize.SM;
+  /** 当前窗口宽度（vp），用于按比例算内容最大宽度等 */
+  @State windowWidthVp: number = 360;
+  /** 断点监听器（非状态，避免参与 diff） */
+  private bpWatcher: BreakpointWatcher | undefined = undefined;
   @State running: boolean = false;
   @State starting: boolean = false;
   @State statusText: string = '未启动';
@@ -280,7 +298,7 @@ struct Index {
   @State crashLoading: boolean = false;
   @State memLimit: boolean = false;
   @State powerReport: boolean = false;
-  @State qUrl: string = 'http://www.gstatic.com/generate_204';
+  @State qUrl: string = 'https://www.gstatic.com/generate_204';
   @State qSerial: boolean = true;
   @State qHttp3: boolean = false;
   @State qMax: number = 30;
@@ -509,9 +527,39 @@ struct Index {
    */
   private vpnStarting: boolean = false;
 
+  /**
+   * 启动响应式断点监听。
+   *
+   * 之前整个工程没有 aboutToAppear（初始化靠 @State 默认值 + 定时器轮询），
+   * 这里补上是为了拿窗口尺寸 —— 断点必须在首帧前确定，否则大屏上会先按
+   * 手机布局渲染一帧再跳变。
+   *
+   * 先用屏幕宽度给个初值（不依赖窗口），再用 BreakpointWatcher 精化：
+   * 窗口宽度和屏幕宽度在分屏/自由窗口下不一样，以窗口为准。
+   */
+  aboutToAppear(): void {
+    const initialWidth: number = screenWidthVp();
+    this.windowWidthVp = initialWidth;
+    this.bpSize = breakpointOf(initialWidth);
+    this.bpWatcher = new BreakpointWatcher(getContext(this), (bp: BpSize, widthVp: number): void => {
+      if (this.disposed) {
+        return;
+      }
+      this.bpSize = bp;
+      this.windowWidthVp = widthVp;
+    });
+    // start() 是 async：失败只会在内部降级为 SM，不影响主流程
+    this.bpWatcher.start();
+  }
+
   aboutToDisappear(): void {
     // 先置销毁标记，再清定时器：即使有回调正在排队，也不会继续更新已销毁页面的状态
     this.disposed = true;
+    // 解绑窗口尺寸监听，否则窗口销毁后仍会回调到已销毁页面
+    if (this.bpWatcher !== undefined) {
+      this.bpWatcher.stop();
+      this.bpWatcher = undefined;
+    }
     this.unwatchNetChanges();
     // 自检代数 +1，让已经排队但还没执行的 25 秒回调作废
     this.warpTunnelGen++;
@@ -675,25 +723,36 @@ struct Index {
 
   build() {
     Stack({ alignContent: Alignment.BottomEnd }) {
-      Column() {
-        if (this.tab === 0) {
-          this.Dashboard()
-        } else if (this.tab === 1) {
-          this.LogsPage()
-        } else if (this.tab === 2) {
-          this.ToolsPage()
-        } else {
-          this.SettingsPage()
-        }
+      // 大屏（lg）上把内容限制在 840vp 并居中：
+      // 平板/折叠屏展开后若继续 100% 拉满，卡片会被拉得极宽、文字行过长难读，
+      // 这正是「没有响应式适配」最典型的症状。
+      // sm/md 不限制（手机与折叠屏展开后宽度都在可读范围内）。
+      Row() {
+        Column() {
+          if (this.tab === 0) {
+            this.Dashboard()
+          } else if (this.tab === 1) {
+            this.LogsPage()
+          } else if (this.tab === 2) {
+            this.ToolsPage()
+          } else {
+            this.SettingsPage()
+          }
 
-        if (this.running || this.vpnOn || this.starting) {
-          this.StatusBar()
-        }
+          if (this.running || this.vpnOn || this.starting) {
+            this.StatusBar()
+          }
 
-        this.TabBar()
+          this.TabBar()
+        }
+        .width('100%')
+        // 用有限大值而非 Infinity：constraintSize 传 Infinity 在部分版本会算出 NaN
+        .constraintSize({ maxWidth: this.bpSize === BpSize.LG ? 840 : 10000 })
+        .height('100%')
       }
       .width('100%')
       .height('100%')
+      .justifyContent(FlexAlign.Center)
       .backgroundColor(BG)
 
       if (!this.running && !this.vpnOn && !this.starting && this.tab === 0) {
@@ -3699,7 +3758,9 @@ struct Index {
         .layoutWeight(1)
         .javaScriptAccess(true)
         .domStorageAccess(true)
-        .fileAccess(true)
+        // 聊天页是三方前端包（无 CSP、多处 dangerouslySetInnerHTML）：关掉 file:// 读取，
+        // 避免被注入的脚本顺着 fileAccess 读走配置 / 订阅 / WARP 私钥。
+        .fileAccess(false)
         .darkMode(WebDarkMode.Auto)
         .onPageEnd(() => {
           this.applyChatTheme();
@@ -4450,7 +4511,7 @@ struct Index {
     }
     this.qRunning = true;
     this.qResult = '测试中…';
-    const url: string = this.qUrl.trim().length > 0 ? this.qUrl.trim() : 'http://www.gstatic.com/generate_204';
+    const url: string = this.qUrl.trim().length > 0 ? this.qUrl.trim() : 'https://www.gstatic.com/generate_204';
     if (this.qHttp3 && !url.startsWith('https://')) {
       this.qResult = 'HTTP/3 只能用于 HTTPS 地址，请改用 https:// 开头的 URL';
       this.qRunning = false;
@@ -7075,11 +7136,11 @@ struct Index {
     const lines: string[] = [];
     this.qualityText = '延迟测试中…';
     // 第一次请求要建连 + 握手，先空跑一次，避免把冷启动算进延迟
-    await this.proxyFetch('http://www.gstatic.com/generate_204', 10000);
+    await this.proxyFetch('https://www.gstatic.com/generate_204', 10000);
     const samples: number[] = [];
     for (let i = 0; i < 3; i++) {
       const t0: number = Date.now();
-      const n: number = await this.proxyFetch('http://www.gstatic.com/generate_204', 8000);
+      const n: number = await this.proxyFetch('https://www.gstatic.com/generate_204', 8000);
       const dt: number = Date.now() - t0;
       if (n >= 0) {
         samples.push(dt);
@@ -7117,8 +7178,7 @@ struct Index {
 
   private async measureDownload(): Promise<number> {
     const sources: string[] = [
-      'https://speed.cloudflare.com/__down?bytes=2000000',
-      'http://speedtest.tele2.net/5MB.zip'
+      'https://speed.cloudflare.com/__down?bytes=2000000'
     ];
     for (let i = 0; i < sources.length; i++) {
       const t0: number = Date.now();
@@ -7435,12 +7495,21 @@ struct Index {
           // 上一批的结果，等扩展处理本批
           continue;
         }
-        const arr: Object[] = (obj['results'] ?? []) as Object[];
+        // results 由扩展进程写盘，页面被杀时可能只写一半：非数组时按空处理
+        const rawResults: Object | undefined = obj['results'];
+        const arr: Object[] =
+          (rawResults !== undefined && rawResults !== null && Array.isArray(rawResults))
+            ? rawResults as Object[] : [];
         for (let i = applied; i < arr.length; i++) {
-          const it: Record<string, Object> = arr[i] as Record<string, Object>;
+          const rawItem: Object = arr[i];
+          if (rawItem === null || rawItem === undefined || Array.isArray(rawItem)) {
+            continue;
+          }
+          const it: Record<string, Object> = rawItem as Record<string, Object>;
           const nm: string = (it['name'] ?? '').toString();
           const dl: number = Number((it['delay'] ?? 0).toString());
-          if (nm.length > 0 && dl > 0) {
+          // NaN > 0 为 false，本身安全；显式 isFinite 让意图明确
+          if (nm.length > 0 && Number.isFinite(dl) && dl > 0) {
             this.updateNodeDelay(nm, dl);
             ok++;
           }
@@ -7547,6 +7616,16 @@ struct Index {
     this.filesRootCache = ctx.filesDir;
     this.ctxDirCache = kernelDir(ctx.filesDir, this.activeKernel);
     return this.ctxDirCache;
+  }
+
+  /** 本地控制 API 的鉴权头（secret 由内核目录里的 clash-secret.json 提供） */
+  private clashHeaders(): Record<string, string> {
+    const header: Record<string, string> = { 'Content-Type': 'application/json' };
+    const secret: string = readClashSecret(this.ctxDir());
+    if (secret.length > 0) {
+      header['Authorization'] = 'Bearer ' + secret;
+    }
+    return header;
   }
 
   private showConfigMenu(): void {
@@ -8200,8 +8279,8 @@ struct Index {
       return;
     }
     const url: string = this.subUrl.trim();
-    if (!url.startsWith('http://') && !url.startsWith('https://')) {
-      this.subError = '请填写 http:// 或 https:// 开头的订阅地址';
+    if (!url.startsWith('https://')) {
+      this.subError = '订阅地址必须是 https://（明文 http 会让订阅 token 在链路上裸奔）';
       return;
     }
     this.subBusy = true;
@@ -8449,12 +8528,7 @@ struct Index {
       this.editorError = '内容为空';
       return;
     }
-    try {
-      JSON.parse(this.editorText);
-      this.editorError = '';
-    } catch (e) {
-      this.editorError = (e as Error).message;
-    }
+    this.editorError = validateKernelConfig(this.editorText);
   }
 
   private editorLineCount(): number {
@@ -8495,6 +8569,14 @@ struct Index {
     } catch (e) {
       this.editorError = (e as Error).message;
       toast('JSON 语法错误，未保存：' + (e as Error).message);
+      return;
+    }
+    // 语法合法 ≠ 结构可用：`[1,2,3]`、`null`、`{"inbounds":"x"}` 都能过 JSON.parse，
+    // 但启动时会在 proxyOnlyConfig 里抛 TypeError，用户只看到「启动异常」。这里提前拦住。
+    const structural: string = validateKernelConfig(this.editorText);
+    if (structural.length > 0) {
+      this.editorError = structural;
+      toast('配置结构有误，未保存：' + structural);
       return;
     }
     try {
@@ -8731,6 +8813,7 @@ struct Index {
           method: http.RequestMethod.GET,
           connectTimeout: 2500,
           readTimeout: 2500,
+          header: this.clashHeaders(),
           expectDataType: http.HttpDataType.STRING
         });
         if (resp.responseCode === 200) {
@@ -8917,6 +9000,7 @@ struct Index {
       buildVpnConfigFromActive(this.ctxDir(), vctx.resourceManager, this.activeConfig);
       this.apiBase = vpnClashApiBase(this.ctxDir());
       this.api.setBase(this.apiBase);
+    this.api.setSecret(readClashSecret(this.ctxDir()));
     } catch (e) {
       // 派生失败：必须删掉上一次成功派生留下的 vpn-active.json。
       // 扩展只要 accessSync 到它就优先读 → 会静默跑上一份旧配置（旧节点/旧路由/旧 WARP），
@@ -9079,6 +9163,7 @@ struct Index {
       (info.phase === VPN_PHASE_RUNNING || info.phase === VPN_PHASE_STARTING)) {
       this.apiBase = vpnClashApiBase(this.ctxDir());
       this.api.setBase(this.apiBase);
+    this.api.setSecret(readClashSecret(this.ctxDir()));
     }
     if (info !== null && now - info.ts < 12000 && info.phase === VPN_PHASE_RUNNING) {
       if (!desired) {
@@ -9600,6 +9685,7 @@ struct Index {
       // ignore
     }
     this.api.setBase(this.apiBase);
+    this.api.setSecret(readClashSecret(this.ctxDir()));
   }
 
   private tick(): void {
@@ -9694,6 +9780,7 @@ struct Index {
           method: http.RequestMethod.GET,
           connectTimeout: 1500,
           readTimeout: 1500,
+          header: this.clashHeaders(),
           // 内核/中间层可能回二进制，不声明 STRING 时 result 会变成 ArrayBuffer
           expectDataType: http.HttpDataType.STRING
         });
@@ -10041,7 +10128,11 @@ struct Index {
       // clash-config.json 带写入时间 ts：早于最近一次 setMode 的文件是旧值（扩展最长 15 秒才刷新），
       // 不能拿来回滚 UI。旧文件没 ts 视为 0 → 若刚切过 mode 会被跳过。
       const ts: number = Number((o['ts'] ?? 0).toString());
-      if (ts < this.modeChangedAt) {
+      // ts 解析失败会得到 NaN，而 `NaN < x` 恒为 false —— 旧写法会让损坏的
+      // clash-config.json 被当成「最新值」采纳，把用户刚切的模式回滚掉。
+      // 这里把非有限值一律当作 0（最旧），从而走下面的「过期就跳过」分支。
+      const safeTs: number = Number.isFinite(ts) ? ts : 0;
+      if (safeTs < this.modeChangedAt) {
         return;
       }
       const m: string = (o['mode'] ?? '').toString().toLowerCase();
@@ -10066,6 +10157,7 @@ struct Index {
           method: http.RequestMethod.GET,
           connectTimeout: 1500,
           readTimeout: 1500,
+          header: this.clashHeaders(),
           expectDataType: http.HttpDataType.STRING
         });
         if (seq !== this.modeSeq || this.mode !== modeBefore) {
@@ -10118,7 +10210,7 @@ struct Index {
           method: http.RequestMethod.PATCH,
           connectTimeout: 3000,
           readTimeout: 3000,
-          header: { 'Content-Type': 'application/json' },
+          header: this.clashHeaders(),
           extraData: '{"mode":' + JSON.stringify(value) + '}',
           expectDataType: http.HttpDataType.STRING
         });
@@ -10708,6 +10800,7 @@ struct Index {
           this.serviceMsg = '本机代理运行中，不接管系统流量';
           this.apiBase = 'http://' + vpnClashController(cfg);
           this.api.setBase(this.apiBase);
+    this.api.setSecret(readClashSecret(this.ctxDir()));
           this.loadGroups();
           return;
         }

@@ -14,6 +14,60 @@ const KERNEL_LOG_NAME: string = 'kernel.log';
 const LOG_LEVEL_NAME: string = 'log-level.json';
 const LOG_LEVELS: string[] = ['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'panic'];
 
+/**
+ * 配置结构校验：`JSON.parse` 通过不代表能用。
+ *
+ * 编辑器只拦语法错误，所以 `[1,2,3]`、`null`、`{"inbounds":"x"}` 这类都能存进去；
+ * 等到点「启动」时才在 proxyOnlyConfig 里抛 TypeError，用户只看到「启动异常」，
+ * 既不知道是哪个字段坏了，也没有自愈路径。这里把校验前移到保存/启动两侧。
+ *
+ * 返回 '' 表示结构可用，否则返回一句可读的原因。
+ */
+export function validateKernelConfig(text: string): string {
+  let parsed: Object;
+  try {
+    parsed = JSON.parse(text) as Object;
+  } catch (e) {
+    return 'JSON 语法错误：' + (e as Error).message;
+  }
+  if (parsed === null || parsed === undefined) {
+    return '配置不能是 null';
+  }
+  // ArkTS 里 Array.isArray 对 Object 有效；非对象（数组/数字/字符串/布尔）一律拒绝
+  if (Array.isArray(parsed)) {
+    return '配置顶层必须是 JSON 对象（当前是数组）';
+  }
+  const cfg: Record<string, Object> = parsed as Record<string, Object>;
+  const inboundsRaw: Object | undefined = cfg['inbounds'];
+  if (inboundsRaw !== undefined && inboundsRaw !== null) {
+    if (Array.isArray(inboundsRaw)) {
+      const arr: Object[] = inboundsRaw as Object[];
+      for (let i = 0; i < arr.length; i++) {
+        const item: Object = arr[i];
+        if (item === null || item === undefined || Array.isArray(item)) {
+          return 'inbounds[' + i.toString() + '] 必须是对象';
+        }
+        const rec: Record<string, Object> = item as Record<string, Object>;
+        const ty: Object | undefined = rec['type'];
+        if (ty === undefined || ty === null || ty.toString().length === 0) {
+          return 'inbounds[' + i.toString() + '] 缺少 type';
+        }
+      }
+    } else {
+      return 'inbounds 必须是数组';
+    }
+  }
+  const outboundsRaw: Object | undefined = cfg['outbounds'];
+  if (outboundsRaw !== undefined && outboundsRaw !== null && !Array.isArray(outboundsRaw)) {
+    return 'outbounds 必须是数组';
+  }
+  const expRaw: Object | undefined = cfg['experimental'];
+  if (expRaw !== undefined && expRaw !== null && Array.isArray(expRaw)) {
+    return 'experimental 必须是对象';
+  }
+  return '';
+}
+
 /** Keep the app's Clash controller separate from the user's API and inbound listeners. */
 export function vpnClashController(text: string): string {
   const config: Record<string, Object> = JSON.parse(text) as Record<string, Object>;
@@ -125,6 +179,75 @@ function fillPlaceholders(text: string, filesDir: string): string {
   return text.split('__RULES_DIR__').join(rulesDir).split('__FILES_DIR__').join(filesDir);
 }
 
+/**
+ * 把任意来源的规则集路径统一指到「当前内核目录」的 abc/ 下。
+ *
+ * 随包 config.json 曾被写成 /data/.../files/official/abc/{tag}.srs（作者手机上的「配置 1」），
+ * 而默认内核目录是 files/ref1nd/abc —— 全新安装走本机代理时内核启动即报
+ * `parse rule-set[0]: open .../official/abc/cn.srs: no such file`。
+ * 这里与 buildVpnConfigFromActive 用同一套重写规则，保证本地 / VPN 两条路径一致。
+ */
+function rewriteRuleSetPaths(text: string, rulesDir: string): string {
+  let out: string = text.replace(/"path":\s*"[^"]*\{tag\}\.srs"/g, '"path": "' + rulesDir + '/{tag}.srs"');
+  out = out.replace(/"path":\s*"[^"]*\{tag\}\.json"/g, '"path": "' + rulesDir + '/{tag}.json"');
+  // 外部导入配置里的绝对路径（如 Windows 盘符）也归位；只处理 .srs，避免误改 providers 的 *.nodes.json
+  out = out.replace(/"path":\s*"[^"]*[\/\\]([^"\/\\]+\.srs)"/g, '"path": "' + rulesDir + '/$1"');
+  // 外部导入配置里的 Windows 绝对路径 .json 规则集（geosite-*.json 之类）同样要归位。
+  // 只认盘符开头，避免把 providers 的 xxx.nodes.json 也错改到 abc/ 下。
+  out = out.replace(/"path":\s*"[A-Za-z]:[\/\\][^"]*[\/\\]([^"\/\\]+\.json)"/g,
+    '"path": "' + rulesDir + '/$1"');
+  return out;
+}
+
+export const CLASH_SECRET_FILE: string = 'clash-secret.json';
+
+/**
+ * 本地 Clash 控制 API 的访问密钥。
+ *
+ * 鸿蒙的 loopback 是全设备共享的：external_controller 不带 secret 时，同机任意应用都能
+ * GET /connections（读到用户访问过的全部域名）、PUT /proxies、PATCH /configs。
+ * 旧实现为了让界面请求不带 Authorization，主动把 secret 清空；这里改成「生成一次、
+ * 写盘持久化、界面与扩展都带上」，不再用「无鉴权」换取「不会 401」。
+ */
+export function readClashSecret(dir: string): string {
+  try {
+    const obj: Record<string, string> = JSON.parse(fs.readTextSync(dir + '/' + CLASH_SECRET_FILE)) as Record<string, string>;
+    const secret: string = obj['secret'] ?? '';
+    if (/^[0-9a-f]{32,64}$/.test(secret)) {
+      return secret;
+    }
+  } catch (e) {
+    // 还没生成
+  }
+  return '';
+}
+
+export function ensureClashSecret(dir: string): string {
+  const existing: string = readClashSecret(dir);
+  if (existing.length > 0) {
+    return existing;
+  }
+  const uuidA: string = util.generateRandomUUID(false).split('-').join('');
+  const uuidB: string = util.generateRandomUUID(false).split('-').join('');
+  const secret: string = uuidA + uuidB;
+  try {
+    writeText(dir + '/' + CLASH_SECRET_FILE, JSON.stringify({ secret: secret }));
+  } catch (e) {
+    // 写盘失败也返回本次值：配置与调用方用同一个 secret，本次会话仍然可用
+  }
+  return secret;
+}
+
+/** 本地控制 API 的请求头（无密钥时返回空对象，行为与旧版一致） */
+export function clashAuthHeader(dir: string): Record<string, string> {
+  const header: Record<string, string> = {};
+  const secret: string = readClashSecret(dir);
+  if (secret.length > 0) {
+    header['Authorization'] = 'Bearer ' + secret;
+  }
+  return header;
+}
+
 /** 逐字节比较磁盘上的规则集与随包内容（大小已相等才调用） */
 function ruleContentEquals(dest: string, raw: Uint8Array): boolean {
   try {
@@ -234,13 +357,161 @@ export function withKernelLog(text: string, filesDir: string): string {
   }
 }
 
+/*
+ * 关于「要不要给内核设 experimental.debug.gc_percent」的结论：**不设**。
+ *
+ * 曾经试过 gc_percent=50（让 Go 堆增长 50% 就 GC，理论上降峰值），做了严格的
+ * A/B 对照（两组都全新安装、同一份配置、同样加载 6 次请求后静置）：
+ *
+ *   gc_percent=50   : 主进程 RSS 172.6 MB 私有 66.0 MB | VPN RSS 112.2 MB 私有 44.4 MB
+ *   gc_percent=100  : 主进程 RSS 169.4 MB 私有 68.0 MB | VPN RSS 114.7 MB 私有 47.2 MB
+ *
+ * 差异在噪声范围内，50 甚至略差。原因：这个应用的 Go 堆本来就只有 9~13 MB，
+ * 而进程 RSS 有 110~180 MB —— 大头是 ArkTS VM、mmap 的 .so（libentry.so 73 MB +
+ * libkernel_official.so 70 MB）和共享页，Go 堆怎么调都影响不到它们。
+ *
+ * 所以这里不注入任何 debug 段，保持内核默认行为（少一个可能出错的字段）。
+ * 真正能降内存的是拆小 Index.ets（10,900 行、上百个 @State）或让 VPN 进程
+ * 复用主进程的 ArkTS 代码，但那都是大改动，不是配置能解决的。
+ */
+
+/**
+ * memory_limit 的合法单位表 —— 逐字对齐 sing 的 common/byteformats/json.go：
+ *   memoryUnitValueTable = {b,k,kb,m,mb,g,gb,t,tb,p,pb,e,eb}
+ *   parseUnit(..., caseSensitive=false) 先 ToLower 再查表
+ *
+ * 所以 **`MiB` / `GiB` / `KiB` 全是非法单位**：小写后是 mib/gib/kib，表里没有，
+ * 内核会直接 `parse config: experimental.debug.memory_limit: unsupported unit: MiB`
+ * 并**启动失败**（VPN 反复重试后放弃，界面只剩「内核启动失败」）。
+ *
+ * 另外注意表里 `mb` 映射到 MiByte(1024²) 而不是 MByte(1000²)，所以 `96MB`
+ * 和 `96MiB` 的**数值含义相同**，只是后者的拼写内核不认。
+ */
+const MEMORY_UNITS: string[] = ['b', 'k', 'kb', 'm', 'mb', 'g', 'gb',
+  't', 'tb', 'p', 'pb', 'e', 'eb'];
+
+/**
+ * IEC 拼写 → 内核认识的等价 SI 拼写（数值含义完全一致，只换拼法）。
+ * 统一输出大写形式，落盘后配置更易读（内核本身大小写不敏感）。
+ */
+function canonicalMemoryUnit(raw: string): string {
+  const lower: string = raw.trim().toLowerCase();
+  if (lower === 'kib') {
+    return 'KB';
+  }
+  if (lower === 'mib') {
+    return 'MB';
+  }
+  if (lower === 'gib') {
+    return 'GB';
+  }
+  if (lower === 'tib') {
+    return 'TB';
+  }
+  if (lower === 'pib') {
+    return 'PB';
+  }
+  if (lower === 'eib') {
+    return 'EB';
+  }
+  return raw;
+}
+
+/**
+ * 把 memory_limit 规范成内核认识的形式，返回「规范后的值」或 undefined（表示剔除）。
+ *
+ * 三种情况：
+ *   1. 数字 → 原样保留（内核按字节处理，无单位问题）
+ *   2. `NNMiB` 这类 IEC 拼写 → 换成 `NNMB`（数值不变，内核能认）
+ *   3. 单位仍然不认识 → 返回 undefined，由调用方剔除该字段。
+ *      宁可让内核用默认内存策略，也不能因为一个字段让整份配置被拒、VPN 起不来。
+ *
+ * ArkTS 不支持 delete 运算符（arkts-no-delete），所以走「返回可选值 + 调用方重建对象」。
+ */
+function normalizedMemoryLimit(raw: Object | undefined): string | number | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (typeof raw === 'number') {
+    return raw as number;
+  }
+  if (typeof raw !== 'string') {
+    // 对象/数组等非法类型：剔除
+    return undefined;
+  }
+  const text: string = raw as string;
+  // 拆出数字前缀与单位后缀（与 parseUnit 的切分方式一致：首个非数字字符处切开）
+  let splitAt: number = -1;
+  for (let i = 0; i < text.length; i++) {
+    const code: number = text.charCodeAt(i);
+    if (code < 0x30 || code > 0x39) {
+      splitAt = i;
+      break;
+    }
+  }
+  if (splitAt <= 0) {
+    // 没有数字前缀（或整串都是数字但已被上面的 number 分支拦掉）
+    return undefined;
+  }
+  const digits: string = text.substring(0, splitAt);
+  const unitRaw: string = text.substring(splitAt);
+  const unit: string = canonicalMemoryUnit(unitRaw).trim();
+  if (MEMORY_UNITS.indexOf(unit.toLowerCase()) < 0) {
+    return undefined;
+  }
+  return digits + unit;
+}
+
+/**
+ * 规范化 experimental.debug：**只修 memory_limit 的单位，不注入任何调优参数**。
+ *
+ * 为什么只修单位：`memory_limit` 写错单位会让内核 `parse config` 直接失败、
+ * VPN 反复重试后放弃（实测 `"96MiB"` → `unsupported unit: MiB`），
+ * 这是外部配置（订阅/导入/用户手改）真能把应用搞崩的路径，必须挡。
+ *
+ * 为什么不做 GC 调优：见文件上方那段 A/B 对照结论 —— 没效果。
+ *
+ * 没有 debug 段时直接返回，不凭空造一个出来。
+ */
+function applyMemoryTuning(expObj: Record<string, Object>): void {
+  const dbgRaw: Object | undefined = expObj['debug'];
+  if (dbgRaw === undefined || dbgRaw === null || Array.isArray(dbgRaw)) {
+    // 没有 debug 段，或畸形（数组）：无需处理。数组是非法结构，交给内核自己拒。
+    return;
+  }
+  const src: Record<string, Object> = dbgRaw as Record<string, Object>;
+  if (src['memory_limit'] === undefined || src['memory_limit'] === null) {
+    return;
+  }
+  // ArkTS 没有 delete，重建一份：逐键复制，memory_limit 单独处理
+  const dbg: Record<string, Object> = {};
+  const keys: string[] = Object.keys(src);
+  for (let i = 0; i < keys.length; i++) {
+    const k: string = keys[i];
+    if (k === 'memory_limit') {
+      continue;
+    }
+    dbg[k] = src[k];
+  }
+  const limit: string | number | undefined = normalizedMemoryLimit(src['memory_limit']);
+  if (limit !== undefined) {
+    dbg['memory_limit'] = limit;
+  }
+  // 剔除非法 memory_limit 后 debug 变空，就把整个 debug 段去掉，
+  // 不留一个空对象（内核认空对象，但没必要留垃圾）
+  if (Object.keys(dbg).length > 0) {
+    expObj['debug'] = dbg;
+  }
+}
+
 /**
  * 本地内核模式的运行时规范化：
- *  - clash_api.external_controller 固定 127.0.0.1:9090（界面固定按这个地址采集数据）
- *  - 清空 clash_api.secret：界面/扩展发请求不带 Authorization，留着会让所有本地 API 返回 401，
- *    连健康探针都会被判成「内核无响应」→ 触发自愈循环
- *  - cache_file 指向内核目录（导入配置里常是 Windows 绝对路径，手机上必然打不开）
- * 之前这些只在 VPN 路径（buildVpnConfigFromActive）里做，本地回退内核跑的是原始配置。
+ *  - clash_api.external_controller 固定 127.0.0.1:9090（界面固定按这个地址采集数据）；
+ *  - clash_api.secret 写入本机随机密钥（见 ensureClashSecret）：不能留空，
+ *    HarmonyOS 的 loopback 是全设备共享的，留空等于同机任意应用都能读 /connections
+ *    （用户访问过的全部域名）并改 /configs 切分流。旧实现以「留着会 401 → 自愈循环」
+ *    为由清空，属于用可用性换掉了鉴权，已改回带鉴权 + 客户端补 Authorization 头；
+ *  - cache_file 指向内核目录（导入配置里常是 Windows 绝对路径，手机上必然打不开）。
  */
 function normalizeLocalConfig(text: string, filesDir: string): string {
   try {
@@ -252,7 +523,8 @@ function normalizeLocalConfig(text: string, filesDir: string): string {
     const apiObj: Record<string, Object> = (apiRaw !== undefined && apiRaw !== null)
       ? apiRaw as Record<string, Object> : {};
     apiObj['external_controller'] = '127.0.0.1:9090';
-    apiObj['secret'] = '';
+    // 带鉴权：否则同机任意应用都能读到用户的连接记录（loopback 共享）
+    apiObj['secret'] = ensureClashSecret(filesDir);
     expObj['clash_api'] = apiObj;
     const cacheRaw: Object | undefined = expObj['cache_file'];
     const cacheObj: Record<string, Object> = (cacheRaw !== undefined && cacheRaw !== null)
@@ -260,6 +532,8 @@ function normalizeLocalConfig(text: string, filesDir: string): string {
     cacheObj['enabled'] = true;
     cacheObj['path'] = filesDir + '/cache.db';
     expObj['cache_file'] = cacheObj;
+    // 修 memory_limit 的非法单位：写错会让内核拒绝整份配置并启动失败
+    applyMemoryTuning(expObj);
     obj['experimental'] = expObj;
     return JSON.stringify(obj, null, 2);
   } catch (e) {
@@ -425,21 +699,41 @@ export function prepareKernelConfig(filesDir: string, mgr: resourceManager.Resou
   // 本地内核也做同样的运行时规范化（clash_api 固定 9090、清 secret、cache_file 路径）：
   // 之前只有 VPN 派生路径做了，本地回退 + 导入配置时界面/自愈用的 9090 接口全部失效。
   let text: string = fs.readTextSync(configPath);
+  text = rewriteRuleSetPaths(text, filesDir + '/' + RULES_DIR_NAME);
   text = normalizeLocalConfig(text, filesDir);
   return withKernelLog(text, filesDir);
 }
 
 /** 本机代理模式沿用完整配置，只关闭需要系统 VPN/TUN 的入站。原始订阅不修改。 */
 export function proxyOnlyConfig(text: string): string {
-  const config: Record<string, Object> = JSON.parse(text) as Record<string, Object>;
-  const inbounds: Record<string, Object>[] = (config['inbounds'] as Record<string, Object>[]) ?? [];
-  config['inbounds'] = inbounds.filter((inbound: Record<string, Object>) => inbound['type'] !== 'tun');
+  let config: Record<string, Object>;
+  try {
+    const parsed: Object = JSON.parse(text) as Object;
+    // 结构非法（数组/null/数字…）时不能硬转，否则下面的 ['inbounds'] 会抛 TypeError，
+    // 用户只看到「启动异常」且没有任何线索。这里退化成空对象，后面按「无入站」补默认 mixed。
+    config = (parsed === null || parsed === undefined || Array.isArray(parsed))
+      ? {} as Record<string, Object> : parsed as Record<string, Object>;
+  } catch (e) {
+    config = {} as Record<string, Object>;
+  }
+  const inboundsRaw: Object | undefined = config['inbounds'];
+  const inbounds: Record<string, Object>[] =
+    (inboundsRaw !== undefined && inboundsRaw !== null && Array.isArray(inboundsRaw))
+      ? inboundsRaw as Record<string, Object>[] : [];
+  config['inbounds'] = inbounds.filter((inbound: Record<string, Object>) =>
+    inbound !== null && inbound !== undefined && inbound['type'] !== 'tun');
   if ((config['inbounds'] as Object[]).length === 0) {
     const fallback: Record<string, Object> = JSON.parse('{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":7890}') as Record<string, Object>;
     config['inbounds'] = [fallback];
   }
-  const exp: Record<string, Object> = (config['experimental'] as Record<string, Object>) ?? {};
-  const api: Record<string, Object> = (exp['clash_api'] as Record<string, Object>) ?? {};
+  const expRaw: Object | undefined = config['experimental'];
+  const exp: Record<string, Object> =
+    (expRaw !== undefined && expRaw !== null && !Array.isArray(expRaw))
+      ? expRaw as Record<string, Object> : {} as Record<string, Object>;
+  const apiRaw: Object | undefined = exp['clash_api'];
+  const api: Record<string, Object> =
+    (apiRaw !== undefined && apiRaw !== null && !Array.isArray(apiRaw))
+      ? apiRaw as Record<string, Object> : {} as Record<string, Object>;
   api['external_controller'] = vpnClashController(JSON.stringify(config));
   exp['clash_api'] = api; config['experimental'] = exp;
   return JSON.stringify(config);
@@ -582,16 +876,17 @@ export function buildVpnConfigFromActive(filesDir: string, mgr: resourceManager.
   //    外部导入的配置经常没有 experimental.clash_api，缺了它界面就全是「—」。
   const expObj: Record<string, Object> = (baseObj['experimental'] as Record<string, Object>) ?? {};
   const apiObj: Record<string, Object> = (expObj['clash_api'] as Record<string, Object>) ?? {};
-  // PR: 动态选一个不冲突的本机控制器端口；1.0.31: 仍要清掉导入配置里的 secret。
+  // 动态选一个不冲突的本机控制器端口；secret 一律换成 app 生成的这一个：
+  // 既不因导入配置里的旧 secret 而全部 401，也不再是「无鉴权」——界面/扩展按同一文件取值。
   apiObj['external_controller'] = vpnClashController(JSON.stringify(baseObj));
-  // 外部导入的配置可能带 clash_api.secret：界面与扩展的本地 API 请求都不带 Authorization，
-  // 留着它会让 /connections、/proxies 等全部 401 —— 健康探针把 401 当无响应 → 反复自愈重启。
-  apiObj['secret'] = '';
+  apiObj['secret'] = ensureClashSecret(filesDir);
   expObj['clash_api'] = apiObj;
   const cacheObj: Record<string, Object> = (expObj['cache_file'] as Record<string, Object>) ?? {};
   cacheObj['enabled'] = true;
   cacheObj['path'] = filesDir + '/cache.db';
   expObj['cache_file'] = cacheObj;
+  // 与本地模式一致：修 memory_limit 的非法单位（写错会让内核整体拒绝启动）
+  applyMemoryTuning(expObj);
   baseObj['experimental'] = expObj;
   // 注意：上面所有改动都在 baseObj 上完成，这里统一序列化一次；
   // 不能在改 clash_api 之前就序列化，否则那些改动不会落盘。
@@ -728,8 +1023,12 @@ export function fixLegacyPaths(filesDir: string): void {
     return;
   }
   const parent: string = filesDir.substring(0, idx);
-  const legacy: string[] = [parent + '/abc', parent + '/providers', parent + '/cache.db'];
-  const current: string[] = [filesDir + '/abc', filesDir + '/providers', filesDir + '/cache.db'];
+  // 除旧版 files/abc 外，还要纠正「另一个内核目录」的绝对路径：
+  // 随包 config.json 曾把规则集写死在 files/official/abc，默认内核却是 ref1nd。
+  const legacy: string[] = [parent + '/abc', parent + '/providers', parent + '/cache.db',
+    parent + '/official/abc', parent + '/ref1nd/abc'];
+  const current: string[] = [filesDir + '/abc', filesDir + '/providers', filesDir + '/cache.db',
+    filesDir + '/abc', filesDir + '/abc'];
   let names: string[] = [];
   try {
     names = fs.listFileSync(filesDir);

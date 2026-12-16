@@ -19,7 +19,7 @@
 
 | 安装包 | 内核 | 订阅 |
 | --- | --- | --- |
-| `HarmonyOS-sing-box-1.1.0-beta1-dual-unsigned.hap` | 官方 `1.15.0-beta.1` + [reF1nd](https://github.com/reF1nd/sing-box) `1.15.0-beta.1-reF1nd` 双内核 | ✅（reF1nd 模式支持 providers） |
+| `HarmonyOS-sing-box-1.1.1-dual-unsigned.hap` | 官方 `1.15.0-beta.1` + [reF1nd](https://github.com/reF1nd/sing-box) `1.15.0-beta.1-reF1nd` 双内核 | ✅（reF1nd 模式支持 providers） |
 
 最新版本：<https://github.com/huixiao666/HarmonyOS-sing-box/releases/latest>
 

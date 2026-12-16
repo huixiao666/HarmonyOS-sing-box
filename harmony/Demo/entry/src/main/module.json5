@@ -4,10 +4,11 @@
     type: "entry",
     description: "$string:module_desc",
     mainElement: "EntryAbility",
+    // 2in1（鸿蒙 PC）上 Go 内核 dlopen 会 SIGSEGV（见 docs/HARMONYOS-PC-KERNEL.md），
+    // 在降级分支落地前不声明该设备类型，避免「装上即闪退」。
     deviceTypes: [
       "default",
-      "tablet",
-      "2in1"
+      "tablet"
     ],
     deliveryWithInstall: true,
     installationFree: false,

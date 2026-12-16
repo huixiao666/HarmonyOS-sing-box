@@ -1,35 +1,56 @@
 {
   app: {
+    // 仓库内保持空数组：签名材料（含 keystore 口令）只在本地合并，绝不提交。
+    // 本机构建时把 .sign/sign-config.json5 的内容临时合并进来，
+    // 构建完请还原，或依赖 build.ps1 的自动合并逻辑。详见 docs/SIGNING.md。
     signingConfigs: [],
     products: [
       {
-        name: "default",
-        compatibleSdkVersion: "26.0.0",
-        targetSdkVersion: "26.0.0",
-        runtimeOS: "HarmonyOS",
-        bundleName: "com.singuedene.singbox",
-        versionCode: 1000010,
-        versionName: "1.1.0",
-        "buildOption": {
-          "nativeCompiler": "BiSheng"
-        }
-      }
+        name: 'default',
+        // compileSdkVersion：编译时使用的 SDK 版本。
+        // 之前缺这一项，`hvigorw` 会用 SDK 默认值，但 `harmony docs op=compat`
+        // 这类工具无法判断目标 API 层级；显式声明后两者一致，便于审计。
+        //
+        // 【必须写完整补丁版本】hvigor 校验 00303313：
+        //   "compileSdkVersion is incompatible with the current DevEco Studio version"
+        // 装的是 SDK 26.0.1.130，写 '26.0.0' 会被拒，必须写 '26.0.1'。
+        // 26 = HarmonyOS 7.0。
+        compileSdkVersion: '26.0.1',
+        // compatibleSdkVersion：最低可安装的 API 层级。
+        // 与 compileSdkVersion 同为 26，即只支持鸿蒙 7.0 及以上。
+        compatibleSdkVersion: '26.0.0',
+        targetSdkVersion: '26.0.0',
+        runtimeOS: 'HarmonyOS',
+        bundleName: 'com.singuedene.singbox',
+        versionCode: 1000011,
+        versionName: '1.1.1',
+        buildOption: {
+          nativeCompiler: 'BiSheng',
+        },
+        signingConfig: 'default',
+      },
     ],
     buildModeSet: [
-      { name: "debug" },
-      { name: "release" }
-    ]
+      {
+        name: 'debug',
+      },
+      {
+        name: 'release',
+      },
+    ],
   },
   modules: [
     {
-      name: "entry",
-      srcPath: "./entry",
+      name: 'entry',
+      srcPath: './entry',
       targets: [
         {
-          name: "default",
-          applyToProducts: ["default"]
-        }
-      ]
-    }
-  ]
+          name: 'default',
+          applyToProducts: [
+            'default',
+          ],
+        },
+      ],
+    },
+  ],
 }

@@ -155,8 +155,8 @@ export async function downloadOvpnText(url: string): Promise<string> {
   if (u.length === 0) {
     throw new Error('请输入 .ovpn 链接');
   }
-  if (!u.startsWith('http://') && !u.startsWith('https://')) {
-    throw new Error('链接需要以 http:// 或 https:// 开头');
+  if (!u.startsWith('https://')) {
+    throw new Error('.ovpn 链接必须是 https://（配置里含账号密码与私钥，明文下载会被中间人截获）');
   }
   let text: string = await httpGetText(u);
   if (looksHtml(text)) {
@@ -165,7 +165,18 @@ export async function downloadOvpnText(url: string): Promise<string> {
     if (link === '') {
       throw new Error('返回的是网页，不是 .ovpn 配置（请贴 OpenVPN 配置文件的直接下载链接）');
     }
-    text = await httpGetText(link);
+    // 第二跳必须再校验一次协议：link 来自对端返回的 HTML，不是用户输入的。
+    // 只在入口检查 https 的话，一个 https 页面里放一条 http 的 .ovpn 链接就能
+    // 把「含账号密码与私钥」的配置拉回明文链路 —— 正是入口校验想防的那件事。
+    // 协议相对链接（//host/path）在 https 页面上按 https 处理，是安全的。
+    let followUrl: string = link;
+    if (followUrl.startsWith('//')) {
+      followUrl = 'https:' + followUrl;
+    }
+    if (!followUrl.startsWith('https://')) {
+      throw new Error('下载页给出的 .ovpn 链接不是 https://，已拒绝（明文会泄露账号密码与私钥）');
+    }
+    text = await httpGetText(followUrl);
     if (looksHtml(text)) {
       throw new Error('下载页面仍是网页，没有拿到 .ovpn 文件');
     }
@@ -255,7 +266,8 @@ export function convertOvpnToSingBoxConfig(ovpnText: string, username: string, p
     if (key === 'proto' && tok.length > 1) {
       proto = normProto(tok[1]);
     } else if (key === 'remote' && tok.length > 1) {
-      const port: number = tok.length > 2 ? parseInt(tok[2]) : 1194;
+      const rawPort: number = tok.length > 2 ? Number.parseInt(tok[2], 10) : 1194;
+      const port: number = Number.isFinite(rawPort) && rawPort > 0 && rawPort <= 65535 ? rawPort : 1194;
       let host: string = tok[1];
       if (ipMap[host] !== undefined && ipMap[host] !== '') {
         host = ipMap[host];
@@ -360,15 +372,40 @@ export function convertOvpnToSingBoxConfig(ovpnText: string, username: string, p
 
   // 用 app 自带的完整配置做模板（rule_set / DNS 规则 / 各 selector 都在），
   // 只把代理出口接到 openvpn endpoint 上：selector「📦 sing-box」→ ovpn
-  const cfg: Record<string, Object> = JSON.parse(templateText) as Record<string, Object>;
+  // 模板来自资源文件，正常不会坏；但用户可能编辑过 rawfile 同名的自定义模板，
+  // 这里给出可读错误而不是裸 TypeError。
+  let parsedTemplate: Object;
+  try {
+    parsedTemplate = JSON.parse(templateText) as Object;
+  } catch (e) {
+    throw new Error('配置模板不是合法 JSON：' + (e as Error).message);
+  }
+  if (parsedTemplate === null || parsedTemplate === undefined || Array.isArray(parsedTemplate)) {
+    throw new Error('配置模板顶层必须是 JSON 对象');
+  }
+  const cfg: Record<string, Object> = parsedTemplate as Record<string, Object>;
   cfg['endpoints'] = [ep];
-  const oldOutbounds: Object[] = (cfg['outbounds'] as Object[]) ?? [];
+  const rawOutbounds: Object | undefined = cfg['outbounds'];
+  const oldOutbounds: Object[] =
+    (rawOutbounds !== undefined && rawOutbounds !== null && Array.isArray(rawOutbounds))
+      ? rawOutbounds as Object[] : [];
+  let wired: boolean = false;
   for (let i = 0; i < oldOutbounds.length; i++) {
-    const o: Record<string, Object> = oldOutbounds[i] as Record<string, Object>;
+    const item: Object = oldOutbounds[i];
+    // outbounds 里混进 null/标量时 `as` 不会报错，但取 ['type'] 会抛
+    if (item === null || item === undefined || Array.isArray(item)) {
+      continue;
+    }
+    const o: Record<string, Object> = item as Record<string, Object>;
     if (o['type'] === 'selector' && o['tag'] === '📦 sing-box') {
       o['outbounds'] = ['ovpn'];
       o['default'] = 'ovpn';
+      wired = true;
     }
+  }
+  if (!wired) {
+    // 静默生成「没有出口」的配置只会让用户在启动时才看到一句内核报错
+    throw new Error('默认模板里没有「📦 sing-box」选择器，无法把 OpenVPN 接进出口');
   }
   cfg['outbounds'] = oldOutbounds;
   const oldLog: Record<string, Object> = (cfg['log'] as Record<string, Object>) ?? {};

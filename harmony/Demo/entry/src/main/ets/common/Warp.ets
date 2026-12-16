@@ -193,7 +193,7 @@ export function buildWarpMasqueConfig(poll: WarpPoll, filesDir: string): string 
   text += '  },\n';
   text += '  "experimental": {\n';
   text += '    "cache_file": { "enabled": true, "path": "' + filesDir + '/cache.db", "store_dns": true },\n';
-  text += '    "clash_api": { "external_controller": "127.0.0.1:9090", "access_control_allow_origin": ["*"] }\n';
+  text += '    "clash_api": { "external_controller": "127.0.0.1:9090", "access_control_allow_origin": [] }\n';
   text += '  }\n';
   text += '}\n';
   return text;

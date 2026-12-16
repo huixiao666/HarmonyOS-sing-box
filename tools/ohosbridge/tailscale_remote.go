@@ -200,8 +200,14 @@ func (p *remoteTailscaleEndpoint) Logout(ctx context.Context) error {
 	return err
 }
 func (p *remoteTailscaleEndpoint) Reauthenticate(ctx context.Context) error {
-	_, err := p.server.remoteClient.TailscaleReauthenticate(ctx, &daemon.TailscaleReauthenticateRequest{EndpointTag: p.tag})
-	return err
+	// daemon.TailscaleReauthenticate 是 sing-box alpha.17 才加入的 RPC；本工程锁定
+	// alpha.16，该客户端方法与其请求类型都不存在。这里返回明确的「不支持」错误，
+	// 而不是让整个 ohosbridge 编译失败。升级到 alpha.17+ 后可恢复原实现：
+	//   _, err := p.server.remoteClient.TailscaleReauthenticate(ctx,
+	//       &daemon.TailscaleReauthenticateRequest{EndpointTag: p.tag})
+	//   return err
+	_ = ctx
+	return errors.New("tailscale reauthenticate requires sing-box alpha.17 or newer")
 }
 func (p *remoteTailscaleEndpoint) GetTailscaleCertificate(ctx context.Context, domain string, validity time.Duration) ([]byte, []byte, error) {
 	result, err := p.server.remoteClient.GetTailscaleCertificate(ctx, &daemon.TailscaleCertificateRequest{EndpointTag: p.tag, Domain: domain, MinValiditySeconds: int64(validity / time.Second)})

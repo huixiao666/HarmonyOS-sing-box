@@ -7,7 +7,7 @@ import { hidebug } from '@kit.PerformanceAnalysisKit';
 import { http } from '@kit.NetworkKit';
 import nativeProbe from 'libentry.so';
 import officialProbe from 'libkernel_official.so';
-import { prepareKernelConfig, trimKernelLogs, withKernelLog, VPN_ACTIVE_NAME, getActiveKernel, kernelDir, KERNEL_OFFICIAL, KernelApi, fixLegacyPaths, trimRuntimeLog, trimCacheFile, trimLogsByTable, vpnClashApiBase } from '../common/KernelConfig';
+import { prepareKernelConfig, trimKernelLogs, withKernelLog, VPN_ACTIVE_NAME, getActiveKernel, kernelDir, KERNEL_OFFICIAL, KernelApi, fixLegacyPaths, trimRuntimeLog, trimCacheFile, trimLogsByTable, vpnClashApiBase, clashAuthHeader } from '../common/KernelConfig';
 import { writeVpnState, writeTextAtomic, isUiBackground,
   VPN_PHASE_STARTING, VPN_PHASE_RUNNING, VPN_PHASE_FAILED, VPN_PHASE_STOPPED } from '../common/VpnState';
 import { consumeRestartBudget, resetRestartBudget, selfHealLog } from '../common/Resilience';
@@ -619,10 +619,11 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     try {
       client = http.createHttp();
       const req: http.HttpRequest = client;
-      req.request('http://127.0.0.1:9090/connections', {
+      req.request(this.clashApiBase + '/connections', {
         method: http.RequestMethod.GET,
         connectTimeout: KERNEL_PROBE_TIMEOUT_MS,
         readTimeout: KERNEL_PROBE_TIMEOUT_MS,
+        header: clashAuthHeader(this.dirPath),
         expectDataType: http.HttpDataType.STRING
       }).then((resp) => {
         this.probeInFlight = false;
@@ -904,6 +905,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         method: http.RequestMethod.GET,
         connectTimeout: 2000,
         readTimeout: 2000,
+        header: clashAuthHeader(this.dirPath),
         // 不声明 STRING 时二进制响应会 toString() 成 "[object ArrayBuffer]" 并写进 traffic.json
         expectDataType: http.HttpDataType.STRING
       }).then((resp) => {
@@ -989,6 +991,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         method: http.RequestMethod.GET,
         connectTimeout: 2000,
         readTimeout: 2000,
+        header: clashAuthHeader(this.dirPath),
         // 同上：proxies.json 被写成垃圾会让界面的延迟/分组全部失效
         expectDataType: http.HttpDataType.STRING
       }).then((resp) => {
@@ -1044,12 +1047,25 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     let ts: number = 0;
     const names: string[] = [];
     try {
-      const obj: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+      const parsed: Object = JSON.parse(raw) as Object;
+      // delay-req.json 是界面进程写的：页面被杀时可能只写了一半，
+      // 顶层不是对象时下面取 ['id'] 会抛（虽被 catch 兜住，但会静默丢弃整批测速请求）。
+      if (parsed === null || parsed === undefined || Array.isArray(parsed)) {
+        return;
+      }
+      const obj: Record<string, Object> = parsed as Record<string, Object>;
       id = Number((obj['id'] ?? 0).toString());
       ts = Number((obj['ts'] ?? 0).toString());
-      const arr: Object[] = (obj['names'] ?? []) as Object[];
+      const rawNames: Object | undefined = obj['names'];
+      // names 必须是数组：字符串有 length，会按字符逐个 push 出单字母节点名
+      const arr: Object[] = (rawNames !== undefined && rawNames !== null && Array.isArray(rawNames))
+        ? rawNames as Object[] : [];
       for (let i = 0; i < arr.length; i++) {
-        names.push(arr[i].toString());
+        const one: Object = arr[i];
+        if (one === null || one === undefined) {
+          continue;
+        }
+        names.push(one.toString());
       }
     } catch (e) {
       return;
@@ -1116,6 +1132,13 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     }
   }
 
+  /** 发往本地控制 API 的写请求头：JSON body + secret 鉴权 */
+  private actionHeaders(): Record<string, string> {
+    const header: Record<string, string> = clashAuthHeader(this.dirPath);
+    header['Content-Type'] = 'application/json';
+    return header;
+  }
+
   /** 单个节点的延迟测试，失败返回 0（界面按「—」显示） */
   private delayOne(name: string): Promise<number> {
     return new Promise<number>((resolve: (v: number) => void) => {
@@ -1123,13 +1146,14 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       try {
         client = http.createHttp();
         const req: http.HttpRequest = client;
-        const url: string = 'http://127.0.0.1:9090/proxies/' + encodeURIComponent(name) +
-          '/delay?timeout=8000&url=' + encodeURIComponent('http://www.gstatic.com/generate_204');
+        const url: string = this.clashApiBase + '/proxies/' + encodeURIComponent(name) +
+          '/delay?timeout=8000&url=' + encodeURIComponent('https://www.gstatic.com/generate_204');
         req.request(url, {
           method: http.RequestMethod.GET,
           connectTimeout: 2000,
           // 内核最多等 8 秒，客户端必须比它更久，否则慢节点会被自己先掐断
           readTimeout: 12000,
+          header: clashAuthHeader(this.dirPath),
           expectDataType: http.HttpDataType.STRING
         }).then((resp) => {
           let d: number = 0;
@@ -1210,13 +1234,13 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     let method: http.RequestMethod = http.RequestMethod.GET;
     let body: string = '';
     if (kind === 'select') {
-      url = 'http://127.0.0.1:9090/proxies/' + encodeURIComponent(group);
+      url = this.clashApiBase + '/proxies/' + encodeURIComponent(group);
       method = http.RequestMethod.PUT;
       body = '{"name":' + JSON.stringify(target) + '}';
     } else if (kind === 'mode') {
       // sing-box 的 PATCH /configs 只解析 JSON body（{mode:"..."}），不读 query 参数；
       // 空 body 会返回 400。旧写法 `?mode=` 根本切不了模式。
-      url = 'http://127.0.0.1:9090/configs';
+      url = this.clashApiBase + '/configs';
       method = http.RequestMethod.PATCH;
       body = '{"mode":' + JSON.stringify(mode) + '}';
     } else {
@@ -1231,7 +1255,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         method: method,
         connectTimeout: 3000,
         readTimeout: 3000,
-        header: { 'Content-Type': 'application/json' },
+        header: this.actionHeaders(),
         extraData: body,
         expectDataType: http.HttpDataType.STRING
       };
@@ -1281,10 +1305,11 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     try {
       client = http.createHttp();
       const req: http.HttpRequest = client;
-      req.request('http://127.0.0.1:9090/providers/proxies', {
+      req.request(this.clashApiBase + '/providers/proxies', {
         method: http.RequestMethod.GET,
         connectTimeout: 2000,
         readTimeout: 2000,
+        header: clashAuthHeader(this.dirPath),
         expectDataType: http.HttpDataType.STRING
       }).then((resp) => {
         this.providersInFlight = false;
@@ -1329,10 +1354,11 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       // ts 用「发请求时」的时间：若这次 GET 在 PATCH 之前发出、却在 PATCH 之后才返回，
       // 它读到的还是旧 mode；带请求时间戳才能让 UI 的 ts<modeChangedAt 判据把它丢掉。
       const startedAt: number = Date.now();
-      req.request('http://127.0.0.1:9090/configs', {
+      req.request(this.clashApiBase + '/configs', {
         method: http.RequestMethod.GET,
         connectTimeout: 2000,
         readTimeout: 2000,
+        header: clashAuthHeader(this.dirPath),
         expectDataType: http.HttpDataType.STRING
       }).then((resp) => {
         this.configInFlight = false;

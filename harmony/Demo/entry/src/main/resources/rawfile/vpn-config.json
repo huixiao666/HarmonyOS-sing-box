@@ -302,7 +302,7 @@
         "节点7",
         "节点8"
       ],
-      "url": "http://www.gstatic.com/generate_204",
+        "url": "https://www.gstatic.com/generate_204",
       "interval": "3m0s",
       "tolerance": 30,
       "idle_timeout": "20m0s"
@@ -320,7 +320,7 @@
         "节点7",
         "节点8"
       ],
-      "url": "http://www.gstatic.com/generate_204",
+        "url": "https://www.gstatic.com/generate_204",
       "interval": "5m0s",
       "tolerance": 50,
       "idle_timeout": "30m0s"
@@ -815,9 +815,7 @@
     },
     "clash_api": {
       "external_controller": "127.0.0.1:9090",
-      "access_control_allow_origin": [
-        "*"
-      ]
+      "access_control_allow_origin": []
     }
   }
 }

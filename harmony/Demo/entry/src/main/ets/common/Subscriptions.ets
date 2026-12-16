@@ -52,7 +52,7 @@ export interface DownloadResult {
 
 const SUBS_FILE: string = 'subscriptions.json';
 const PROVIDER_DIR: string = 'providers';
-const HEALTH_URL: string = 'http://www.gstatic.com/generate_204';
+const HEALTH_URL: string = 'https://www.gstatic.com/generate_204';
 const MIN_INTERVAL: string = '1h';
 
 function field(obj: Record<string, Object>, key: string): string {
@@ -224,16 +224,29 @@ export function loadSubscriptions(filesDir: string): SubItem[] {
       let mode: string = field(it, 'mode') === 'full' ? 'full' : 'nodes';
       if (!field(it, 'mode')) {
         // Migrate already-saved full profiles, not arbitrary subscriptions with DNS/routes.
+        // 这里只是在「猜测旧订阅属于哪种模式」，猜不出来就保持默认 nodes；
+        // 因此任何异常都不该影响订阅列表的加载 —— 但仍要保证不因类型假设而抛出。
         try {
-          const existing: Record<string, Object> = JSON.parse(fs.readTextSync(filesDir + '/' + sanitizeConfigFile(rawCfg))) as Record<string, Object>;
-          const endpoints: Record<string, Object>[] = (existing['endpoints'] as Record<string, Object>[]) ?? [];
-          if (Array.isArray(endpoints) && endpoints.some((endpoint: Record<string, Object>) => endpoint['type'] === 'tailscale')) { mode = 'full'; }
-          else {
-            const source: string = fs.readTextSync(filesDir + '/' + PROVIDER_DIR + '/' + sanitizeTag(rawTag) + '.nodes.json');
-            const original: string = completeSubscriptionConfig(source);
-            if (original && completeSubscriptionConfig(JSON.stringify(existing), true) === original) { mode = 'full'; }
+          const parsedExisting: Object =
+            JSON.parse(fs.readTextSync(filesDir + '/' + sanitizeConfigFile(rawCfg))) as Object;
+          if (parsedExisting !== null && parsedExisting !== undefined && !Array.isArray(parsedExisting)) {
+            const existing: Record<string, Object> = parsedExisting as Record<string, Object>;
+            const rawEndpoints: Object | undefined = existing['endpoints'];
+            const endpoints: Record<string, Object>[] =
+              (rawEndpoints !== undefined && rawEndpoints !== null && Array.isArray(rawEndpoints))
+                ? rawEndpoints as Record<string, Object>[] : [];
+            if (endpoints.some((endpoint: Record<string, Object>) =>
+              endpoint !== null && endpoint !== undefined && endpoint['type'] === 'tailscale')) {
+              mode = 'full';
+            } else {
+              const source: string = fs.readTextSync(filesDir + '/' + PROVIDER_DIR + '/' + sanitizeTag(rawTag) + '.nodes.json');
+              const original: string = completeSubscriptionConfig(source);
+              if (original && completeSubscriptionConfig(JSON.stringify(existing), true) === original) { mode = 'full'; }
+            }
           }
-        } catch (_) {}
+        } catch (_) {
+          // 旧配置缺失/损坏/类型不符：保持默认 nodes 模式，不影响订阅加载
+        }
       }
       out.push({
         mode: mode,
@@ -350,38 +363,109 @@ export function buildSubscriptionConfig(templateText: string, filesDir: string, 
     }
   }
 
-  // 第二轮：剔除节点、自动组与多余测速组后为空的组，就是主选择器（📦 sing-box）
+  // 第二轮：找「主选择器」——真正直接承接订阅节点的那个组。
+  //
+  // 旧实现假设「把节点成员剔除后仍然存活的组就是主组」，这只在模板里带示例节点时成立。
+  // 1.1.0 的默认模板已把示例节点删掉（nodeTags 为空），于是每个组都被判成「活着」，
+  // mainTag 永远选不出来，最后兜底造出一个既没有 outbounds 也没有 providers 的空
+  // selector[PROXY]，内核直接拒绝启动：
+  //   start outbound/selector[PROXY]: missing outbound and provider tags
+  // 新判据：候选必须是「叶子组」（成员里不含其它组），再按被引用次数排序——
+  // 被其它分流组 / route.final / 规则 / DNS detour 引用最多的那个，就是用户选节点的入口
+  // （默认模板里是 📦 sing-box，被 🧭/📬/📺/📠/GLOBAL/🚦 引用）。
   const deadTags: string[] = [];
   let mainTag: string = '';
-  for (let i = 0; i < outbounds.length; i++) {
-    const o: Record<string, Object> = outbounds[i];
-    if (!isGroup(o) || field(o, 'tag') === autoTag) {
-      continue;
-    }
-    const ms: string[] = membersOf(o);
-    let alive: number = 0;
-    for (let j = 0; j < ms.length; j++) {
-      const m: string = ms[j];
-      if (!isNodeTag(m) && droppedPure.indexOf(m) < 0 && m !== autoTag) {
-        alive++;
+  if (autoTag.length === 0) {
+    const refCount: Record<string, number> = {};
+    const bump: (tag: string) => void = (tag: string) => {
+      if (tag.length === 0) {
+        return;
+      }
+      refCount[tag] = (refCount[tag] === undefined ? 0 : refCount[tag]) + 1;
+    };
+    const routeObj: Record<string, Object> | undefined = cfg['route'] as Record<string, Object>;
+    if (routeObj !== undefined) {
+      const fin: Object | undefined = routeObj['final'];
+      if (fin !== undefined && fin !== null) {
+        bump(fin.toString());
+      }
+      const rules: Object[] = (routeObj['rules'] as Object[]) ?? [];
+      for (let i = 0; i < rules.length; i++) {
+        const ob: Object | undefined = (rules[i] as Record<string, Object>)['outbound'];
+        if (ob !== undefined && ob !== null) {
+          bump(ob.toString());
+        }
       }
     }
-    if (alive === 0) {
-      if (mainTag.length === 0) {
-        mainTag = field(o, 'tag');
-      } else {
-        deadTags.push(field(o, 'tag'));
+    const dnsObj: Record<string, Object> | undefined = cfg['dns'] as Record<string, Object>;
+    if (dnsObj !== undefined) {
+      const servers: Object[] = (dnsObj['servers'] as Object[]) ?? [];
+      for (let i = 0; i < servers.length; i++) {
+        const dt: Object | undefined = (servers[i] as Record<string, Object>)['detour'];
+        if (dt !== undefined && dt !== null) {
+          bump(dt.toString());
+        }
+      }
+    }
+    // 组之间的引用权重更高：它们表达的正是「这个组用来出网」
+    for (let i = 0; i < outbounds.length; i++) {
+      const o: Record<string, Object> = outbounds[i];
+      if (!isGroup(o)) {
+        continue;
+      }
+      const ms: string[] = membersOf(o);
+      for (let j = 0; j < ms.length; j++) {
+        bump(ms[j]);
+      }
+    }
+    const groupTags: string[] = [];
+    for (let i = 0; i < outbounds.length; i++) {
+      if (isGroup(outbounds[i])) {
+        groupTags.push(field(outbounds[i], 'tag'));
+      }
+    }
+    let bestScore: number = -1;
+    for (let i = 0; i < outbounds.length; i++) {
+      const o: Record<string, Object> = outbounds[i];
+      if (!isGroup(o)) {
+        continue;
+      }
+      const tag: string = field(o, 'tag');
+      const ms: string[] = membersOf(o);
+      let leaf: boolean = true;
+      for (let j = 0; j < ms.length; j++) {
+        if (groupTags.indexOf(ms[j]) >= 0) {
+          leaf = false;
+          break;
+        }
+      }
+      if (!leaf) {
+        continue;
+      }
+      const score: number = refCount[tag] === undefined ? 0 : refCount[tag];
+      if (score > bestScore) {
+        bestScore = score;
+        mainTag = tag;
+      }
+    }
+    // 把落选的纯节点组记为待删，避免它们变成空组
+    for (let i = 0; i < pureGroupTags.length; i++) {
+      if (pureGroupTags[i] !== mainTag) {
+        deadTags.push(pureGroupTags[i]);
       }
     }
   }
 
-  // 全是节点、没有组可复用时，自己造一个主选择器
+  // 模板里连叶子组都没有（异常输入）：兜底造主选择器时必须挂上 provider，
+  // 否则就是内核会拒绝的空 selector。
   const created: Record<string, Object>[] = [];
   if (mainTag.length === 0) {
     mainTag = 'PROXY';
     const g: Record<string, Object> = {};
     g['type'] = 'selector';
     g['tag'] = mainTag;
+    g['outbounds'] = [] as string[];
+    g['providers'] = [item.tag] as string[];
     created.push(g);
   }
 
@@ -491,6 +575,21 @@ export function buildSubscriptionConfig(templateText: string, filesDir: string, 
     fixRef(clients[i] as Record<string, Object>, 'detour');
   }
 
+  // 最后一道闸：任何 selector/urltest 只要既没有成员、也没有 provider，内核就会拒绝启动。
+  // 与其把坏配置写盘、让用户在 VPN 启动时看到内核报错，不如在这里就失败并给出可读原因。
+  for (let i = 0; i < kept.length; i++) {
+    const o: Record<string, Object> = kept[i];
+    const ty: string = field(o, 'type');
+    if (ty !== 'selector' && ty !== 'urltest') {
+      continue;
+    }
+    const ms: string[] = membersOf(o);
+    const pv: Object[] = (o['providers'] as Object[]) ?? [];
+    if (ms.length === 0 && pv.length === 0) {
+      throw new Error('订阅配置里的分组「' + field(o, 'tag') + '」没有任何节点或订阅来源');
+    }
+  }
+
   cfg['outbounds'] = kept;
 
   // providers：远程订阅 + 自动更新
@@ -515,14 +614,24 @@ export function buildSubscriptionConfig(templateText: string, filesDir: string, 
 }
 
 /** update_interval 最小 1h，写小了内核会重置为 1h，这里先规整掉 */
+/** 更新间隔上限：超过一年没有意义，且超大值会让内核的 time.ParseDuration 溢出 */
+const MAX_INTERVAL_HOURS: number = 24 * 365;
+
 function normalizeInterval(raw: string): string {
   const t: string = raw.trim();
   if (t.length === 0) {
     return '24h';
   }
   const m: number = t.endsWith('h') ? parseInt(t.substring(0, t.length - 1)) : 0;
-  if (m <= 0) {
+  // `NaN <= 0` 在 JS/ArkTS 里是 false，不是 true：旧写法 `if (m <= 0)` 拦不住
+  // parseInt("abc") 得到的 NaN，最终返回字符串 "NaNh" 并写进内核配置的 interval 字段
+  // （内核 time.ParseDuration("NaNh") 失败，整个 provider 加载不了）。
+  // 必须显式用 isFinite 判断，同时给一个上限避免超长间隔。
+  if (!Number.isFinite(m) || m <= 0) {
     return MIN_INTERVAL;
+  }
+  if (m > MAX_INTERVAL_HOURS) {
+    return MAX_INTERVAL_HOURS.toString() + 'h';
   }
   return m + 'h';
 }
@@ -709,6 +818,11 @@ function usageFromResponseHeader(header: Object): SubUsage | null {
 
 /** 用 App 自己的网络下载订阅原文；UA 跟内核一致，机场会据此返回 sing-box 格式 */
 export async function downloadSubscription(url: string): Promise<DownloadResult> {
+  // 旧版订阅 URL 可能是 http://：明文链路上机场 token / 节点密码会被中间人直接读走。
+  // 只放行 https，让历史订阅在自动更新时明确失败并提示用户改链接。
+  if (!url.startsWith('https://')) {
+    throw new Error('订阅地址必须是 https://（明文 http 会泄露订阅 token）');
+  }
   const client = http.createHttp();
   try {
     const resp = await client.request(url, {
@@ -768,24 +882,38 @@ export function parseNodeLinks(raw: string): Record<string, Object>[] {
   // 机场对 sing-box UA 经常直接返回一整份 sing-box 配置：直接取它的 outbounds
   if (text.startsWith('{')) {
     try {
-      const cfg: Record<string, Object> = JSON.parse(text) as Record<string, Object>;
-      const list: Object[] = (cfg['outbounds'] as Object[]) ?? [];
-      const nodes: Record<string, Object>[] = [];
-      for (let i = 0; i < list.length; i++) {
-        const o: Record<string, Object> = list[i] as Record<string, Object>;
-        const type: string = (o['type'] ?? '').toString();
-        const tag: string = (o['tag'] ?? '').toString();
-        if (tag.length === 0) {
-          continue;
+      const parsedCfg: Object = JSON.parse(text) as Object;
+      // 顶层必须是对象：机场回一份数组/字符串时下面取 ['outbounds'] 会抛 TypeError
+      if (parsedCfg !== null && parsedCfg !== undefined && !Array.isArray(parsedCfg)) {
+        const cfg: Record<string, Object> = parsedCfg as Record<string, Object>;
+        const rawList: Object | undefined = cfg['outbounds'];
+        // outbounds 必须是数组：字符串有 length，会被 for 循环按字符遍历；
+        // 对象没有 length，循环直接不执行 —— 两种都得不到节点，直接跳过。
+        const list: Object[] = (rawList !== undefined && rawList !== null && Array.isArray(rawList))
+          ? rawList as Object[] : [];
+        const nodes: Record<string, Object>[] = [];
+        for (let i = 0; i < list.length; i++) {
+          const item: Object = list[i];
+          // 元素必须是对象：outbounds:[null] / [1] / ["x"] 在 ArkTS 里 `as` 不报错，
+          // 但随后取 ['type'] 会抛 TypeError，把整条订阅更新打成「未知错误」。
+          if (item === null || item === undefined || Array.isArray(item)) {
+            continue;
+          }
+          const o: Record<string, Object> = item as Record<string, Object>;
+          const type: string = (o['type'] ?? '').toString();
+          const tag: string = (o['tag'] ?? '').toString();
+          if (tag.length === 0) {
+            continue;
+          }
+          if (type === 'selector' || type === 'urltest' || type === 'direct' ||
+            type === 'block' || type === 'dns') {
+            continue;
+          }
+          nodes.push(o);
         }
-        if (type === 'selector' || type === 'urltest' || type === 'direct' ||
-          type === 'block' || type === 'dns') {
-          continue;
+        if (nodes.length > 0) {
+          return nodes;
         }
-        nodes.push(o);
-      }
-      if (nodes.length > 0) {
-        return nodes;
       }
     } catch (e) {
       // 不是合法 JSON，继续按链接解析
@@ -1270,7 +1398,18 @@ export function buildStaticSubscriptionConfig(templateText: string, nodes: Recor
 /** 完整配置必须整份保留；提取节点会丢失 endpoints、DNS 和引用它们的路由。 */
 export function completeSubscriptionConfig(content: string, explicit: boolean = false): string {
   if (!content.trim().startsWith('{')) { return ''; }
-  const config: Record<string, Object> = JSON.parse(content) as Record<string, Object>;
+  // 顶层必须是对象。startsWith('{') 只保证首字符是 '{'，
+  // 但 JSON.parse 仍可能抛（截断/尾部多余逗号），也可能返回非对象。
+  let parsed: Object;
+  try {
+    parsed = JSON.parse(content) as Object;
+  } catch (e) {
+    throw new Error('完整配置不是合法 JSON：' + (e as Error).message);
+  }
+  if (parsed === null || parsed === undefined || Array.isArray(parsed)) {
+    throw new Error('完整配置顶层必须是 JSON 对象');
+  }
+  const config: Record<string, Object> = parsed as Record<string, Object>;
   const complete: boolean = config['endpoints'] !== undefined || config['inbounds'] !== undefined ||
     config['route'] !== undefined || config['dns'] !== undefined;
   if (!explicit && !complete) { return ''; }

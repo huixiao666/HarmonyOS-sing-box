@@ -19,6 +19,7 @@ export interface KernelSnapshot {
 
 export class ClashApi {
   private base: string = 'http://127.0.0.1:9090';
+  private secret: string = '';
 
   constructor(base: string) {
     this.base = base;
@@ -32,15 +33,28 @@ export class ClashApi {
     return this.base;
   }
 
+  /** 本地控制 API 的访问密钥：内核侧配了 clash_api.secret 就必须带 Authorization */
+  setSecret(secret: string): void {
+    this.secret = secret;
+  }
+
+  getSecret(): string {
+    return this.secret;
+  }
+
   private async requestText(path: string, method: http.RequestMethod, body: string,
     timeoutMs: number = 5000): Promise<string> {
     const client = http.createHttp();
     try {
+      const header: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (this.secret.length > 0) {
+        header['Authorization'] = 'Bearer ' + this.secret;
+      }
       const options: http.HttpRequestOptions = {
         method: method,
         connectTimeout: timeoutMs,
         readTimeout: timeoutMs,
-        header: { 'Content-Type': 'application/json' },
+        header: header,
         extraData: body,
         // 内核的响应不一定是 application/json：错误页/中间层可能回 octet-stream，
         // 不声明 STRING 时 result 是 ArrayBuffer，toString() 只会得到 "[object ArrayBuffer]"
@@ -114,7 +128,7 @@ export class ClashApi {
     // 旧实现写死 5 秒读超时，比内核的 10 秒还短：慢节点一律被客户端先掐断，
     // 表现为「所有节点测试失败 / 延迟永远刷不新」。
     const url: string = '/proxies/' + encodeURIComponent(name) +
-      '/delay?timeout=8000&url=' + encodeURIComponent('http://www.gstatic.com/generate_204');
+      '/delay?timeout=8000&url=' + encodeURIComponent('https://www.gstatic.com/generate_204');
     const raw = await this.requestText(url, http.RequestMethod.GET, '', 12000);
     const obj: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
     const d: Object | undefined = obj['delay'];
@@ -135,30 +149,58 @@ export function toast(msg: string): void {
 
 /** 解析 Clash /proxies 的原始 JSON（主进程和扩展进程共用） */
 export function parseProxies(raw: string): KernelSnapshot {
-  const parsed: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+  // 这段 JSON 来自内核 HTTP 响应：内核崩了、被中间层替换、或回了错误页时，
+  // 内容可以是任意文本。旧实现直接 `as Record` 后取 ['proxies']，
+  // 顶层是数组/null 时会抛 TypeError，把「刷新节点」打成未知错误。
+  const empty: KernelSnapshot = {
+    proxies: [], groups: [], nodes: [], connected: false, message: 'proxies 解析失败'
+  };
+  let parsedRoot: Object;
+  try {
+    parsedRoot = JSON.parse(raw) as Object;
+  } catch (e) {
+    return empty;
+  }
+  if (parsedRoot === null || parsedRoot === undefined || Array.isArray(parsedRoot)) {
+    return empty;
+  }
+  const parsed: Record<string, Object> = parsedRoot as Record<string, Object>;
+  const rawMap: Object | undefined = parsed['proxies'];
   const proxiesMap: Record<string, Object> =
-    (parsed['proxies'] as Record<string, Object>) ?? {} as Record<string, Object>;
+    (rawMap !== undefined && rawMap !== null && !Array.isArray(rawMap))
+      ? rawMap as Record<string, Object> : {} as Record<string, Object>;
   const names: string[] = Object.keys(proxiesMap);
   const all: ProxyEntry[] = [];
   for (let i = 0; i < names.length; i++) {
     const name: string = names[i];
-    const item: Record<string, Object> = proxiesMap[name] as Record<string, Object>;
+    const rawItem: Object = proxiesMap[name];
+    // proxies 下每个值必须是对象；混进 null/标量时取 ['type'] 会抛
+    if (rawItem === null || rawItem === undefined || Array.isArray(rawItem)) {
+      continue;
+    }
+    const item: Record<string, Object> = rawItem as Record<string, Object>;
     const type: string = item['type'] === undefined ? '' : item['type'].toString();
     const now: string = item['now'] === undefined ? '' : item['now'].toString();
     let options: string[] = [];
-    if (item['all'] !== undefined && item['all'] !== null) {
+    if (item['all'] !== undefined && item['all'] !== null && Array.isArray(item['all'])) {
       const arr: Object[] = item['all'] as Object[];
       for (let j = 0; j < arr.length; j++) {
         options.push(arr[j].toString());
       }
     }
     let delay: number = 0;
-    if (item['history'] !== undefined && item['history'] !== null) {
+    if (item['history'] !== undefined && item['history'] !== null && Array.isArray(item['history'])) {
       const hist: Object[] = item['history'] as Object[];
       if (hist.length > 0) {
-        const last: Record<string, Object> = hist[hist.length - 1] as Record<string, Object>;
-        if (last['delay'] !== undefined) {
-          delay = Number(last['delay']);
+        const rawLast: Object = hist[hist.length - 1];
+        // history 末项必须是对象：内核可能回 [null] 或 [0]
+        if (rawLast !== null && rawLast !== undefined && !Array.isArray(rawLast)) {
+          const last: Record<string, Object> = rawLast as Record<string, Object>;
+          if (last['delay'] !== undefined && last['delay'] !== null) {
+            const n: number = Number(last['delay']);
+            // NaN 会让界面显示「NaN ms」，退化成 0（未知）
+            delay = Number.isFinite(n) ? n : 0;
+          }
         }
       }
     }

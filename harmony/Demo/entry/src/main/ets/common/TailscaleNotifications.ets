@@ -1,6 +1,5 @@
 import { tailscaleNotificationsEnabled } from './TailscaleNotificationPreferences';
 import { notificationManager } from '@kit.NotificationKit';
-import notification from '@ohos.notification';
 import { common, wantAgent } from '@kit.AbilityKit';
 import { TailscaleClient, TailscaleEndpoint, TailscaleJob } from './TailscaleClient';
 import { getActiveKernel, kernelDir } from './KernelConfig';
@@ -43,8 +42,17 @@ export class TailscaleNotifications {
     });
     const request: notificationManager.NotificationRequest = {
       id: this.id(key), groupName: 'tailscale', isOngoing: ongoing, isAlertOnce: ongoing,
-      slotType: notification.SlotType.SERVICE_INFORMATION,
-      content: { contentType: notification.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT, normal: { title: title, text: text } }, wantAgent: agent
+      // 【鸿蒙 7.0 / API 26 变更】旧字段已废弃，必须用新字段：
+      //   slotType     → notificationSlotType    (deprecated since 11)
+      //   contentType  → notificationContentType (deprecated since 11)
+      // 新字段的类型都来自 @ohos.notificationManager（@kit.NotificationKit 已聚合），
+      // 所以不再需要 import 整包废弃的 @ohos.notification。
+      notificationSlotType: notificationManager.SlotType.SERVICE_INFORMATION,
+      content: {
+        notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
+        normal: { title: title, text: text }
+      },
+      wantAgent: agent
     };
     if (ongoing && jobID) {
       const stop = await wantAgent.getWantAgent({

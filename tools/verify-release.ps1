@@ -11,6 +11,9 @@
       3. 示例配置净化：rawfile 里的 config.json / vpn-config.json 只允许 node*.example.com + 全零 UUID
       4. 全包二进制扫描：默认敏感串 + 额外传入的串（比如机场域名）
       5. 签名状态：用 hap-sign-tool 判断（未装 java 时记为 unknown）
+      6. 打包卫生：execprobe / libexecbin / libgoprobe / *.bak / sourceMaps.map 一律 FAIL
+      7. release 构建：debug=true 或 buildMode!=release 一律 FAIL（-AllowDebug 可跳过）
+      8. 配置卫生：不得写死绝对路径、不得内联 clash secret、base-config 不得允许明文
 
 .PARAMETER Hap
     一个或多个 HAP 路径。
@@ -42,6 +45,7 @@ param(
     [string[]]$ExtraSecrets = @(),
     [string]$AllowServerPattern = '^node\d+\.example\.com$',
     [switch]$AllowUnsigned,
+    [switch]$AllowDebug,
     [string]$JavaPath = '',
     [string]$SignToolPath = ''
 )
@@ -215,6 +219,38 @@ foreach ($path in $Hap) {
             $failures++
         }
 
+        # 2b. 打包卫生：调试/诊断残留（历史上真的发出去过 execprobe + libexecbin + libgoprobe）
+        $forbiddenLeaf = @('execprobe', 'libexecbin.so', 'libgoprobe_go.so')
+        $hygiene = @()
+        foreach ($entryName in $names) {
+            $leaf = ($entryName -split '/')[-1]
+            # 探针与旧源码备份：任何构建都不允许（它们不参与运行，只会扩大攻击面）
+            $alwaysBad = ($forbiddenLeaf -contains $leaf) -or ($leaf -like '*.bak*')
+            # sourceMaps.map 是 debug 构建的副产物：release 包必须没有
+            $debugOnlyBad = (-not $AllowDebug) -and ($leaf -eq 'sourceMaps.map')
+            if ($alwaysBad -or $debugOnlyBad) {
+                $hygiene += $entryName
+            }
+        }
+        if ($hygiene.Count -gt 0) {
+            Write-Host ("  [FAIL] 包内残留调试/诊断产物: " + (($hygiene | Select-Object -Unique) -join ', ')) -ForegroundColor Red
+            $failures++
+        } else {
+            Write-Host "  [OK]   无 execprobe / libexecbin / libgoprobe / *.bak / sourceMaps.map" -ForegroundColor Green
+        }
+
+        # 2c. 构建模式：对外发布不允许 debug 包
+        $modulePath = Join-Path $tmp 'module.json'
+        if (Test-Path $modulePath) {
+            $moduleObj = [IO.File]::ReadAllText($modulePath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            if (-not $AllowDebug -and ($moduleObj.app.debug -eq $true -or $moduleObj.app.buildMode -ne 'release')) {
+                Write-Host ("  [FAIL] 这是 debug 构建（debug={0}, buildMode={1}）" -f $moduleObj.app.debug, $moduleObj.app.buildMode) -ForegroundColor Red
+                $failures++
+            } elseif (-not $AllowDebug) {
+                Write-Host "  [OK]   release 构建（debug=false）" -ForegroundColor Green
+            }
+        }
+
         # 3. 示例配置净化
         foreach ($cfgName in @('config.json', 'vpn-config.json')) {
             $cfgPath = Get-ChildItem $tmp -Recurse -Filter $cfgName -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -225,6 +261,15 @@ foreach ($path in $Hap) {
                 Write-Host ("  [WARN] {0} 不是合法 JSON，跳过净化检查" -f $cfgName) -ForegroundColor Yellow
                 $warnings++
                 continue
+            }
+            $cfgText = [IO.File]::ReadAllText($cfgPath.FullName, [Text.Encoding]::UTF8)
+            if ($cfgText -match '/data/storage/' -or $cfgText -match '[A-Za-z]:\\\\') {
+                Write-Host ("  [FAIL] {0} 含写死的绝对路径（换内核目录/换机器后内核起不来）" -f $cfgName) -ForegroundColor Red
+                $failures++
+            }
+            if ($cfgText -match '"secret"') {
+                Write-Host ("  [FAIL] {0} 内联了 clash secret（应留空由 app 运行时生成）" -f $cfgName) -ForegroundColor Red
+                $failures++
             }
             $bad = @()
             foreach ($ob in @($obj.outbounds)) {
@@ -266,6 +311,25 @@ foreach ($path in $Hap) {
             $failures++
         } else {
             Write-Host ("  [OK]   未命中敏感串（{0} 个规则）" -f $Secrets.Count) -ForegroundColor Green
+        }
+
+        # 5b. 网络安全配置：不允许全局明文 / 不允许出现内网地址
+        $netCfg = Get-ChildItem $tmp -Recurse -Filter 'network_config.json' -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($netCfg) {
+            $netText = [IO.File]::ReadAllText($netCfg.FullName, [Text.Encoding]::UTF8)
+            $netObj = $netText | ConvertFrom-Json
+            $baseClear = $netObj.'network-security-config'.'base-config'.cleartextTrafficPermitted
+            if ($baseClear -eq $true) {
+                Write-Host "  [FAIL] base-config 允许全局明文 HTTP" -ForegroundColor Red
+                $failures++
+            } else {
+                Write-Host "  [OK]   仅回环允许明文，其余强制 HTTPS" -ForegroundColor Green
+            }
+            if ($netText -match '192\.168\.' -or $netText -match '172\.(1[6-9]|2[0-9]|3[01])\.' -or $netText -match '(^|[^0-9])10\.') {
+                Write-Host "  [FAIL] network_config.json 里出现内网地址（开发环境泄漏）" -ForegroundColor Red
+                $failures++
+            }
         }
     } finally {
         if ($Java -and $SignTool) {

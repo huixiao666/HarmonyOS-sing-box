@@ -14,6 +14,9 @@ harmony/Demo/entry/libs/arm64-v8a/libsbbridge*.h
 *.p12
 *.p7b
 *.cer
+# 本地签名配置备份：含 keystore 口令密文，绝不能提交
+build-profile.signed.bak.json5
+*.signed.bak.json5
 *.csr
 *.keystore
 
@@ -22,6 +25,14 @@ local.properties
 *.log
 .DS_Store
 Thumbs.db
+
+# 调试/诊断残留：历史版本真的把这些打进过发布 HAP
+*.bak
+*.bak-deadcode
+execprobe
+libexecbin.so
+libgoprobe*.so
+sourceMaps.map
 
 # python bytecode
 __pycache__/

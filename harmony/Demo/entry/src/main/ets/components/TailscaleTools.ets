@@ -113,7 +113,9 @@ export struct TailscaleTools {
       const area: window.AvoidArea = current.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
       this.coverTop = this.getUIContext().px2vp(area.topRect.height);
       this.coverBottom = this.getUIContext().px2vp(area.bottomRect.height);
-    } catch (_) {}
+    } catch (_) {
+      // 取窗口/避让区失败时保持默认 0：分享面板只是内边距略差，不能因此让页面渲染失败
+    }
   }
   private targetDirectory(): string { return this.directory; }
   private async refresh(): Promise<void> {
@@ -380,7 +382,9 @@ export struct TailscaleTools {
       else {
         const folder: string = ctx.cacheDir + '/taildrop/' + context.generation.toString() + '-' + encodeURIComponent(context.tag);
         try { fs.mkdirSync(folder, true); } catch (_) {}
-        const path: string = folder + '/' + file.Name.replace(/[\/]/g, '_');
+        // 对端可控的文件名：用 safeName 处理 ".."、分隔符、控制字符与超长名，
+        // 否则 ".." 会让路径上跳到 cacheDir（逃出 taildrop 目录）。
+        const path: string = folder + '/' + TailscaleFiles.safeName(file.Name);
         await TailscaleFiles.download(client, context.tag, file.Name, path);
         if (action === 'share') { await TailscaleFiles.share(ctx, path); }
         else {
@@ -744,6 +748,16 @@ export struct TailscaleTools {
         }) }.width('100%').backgroundColor($r('app.color.card')).borderRadius(20)
       }
     }.width('100%')
-      .bindContentCover($$this.showDetails, this.details, { onWillDismiss: () => { this.back(); } })
+      // 【鸿蒙 7.0 / API 26 变更】`$$this.xxx` 双向绑定语法已被移除，
+      // 编译直接报 `Cannot find name '$$this'`。
+      // bindContentCover 的第一个参数是普通 boolean（见 common.d.ts:23553
+      // `bindContentCover(isShow: boolean, builder: CustomBuilder, ...)`），
+      // 所以这里直接传状态值；关闭时由 onWillDismiss 回写状态。
+      .bindContentCover(this.showDetails, this.details, {
+        onWillDismiss: () => {
+          this.showDetails = false;
+          this.back();
+        }
+      })
   }
 }

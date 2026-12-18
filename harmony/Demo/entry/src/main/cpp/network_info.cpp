@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cerrno>
+#include <cstdio>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -17,6 +18,32 @@ extern "C" int ohos_capture_physical_net(char*, int);
 extern "C" int ohos_default_net_id();
 
 namespace {
+std::string JsonString(const std::string& value)
+{
+    std::string out = "\"";
+    for (unsigned char c : value) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char escaped[7];
+                    std::snprintf(escaped, sizeof(escaped), "\\u%04x", c);
+                    out += escaped;
+                } else {
+                    out += static_cast<char>(c);
+                }
+                break;
+        }
+    }
+    out += '"';
+    return out;
+}
 bool IsTunnel(const std::string& name)
 {
     return name.rfind("vpn", 0) == 0 || name.rfind("tun", 0) == 0 || name.rfind("tailscale", 0) == 0;
@@ -40,7 +67,7 @@ void Addresses(std::ostream& out, const NetConn_NetAddr* addresses, int count, b
         if (i) out << ',';
         std::string value(addresses[i].address, strnlen(addresses[i].address, NETCONN_MAX_STR_LEN));
         if (prefixes) value += "/" + std::to_string(addresses[i].prefixlen);
-        out << std::quoted(value);
+        out << JsonString(value);
     }
     out << ']';
 }
@@ -54,7 +81,7 @@ extern "C" char* ohos_network_snapshot()
         const int defaultId = ohos_default_net_id();
         auto nets = std::make_unique<NetConn_NetHandleList>();
         const int rc = OH_NetConn_GetAllNets(nets.get());
-        if (rc != 0) return strdup(("{\"Error\":\"GetAllNets: " + std::to_string(rc) + "\"}").c_str());
+        if (rc != 0) return strdup(("{\"Error\":" + JsonString("GetAllNets: " + std::to_string(rc)) + "}").c_str());
         std::vector<NetConn_NetHandle> handles;
         for (int i = 0; i < std::clamp(nets->netHandleListSize, 0, NETCONN_MAX_NET_SIZE); ++i) handles.push_back(nets->netHandles[i]);
         auto append = [&](NetConn_NetHandle handle) {
@@ -87,7 +114,7 @@ extern "C" char* ohos_network_snapshot()
             }
             if (!first) out << ',';
             first = false;
-            out << "{\"Name\":" << std::quoted(name) << ",\"Index\":" << index
+            out << "{\"Name\":" << JsonString(name) << ",\"Index\":" << index
                 << ",\"MTU\":" << props->mtu << ",\"Default\":"
                 << (handles[i].netId == defaultId ? "true" : "false")
                 << ",\"Bearer\":" << bearer << ",\"Addresses\":";
@@ -98,7 +125,7 @@ extern "C" char* ohos_network_snapshot()
         }
         if (first && defaultId >= 0) {
             const std::string error = "No physical interface from OHOS: handles=" + std::to_string(count) + ", properties=" + std::to_string(missingProps) + ", names=" + std::to_string(missingName) + ", indexes=" + std::to_string(missingIndex);
-            return strdup(("{\"Error\":\"" + error + "\"}").c_str());
+            return strdup(("{\"Error\":" + JsonString(error) + "}").c_str());
         }
         out << "]}";
         return strdup(out.str().c_str());

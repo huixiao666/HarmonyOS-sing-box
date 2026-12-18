@@ -22,8 +22,8 @@
         targetSdkVersion: '26.0.0',
         runtimeOS: 'HarmonyOS',
         bundleName: 'com.singuedene.singbox',
-        versionCode: 1000011,
-        versionName: '1.1.1',
+        versionCode: 1000012,
+        versionName: '1.1.2',
         buildOption: {
           nativeCompiler: 'BiSheng',
         },

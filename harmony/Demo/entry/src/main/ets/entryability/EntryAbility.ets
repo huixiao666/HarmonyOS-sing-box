@@ -4,7 +4,7 @@ import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
-import { isVpnDesired, setUiBackground } from '../common/VpnState';
+import { isVpnDesired, setUiBackground, cleanupStaleTempFiles } from '../common/VpnState';
 import { watchdogLog, clearAllRestartBudget } from '../common/Resilience';
 import { registerWatchdog, unregisterWatchdog } from '../common/WatchdogWork';
 
@@ -67,6 +67,15 @@ export default class EntryAbility extends UIAbility {
     } catch (err) {
       // PC(2in1) 上状态文件/目录不可用时不能打断 ability 启动
       hilog.warn(DOMAIN, TAG, 'setUiBackground(false) failed: %{public}s', JSON.stringify(err));
+    }
+    try {
+      const removedStale: number = cleanupStaleTempFiles(this.context.filesDir);
+      if (removedStale > 0) {
+        hilog.info(DOMAIN, TAG, 'cleanup stale temp files: %{public}d', removedStale);
+      }
+    } catch (err) {
+      // 清理失败只能留下垃圾文件，绝不能阻断 ability 启动
+      hilog.warn(DOMAIN, TAG, 'cleanupStaleTempFiles failed: %{public}s', JSON.stringify(err));
     }
     this.handleTailscaleWant(want);
     this.tailscaleNotifications.onActivity = () => { this.reconcileTailscaleBackground(); };
@@ -305,7 +314,18 @@ export default class EntryAbility extends UIAbility {
     const path: string = this.recoveryFile();
     let list: number[] = [];
     try {
-      list = JSON.parse(fs.readTextSync(path)) as number[];
+      const parsed: Object = JSON.parse(fs.readTextSync(path)) as Object;
+      // recovery.json 被写坏成 null/对象/字符串时，旧代码直接拿 list.length 当数组用会抛 TypeError，
+      // 异常冒到 installCrashGuard → 整个崩溃恢复被静默放弃。这里严格校验数组 + 有限正数。
+      if (Array.isArray(parsed)) {
+        const raw: Object[] = parsed as Object[];
+        for (let i = 0; i < raw.length; i++) {
+          const t: number = Number(raw[i]);
+          if (Number.isFinite(t) && t > 0) {
+            list.push(t);
+          }
+        }
+      }
     } catch (e) {
       list = [];
     }
@@ -325,11 +345,64 @@ export default class EntryAbility extends UIAbility {
     }
     recent.push(now);
     try {
-      const f = fs.openSync(path, fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      // 原子写：崩溃拉起时本进程随时可能再次被杀，TRUNC 覆盖期间留下半个 JSON，
+      // 下次 JSON.parse 失败后 list=[] → 崩溃计数被清零 → 崩溃环保护失效（无限重启）。
+      // 先写唯一临时文件再 rename，读侧要么看到旧内容要么看到新内容；
+      // rename 覆盖失败时先备份旧文件、失败再恢复（旧实现先 unlink 旧文件，
+      // 第二次 rename 失败就把崩溃计数删了 → 崩溃环保护照样失效）。
+      const tmp: string = path + '.tmp.' + now.toString();
+      const f = fs.openSync(tmp, fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      let writeErr: Error | null = null;
       try {
         fs.writeSync(f.fd, JSON.stringify(recent));
+      } catch (e) {
+        writeErr = e as Error;
       } finally {
         fs.closeSync(f);
+      }
+      if (writeErr !== null) {
+        try {
+          fs.unlinkSync(tmp);
+        } catch (e0) {
+          // 临时文件可能尚未创建
+        }
+        throw writeErr as Error;
+      }
+      try {
+        fs.renameSync(tmp, path);
+      } catch (e) {
+        const backup: string = path + '.bak.' + now.toString();
+        let backedUp: boolean = false;
+        try {
+          fs.renameSync(path, backup);
+          backedUp = true;
+        } catch (e1) {
+          // 目标不存在
+        }
+        try {
+          fs.renameSync(tmp, path);
+        } catch (e2) {
+          if (backedUp) {
+            try {
+              fs.renameSync(backup, path);
+            } catch (e3) {
+              // 旧内容仍完整保存在 backup
+            }
+          }
+          try {
+            fs.unlinkSync(tmp);
+          } catch (e4) {
+            // 临时文件可能已被移动
+          }
+          throw e2 as Error;
+        }
+        if (backedUp) {
+          try {
+            fs.unlinkSync(backup);
+          } catch (e5) {
+            // 新文件已就位，备份清理失败不影响结果
+          }
+        }
       }
     } catch (e) {
       // 写不进去就按允许处理

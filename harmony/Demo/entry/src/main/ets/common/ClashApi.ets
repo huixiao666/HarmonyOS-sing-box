@@ -17,6 +17,26 @@ export interface KernelSnapshot {
   message: string;
 }
 
+/** 解析 /proxies/{name}/delay 的响应；非 JSON、非对象或非法 delay 一律按 0（测试失败）处理。 */
+export function parseDelayResponse(raw: string): number {
+  let parsed: Object;
+  try {
+    parsed = JSON.parse(raw) as Object;
+  } catch (e) {
+    return 0;
+  }
+  if (parsed === null || parsed === undefined || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return 0;
+  }
+  const obj: Record<string, Object> = parsed as Record<string, Object>;
+  const d: Object | undefined = obj['delay'];
+  if (d === undefined || d === null) {
+    return 0;
+  }
+  const n: number = Number(d.toString());
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 export class ClashApi {
   private base: string = 'http://127.0.0.1:9090';
   private secret: string = '';
@@ -78,30 +98,57 @@ export class ClashApi {
   /** 兼容旧实现 */
   async snapshotLegacy(): Promise<KernelSnapshot> {
     const raw = await this.requestText('/proxies', http.RequestMethod.GET, '');
-    const parsed: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
-    const proxiesMap: Record<string, Object> =
-      (parsed['proxies'] as Record<string, Object>) ?? {} as Record<string, Object>;
+    // 这段 JSON 来自内核 HTTP 响应：内核崩了/回了错误页时可以是任意文本。
+    // 旧实现直接 JSON.parse + as Record，坏响应会抛 SyntaxError 冒到调用方；
+    // 顶层是数组/null 时 `parsed['proxies']` 还会抛 TypeError。
+    // 这里与 snapshot()/parseProxies() 对齐：解析失败一律返回空快照。
+    const empty: KernelSnapshot = {
+      proxies: [], groups: [], nodes: [], connected: false, message: 'proxies 解析失败'
+    };
+    let root: Object;
+    try {
+      root = JSON.parse(raw) as Object;
+    } catch (e) {
+      return empty;
+    }
+    if (root === null || root === undefined || Array.isArray(root)) {
+      return empty;
+    }
+    const parsed: Record<string, Object> = root as Record<string, Object>;
+    const proxiesRaw: Object | undefined = parsed['proxies'];
+    if (proxiesRaw === undefined || proxiesRaw === null || Array.isArray(proxiesRaw)) {
+      return empty;
+    }
+    const proxiesMap: Record<string, Object> = proxiesRaw as Record<string, Object>;
     const names: string[] = Object.keys(proxiesMap);
     const all: ProxyEntry[] = [];
     for (let i = 0; i < names.length; i++) {
       const name: string = names[i];
-      const item: Record<string, Object> = proxiesMap[name] as Record<string, Object>;
+      const itemRaw: Object = proxiesMap[name];
+      // 单个条目也可能是 null/数组（内核半初始化时见过）：跳过而不是整份失败
+      if (itemRaw === null || itemRaw === undefined || Array.isArray(itemRaw)) {
+        continue;
+      }
+      const item: Record<string, Object> = itemRaw as Record<string, Object>;
       const type: string = item['type'] === undefined ? '' : item['type'].toString();
       const now: string = item['now'] === undefined ? '' : item['now'].toString();
       let options: string[] = [];
-      if (item['all'] !== undefined && item['all'] !== null) {
+      if (item['all'] !== undefined && item['all'] !== null && Array.isArray(item['all'])) {
         const arr: Object[] = item['all'] as Object[];
         for (let j = 0; j < arr.length; j++) {
           options.push(arr[j].toString());
         }
       }
       let delay: number = 0;
-      if (item['history'] !== undefined && item['history'] !== null) {
+      if (item['history'] !== undefined && item['history'] !== null && Array.isArray(item['history'])) {
         const hist: Object[] = item['history'] as Object[];
         if (hist.length > 0) {
-          const last: Record<string, Object> = hist[hist.length - 1] as Record<string, Object>;
-          if (last['delay'] !== undefined) {
-            delay = Number(last['delay']);
+          const lastRaw: Object = hist[hist.length - 1];
+          if (lastRaw !== null && lastRaw !== undefined && !Array.isArray(lastRaw)) {
+            const last: Record<string, Object> = lastRaw as Record<string, Object>;
+            if (last['delay'] !== undefined) {
+              delay = Number(last['delay']);
+            }
           }
         }
       }
@@ -130,9 +177,7 @@ export class ClashApi {
     const url: string = '/proxies/' + encodeURIComponent(name) +
       '/delay?timeout=8000&url=' + encodeURIComponent('https://www.gstatic.com/generate_204');
     const raw = await this.requestText(url, http.RequestMethod.GET, '', 12000);
-    const obj: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
-    const d: Object | undefined = obj['delay'];
-    return d === undefined || d === null ? 0 : Number(d.toString());
+    return parseDelayResponse(raw);
   }
 }
 
@@ -161,31 +206,37 @@ export function parseProxies(raw: string): KernelSnapshot {
   } catch (e) {
     return empty;
   }
-  if (parsedRoot === null || parsedRoot === undefined || Array.isArray(parsedRoot)) {
+  if (parsedRoot === null || parsedRoot === undefined || typeof parsedRoot !== 'object' ||
+    Array.isArray(parsedRoot)) {
     return empty;
   }
   const parsed: Record<string, Object> = parsedRoot as Record<string, Object>;
   const rawMap: Object | undefined = parsed['proxies'];
   const proxiesMap: Record<string, Object> =
-    (rawMap !== undefined && rawMap !== null && !Array.isArray(rawMap))
+    (rawMap !== undefined && rawMap !== null && typeof rawMap === 'object' && !Array.isArray(rawMap))
       ? rawMap as Record<string, Object> : {} as Record<string, Object>;
   const names: string[] = Object.keys(proxiesMap);
   const all: ProxyEntry[] = [];
   for (let i = 0; i < names.length; i++) {
     const name: string = names[i];
     const rawItem: Object = proxiesMap[name];
-    // proxies 下每个值必须是对象；混进 null/标量时取 ['type'] 会抛
-    if (rawItem === null || rawItem === undefined || Array.isArray(rawItem)) {
+    // proxies 下每个值必须是对象；混进 null/标量时既可能抛错，也可能被当成幽灵节点
+    if (rawItem === null || rawItem === undefined || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
       continue;
     }
     const item: Record<string, Object> = rawItem as Record<string, Object>;
-    const type: string = item['type'] === undefined ? '' : item['type'].toString();
-    const now: string = item['now'] === undefined ? '' : item['now'].toString();
+    const rawType: Object | undefined = item['type'];
+    const rawNow: Object | undefined = item['now'];
+    const type: string = rawType === undefined || rawType === null ? '' : rawType.toString();
+    const now: string = rawNow === undefined || rawNow === null ? '' : rawNow.toString();
     let options: string[] = [];
     if (item['all'] !== undefined && item['all'] !== null && Array.isArray(item['all'])) {
       const arr: Object[] = item['all'] as Object[];
       for (let j = 0; j < arr.length; j++) {
-        options.push(arr[j].toString());
+        const opt: Object | undefined = arr[j];
+        if (opt !== undefined && opt !== null) {
+          options.push(opt.toString());
+        }
       }
     }
     let delay: number = 0;
@@ -194,12 +245,12 @@ export function parseProxies(raw: string): KernelSnapshot {
       if (hist.length > 0) {
         const rawLast: Object = hist[hist.length - 1];
         // history 末项必须是对象：内核可能回 [null] 或 [0]
-        if (rawLast !== null && rawLast !== undefined && !Array.isArray(rawLast)) {
+        if (rawLast !== null && rawLast !== undefined && typeof rawLast === 'object' && !Array.isArray(rawLast)) {
           const last: Record<string, Object> = rawLast as Record<string, Object>;
           if (last['delay'] !== undefined && last['delay'] !== null) {
             const n: number = Number(last['delay']);
-            // NaN 会让界面显示「NaN ms」，退化成 0（未知）
-            delay = Number.isFinite(n) ? n : 0;
+            // NaN/负数会让界面显示异常延迟，退化成 0（未知）
+            delay = Number.isFinite(n) && n > 0 ? n : 0;
           }
         }
       }

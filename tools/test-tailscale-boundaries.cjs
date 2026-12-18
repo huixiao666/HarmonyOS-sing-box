@@ -146,7 +146,7 @@ function notifierFixture() {
  const state = { enabled: true, permission: true, published: [], cancelled: [], agents: [], background: false };
  const { Notifier } = compiled('export class Notifier {\n' + methods('common/TailscaleNotifications', ['publish','applyNotificationPreference','job']) + '\n}', {
   tailscaleNotificationsEnabled: () => state.enabled, isUiBackground: () => state.background,
-  notificationManager: { isNotificationEnabled: async () => state.permission, publish: async request => state.published.push(request),
+  notificationManager: { SlotType: { SERVICE_INFORMATION: 1 }, ContentType: { NOTIFICATION_CONTENT_BASIC_TEXT: 1 }, isNotificationEnabled: async () => state.permission, publish: async request => state.published.push(request),
    getActiveNotifications: async () => { if (state.listError) throw Error('denied'); return [{ groupName:'tailscale',id:1 }, { groupName:'tailscale' }, { groupName:'vpn',id:2 }]; },
    cancel: async id => { state.cancelled.push(id); if (state.cancelError) throw Error('denied'); } },
   notification: { SlotType: { SERVICE_INFORMATION: 1 }, ContentType: { NOTIFICATION_CONTENT_BASIC_TEXT: 1 } },

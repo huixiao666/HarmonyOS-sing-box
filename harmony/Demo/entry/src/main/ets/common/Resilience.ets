@@ -45,25 +45,53 @@ function exists(path: string): boolean {
   }
 }
 
+let resilienceWriteSeq: number = 0;
+
 /** 原子写；返回是否真正落盘（调用方据此决定要不要放行重连） */
 function writeAtomic(path: string, text: string): boolean {
   try {
-    const tmp: string = path + '.tmp';
+    resilienceWriteSeq++;
+    // 唯一临时名 + 备份恢复：旧实现用固定 .tmp，且 rename 失败时先 unlink 旧文件再重试 ——
+    // 第二次 rename 再失败就把上一份预算文件删掉了，限额被清零 → 自动重连限制形同虚设。
+    const tmp: string = path + '.tmp.' + Date.now().toString() + '.' + resilienceWriteSeq.toString();
     const f = fs.openSync(tmp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+    let writeErr: Error | null = null;
     try {
       fs.writeSync(f.fd, text);
+    } catch (e) {
+      writeErr = e as Error;
     } finally {
       fs.closeSync(f);
+    }
+    if (writeErr !== null) {
+      try { fs.unlinkSync(tmp); } catch (e2) { /* 临时文件可能尚未创建 */ }
+      throw writeErr as Error;
+    }
+    try {
+      fs.renameSync(tmp, path);
+      return true;
+    } catch (e) {
+      // 个别文件系统不允许 rename 覆盖：先备份旧文件，再让新文件就位
+    }
+    const backup: string = path + '.bak.' + Date.now().toString() + '.' + resilienceWriteSeq.toString();
+    let backedUp: boolean = false;
+    try {
+      fs.renameSync(path, backup);
+      backedUp = true;
+    } catch (e) {
+      // 目标不存在
     }
     try {
       fs.renameSync(tmp, path);
     } catch (e) {
-      try {
-        fs.unlinkSync(path);
-      } catch (e2) {
-        // 目标不存在
+      if (backedUp) {
+        try { fs.renameSync(backup, path); } catch (e2) { /* 旧内容仍完整保存在 backup */ }
       }
-      fs.renameSync(tmp, path);
+      try { fs.unlinkSync(tmp); } catch (e3) { /* 临时文件可能已被移动 */ }
+      throw e as Error;
+    }
+    if (backedUp) {
+      try { fs.unlinkSync(backup); } catch (e) { /* 新文件已就位，备份清理失败不影响结果 */ }
     }
     return true;
   } catch (e) {
@@ -188,19 +216,8 @@ export function appendResilienceLog(dir: string, file: string, text: string): vo
         const half: string = raw.substring(Math.floor(raw.length / 2));
         const nl: number = half.indexOf('\n');
         const keep: string = nl >= 0 ? half.substring(nl + 1) : half;
-        const tmp: string = path + '.tmp';
-        const w = fs.openSync(tmp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-        try {
-          fs.writeSync(w.fd, keep);
-        } finally {
-          fs.closeSync(w);
-        }
-        try {
-          fs.unlinkSync(path);
-        } catch (e) {
-          // 忽略
-        }
-        fs.renameSync(tmp, path);
+        // 截断重写也走 writeAtomic（唯一临时名 + 失败保留旧日志），不再 unlink 旧文件后再 rename
+        writeAtomic(path, keep);
       }
     } catch (e) {
       // 文件不存在

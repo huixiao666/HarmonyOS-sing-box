@@ -116,7 +116,7 @@ async function notificationPreference() {
  let resolveAgent;
  const { Notifier }=compiled('export class Notifier {\n'+methods('common/TailscaleNotifications',['publish','applyNotificationPreference'])+'\n}',{
   tailscaleNotificationsEnabled:()=>enabled,
-  notificationManager:{isNotificationEnabled:async()=>true,publish:async()=>publications++,cancel:async id=>cancelled.push(id),
+  notificationManager:{SlotType:{SERVICE_INFORMATION:1},ContentType:{NOTIFICATION_CONTENT_BASIC_TEXT:1},isNotificationEnabled:async()=>true,publish:async()=>publications++,cancel:async id=>cancelled.push(id),
    getActiveNotifications:async()=>[{id:1,groupName:'tailscale'},{id:2,groupName:'vpn-keepalive'}]},
   notification:{SlotType:{SERVICE_INFORMATION:1},ContentType:{NOTIFICATION_CONTENT_BASIC_TEXT:1}},
   wantAgent:{OperationType:{START_ABILITY:1},WantAgentFlags:{UPDATE_PRESENT_FLAG:1},getWantAgent:()=>new Promise(resolve=>{resolveAgent=resolve;})}
@@ -137,7 +137,9 @@ async function subscriptionControllers() {
  let downloaded=nodes;const files={'example.json':full,provider:full},toasts=[];
  const item={name:'example',config:'example.json',tag:'example',url:'https://example.com',interval:'24h',mode:'full'};
  const {Index}=compiled('export class Index {\n'+methods('pages/Index',['updateSubscription','rebuildSubscriptionConfigs','listConfigs'])+'\n}',{
-  fs:{accessSync:p=>p.replace('/data/','') in files,readTextSync:()=>files.provider,statSync:()=>({isFile:()=>true}),listFileSync:()=>['example.json','tailscale-terminal.json','vpn-state.json','ui-settings.json']},
+  // updateSubscription 的失败回滚会先 copyFileSync 备份、成功后 unlinkSync 清理备份：测试桩补齐这两个文件操作
+  fs:{accessSync:p=>p.replace('/data/','') in files,readTextSync:()=>files.provider,statSync:()=>({isFile:()=>true}),listFileSync:()=>['example.json','tailscale-terminal.json','vpn-state.json','ui-settings.json'],
+   copyFileSync:(a,b)=>{files[b.replace('/data/','')]=files[a.replace('/data/','')];},unlinkSync:p=>{delete files[p.replace('/data/','')];}},
   renderSubscriptionConfig:sub.renderSubscriptionConfig,downloadSubscription:async()=>({content:downloaded,usage:null}),providerFilePath:()=>'/provider',
   writeProviderFile:(_d,_i,c)=>{files.provider=c;},saveSubscriptions:()=>{},toast:t=>toasts.push(t),isKernelConfigFile:common('ConfigFiles',{}).isKernelConfigFile
  });

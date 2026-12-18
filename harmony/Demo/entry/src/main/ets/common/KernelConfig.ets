@@ -1,5 +1,6 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
+import { utf8LogTail } from './AsyncControl';
 import { resourceManager } from '@kit.LocalizationKit';
 // 迁移时必须留在 filesDir 根目录的主进程状态文件
 import { VPN_DESIRED_FILE, UI_BG_FILE } from './VpnState';
@@ -13,6 +14,30 @@ const VPN_FALLBACK_DNS: string = '223.5.5.5';
 const KERNEL_LOG_NAME: string = 'kernel.log';
 const LOG_LEVEL_NAME: string = 'log-level.json';
 const LOG_LEVELS: string[] = ['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'panic'];
+
+/** 仅接受真正的 JSON 对象（排除 null、数组与原始值），其余返回 undefined。 */
+function configRecord(value: Object | undefined): Record<string, Object> | undefined {
+  if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  return value as Record<string, Object>;
+}
+
+/** 取对象数组，顺带丢弃 null/数组/原始值等坏条目，避免后续逐项取字段时抛 TypeError。 */
+function configRecords(value: Object | undefined): Record<string, Object>[] {
+  const out: Record<string, Object>[] = [];
+  if (value === undefined || value === null || !Array.isArray(value)) {
+    return out;
+  }
+  const arr: Object[] = value as Object[];
+  for (let i = 0; i < arr.length; i++) {
+    const item: Record<string, Object> | undefined = configRecord(arr[i]);
+    if (item !== undefined) {
+      out.push(item);
+    }
+  }
+  return out;
+}
 
 /**
  * 配置结构校验：`JSON.parse` 通过不代表能用。
@@ -70,13 +95,31 @@ export function validateKernelConfig(text: string): string {
 
 /** Keep the app's Clash controller separate from the user's API and inbound listeners. */
 export function vpnClashController(text: string): string {
-  const config: Record<string, Object> = JSON.parse(text) as Record<string, Object>;
+  // 入参是「待序列化/已序列化的配置文本」，来源包括用户导入的配置与内核回包。
+  // 旧实现直接 JSON.parse 后按对象取值：非法 JSON 抛 SyntaxError、顶层是 null 抛 TypeError
+  // （`null['services']`），两者都会冒到启动流程里，用户只看到「启动异常」。
+  // 这里降级为「无占用」，退回默认 9090 —— 端口被占时由内核自己报错，比直接崩在这里更可诊断。
+  let root: Object;
+  try {
+    root = JSON.parse(text) as Object;
+  } catch (e) {
+    return '127.0.0.1:9090';
+  }
+  if (root === null || root === undefined || Array.isArray(root)) {
+    return '127.0.0.1:9090';
+  }
+  const config: Record<string, Object> = root as Record<string, Object>;
   const occupied: number[] = [];
   const sections: string[] = ['services', 'inbounds'];
   for (let i = 0; i < sections.length; i++) {
-    const entries: Object[] = (config[sections[i]] as Object[]) ?? [];
+    const raw: Object | undefined = config[sections[i]];
+    // 字段存在但不是数组（写成对象/字符串）时不能硬转，否则 entries.length 是 undefined，循环直接跳过但类型已错
+    if (raw === undefined || raw === null || !Array.isArray(raw)) { continue; }
+    const entries: Object[] = raw as Object[];
     for (let k = 0; k < entries.length; k++) {
-      const entry: Record<string, Object> = entries[k] as Record<string, Object>;
+      const entryRaw: Object = entries[k];
+      if (entryRaw === null || entryRaw === undefined || Array.isArray(entryRaw)) { continue; }
+      const entry: Record<string, Object> = entryRaw as Record<string, Object>;
       const value: Object = entry['listen_port'];
       if (typeof value === 'number') { occupied.push(value as number); }
     }
@@ -133,45 +176,69 @@ function writeBytes(path: string, content: Uint8Array): void {
   }
 }
 
-function writeBytesAtomic(path: string, content: Uint8Array): void {
-  const tmp: string = path + '.tmp';
+let kernelWriteSeq: number = 0;
+
+/**
+ * 原子写公共实现：唯一临时名 + 写失败清理 + rename 失败改走备份恢复。
+ * 旧实现固定 .tmp：并发写会互相截断；rename 失败时先 unlink 旧文件再重试，
+ * 第二次 rename 失败会把原配置/vpn-active.json 永久删掉（VPN 扩展随即读到缺失/半截状态）。
+ */
+function atomicReplace(path: string, writeData: (fd: number) => void): void {
+  kernelWriteSeq++;
+  const tmp: string = path + '.tmp.' + Date.now().toString() + '.' + kernelWriteSeq.toString();
+  let writeErr: Error | null = null;
   const file = fs.openSync(tmp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
   try {
-    fs.writeSync(file.fd, content.buffer);
+    writeData(file.fd);
+  } catch (e) {
+    writeErr = e as Error;
   } finally {
     fs.closeSync(file);
+  }
+  if (writeErr !== null) {
+    try { fs.unlinkSync(tmp); } catch (e2) { /* 临时文件可能未创建成功 */ }
+    throw writeErr as Error;
+  }
+  try {
+    fs.renameSync(tmp, path);
+    return;
+  } catch (e) {
+    // 个别文件系统不允许 rename 覆盖：转备份恢复路径
+  }
+  const backup: string = path + '.bak.' + Date.now().toString() + '.' + kernelWriteSeq.toString();
+  let backedUp: boolean = false;
+  try {
+    fs.renameSync(path, backup);
+    backedUp = true;
+  } catch (e) {
+    // 目标不存在：没有旧文件需要备份
   }
   try {
     fs.renameSync(tmp, path);
   } catch (e) {
-    try {
-      fs.unlinkSync(path);
-    } catch (e2) {
-      // 目标不存在
+    if (backedUp) {
+      try { fs.renameSync(backup, path); } catch (e2) { /* 恢复失败备份仍保留，不删 */ }
     }
-    fs.renameSync(tmp, path);
+    try { fs.unlinkSync(tmp); } catch (e3) { /* 临时文件可能已移动 */ }
+    const err: Error = e as Error;
+    throw err;
   }
+  if (backedUp) {
+    try { fs.unlinkSync(backup); } catch (e) { /* 新文件已就位，备份清理失败不影响结果 */ }
+  }
+}
+
+function writeBytesAtomic(path: string, content: Uint8Array): void {
+  atomicReplace(path, (fd: number): void => {
+    fs.writeSync(fd, content.buffer);
+  });
 }
 
 function writeText(path: string, text: string): void {
   // 配置写完立刻会被扩展进程读走，TRUNC 覆盖期间读到半截会让内核启动失败
-  const tmp: string = path + '.tmp';
-  const file = fs.openSync(tmp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-  try {
-    fs.writeSync(file.fd, text);
-  } finally {
-    fs.closeSync(file);
-  }
-  try {
-    fs.renameSync(tmp, path);
-  } catch (e) {
-    try {
-      fs.unlinkSync(path);
-    } catch (e2) {
-      // 目标不存在
-    }
-    fs.renameSync(tmp, path);
-  }
+  atomicReplace(path, (fd: number): void => {
+    fs.writeSync(fd, text);
+  });
 }
 
 function fillPlaceholders(text: string, filesDir: string): string {
@@ -230,10 +297,10 @@ export function ensureClashSecret(dir: string): string {
   const uuidA: string = util.generateRandomUUID(false).split('-').join('');
   const uuidB: string = util.generateRandomUUID(false).split('-').join('');
   const secret: string = uuidA + uuidB;
-  try {
-    writeText(dir + '/' + CLASH_SECRET_FILE, JSON.stringify({ secret: secret }));
-  } catch (e) {
-    // 写盘失败也返回本次值：配置与调用方用同一个 secret，本次会话仍然可用
+  writeText(dir + '/' + CLASH_SECRET_FILE, JSON.stringify({ secret: secret }));
+  // 配置和请求头由不同进程消费，写盘失败时返回局部值会让配置与认证头失配。
+  if (readClashSecret(dir) !== secret) {
+    throw new Error('Clash 鉴权密钥未能持久化，请检查应用存储空间');
   }
   return secret;
 }
@@ -329,6 +396,9 @@ export function getKernelLogLevel(filesDir: string): string {
 }
 
 export function setKernelLogLevel(filesDir: string, level: string): void {
+  if (LOG_LEVELS.indexOf(level) < 0) {
+    throw new Error('不支持的内核日志级别');
+  }
   writeText(filesDir + '/' + LOG_LEVEL_NAME, '{"level":"' + level + '"}');
 }
 
@@ -515,20 +585,17 @@ function applyMemoryTuning(expObj: Record<string, Object>): void {
  */
 function normalizeLocalConfig(text: string, filesDir: string): string {
   try {
-    const obj: Record<string, Object> = JSON.parse(text) as Record<string, Object>;
-    const expRaw: Object | undefined = obj['experimental'];
-    const expObj: Record<string, Object> = (expRaw !== undefined && expRaw !== null)
-      ? expRaw as Record<string, Object> : {};
-    const apiRaw: Object | undefined = expObj['clash_api'];
-    const apiObj: Record<string, Object> = (apiRaw !== undefined && apiRaw !== null)
-      ? apiRaw as Record<string, Object> : {};
+    const obj: Record<string, Object> | undefined = configRecord(JSON.parse(text) as Object);
+    if (obj === undefined) {
+      return text;
+    }
+    const expObj: Record<string, Object> = configRecord(obj['experimental']) ?? {};
+    const apiObj: Record<string, Object> = configRecord(expObj['clash_api']) ?? {};
     apiObj['external_controller'] = '127.0.0.1:9090';
     // 带鉴权：否则同机任意应用都能读到用户的连接记录（loopback 共享）
     apiObj['secret'] = ensureClashSecret(filesDir);
     expObj['clash_api'] = apiObj;
-    const cacheRaw: Object | undefined = expObj['cache_file'];
-    const cacheObj: Record<string, Object> = (cacheRaw !== undefined && cacheRaw !== null)
-      ? cacheRaw as Record<string, Object> : {};
+    const cacheObj: Record<string, Object> = configRecord(expObj['cache_file']) ?? {};
     cacheObj['enabled'] = true;
     cacheObj['path'] = filesDir + '/cache.db';
     expObj['cache_file'] = cacheObj;
@@ -570,9 +637,24 @@ export function trimRuntimeLog(path: string, maxBytes: number, keepBytes: number
     let text: string = '';
     try {
       const buf: ArrayBuffer = new ArrayBuffer(keep);
-      const read: number = fs.readSync(rf.fd, buf, { offset: start, length: keep });
-      // 按实际读取长度解码：短读时缓冲区尾部是 0，会解出一串 \u0000
-      text = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf, 0, read));
+      let read: number = 0;
+      while (read < keep) {
+        const part: ArrayBuffer = new ArrayBuffer(keep - read);
+        const n: number = fs.readSync(rf.fd, part, { offset: start + read, length: keep - read });
+        if (n <= 0) { break; }
+        new Uint8Array(buf, read, n).set(new Uint8Array(part, 0, n));
+        read += n;
+      }
+      if (read === 0) { return; }
+      try {
+        text = utf8LogTail(buf, read, false);
+      } catch (_e) {
+        // Align to a real newline before decoding, never an arbitrary byte count.
+        let cut: number = 0;
+        while (cut < read && new Uint8Array(buf, cut)[0] !== 0x0a) { cut++; }
+        if (cut >= read) { return; }
+        text = utf8LogTail(buf.slice(cut), read - cut, true);
+      }
     } finally {
       fs.closeSync(rf);
     }
@@ -700,6 +782,9 @@ export function prepareKernelConfig(filesDir: string, mgr: resourceManager.Resou
   // 之前只有 VPN 派生路径做了，本地回退 + 导入配置时界面/自愈用的 9090 接口全部失效。
   let text: string = fs.readTextSync(configPath);
   text = rewriteRuleSetPaths(text, filesDir + '/' + RULES_DIR_NAME);
+  if (text.includes('__RULES_DIR__') || text.includes('__FILES_DIR__')) {
+    throw new Error('配置路径占位符未填充');
+  }
   text = normalizeLocalConfig(text, filesDir);
   return withKernelLog(text, filesDir);
 }
@@ -776,34 +861,53 @@ export function buildVpnConfigFromActive(filesDir: string, mgr: resourceManager.
 
   // 外部导入的配置常见问题：数组/对象末尾多余逗号、字段拼写错误。
   // 先尝试原样解析，失败就修一遍常见语法问题再解析（避免整份配置被静默丢弃）。
-  let baseObj: Record<string, Object>;
+  let parsedBase: Record<string, Object> | undefined = undefined;
   try {
-    baseObj = JSON.parse(baseText) as Record<string, Object>;
+    parsedBase = configRecord(JSON.parse(baseText) as Object);
   } catch (e0) {
     let repaired: string = baseText;
     repaired = repaired.replace(/,\s*([\]}])/g, '$1');
     repaired = repaired.replace(/udp_disable_doma\+_unmapping/g, 'udp_disable_domain_unmapping');
     repaired = repaired.split('\u001b').join('');
-    baseObj = JSON.parse(repaired) as Record<string, Object>;
+    try {
+      parsedBase = configRecord(JSON.parse(repaired) as Object);
+    } catch (e1) {
+      throw new Error('当前配置不是合法 JSON，无法用于 VPN 模式：' + (e1 as Error).message);
+    }
     baseText = repaired;
   }
-  const vpnObj: Record<string, Object> = JSON.parse(vpnText) as Record<string, Object>;
-  const vpnInbounds: Object[] = (vpnObj['inbounds'] as Object[]) ?? [];
-  const activeInbounds: Object[] = (baseObj['inbounds'] as Object[]) ?? [];
+  if (parsedBase === undefined) {
+    throw new Error('当前配置顶层必须是 JSON 对象，无法用于 VPN 模式');
+  }
+  const baseObj: Record<string, Object> = parsedBase;
+  let parsedVpn: Record<string, Object> | undefined = undefined;
+  try {
+    parsedVpn = configRecord(JSON.parse(vpnText) as Object);
+  } catch (e2) {
+    throw new Error('随包 vpn-config.json 解析失败：' + (e2 as Error).message);
+  }
+  if (parsedVpn === undefined) {
+    throw new Error('随包 vpn-config.json 顶层必须是 JSON 对象');
+  }
+  const vpnObj: Record<string, Object> = parsedVpn;
+  const vpnInbounds: Record<string, Object>[] = configRecords(vpnObj['inbounds']);
+  const activeInbounds: Record<string, Object>[] = configRecords(baseObj['inbounds']);
 
   // tun 入站放最前，其余入站从激活配置里搬（跳过原有的 tun）
-  const merged: Object[] = [];
+  const merged: Record<string, Object>[] = [];
   for (let i = 0; i < vpnInbounds.length; i++) {
-    const o: Record<string, Object> = vpnInbounds[i] as Record<string, Object>;
-    const t: string = o['type'] === undefined ? '' : o['type'].toString();
+    const o: Record<string, Object> = vpnInbounds[i];
+    const ty: Object | undefined = o['type'];
+    const t: string = ty === undefined || ty === null ? '' : ty.toString();
     if (t === 'tun') {
       merged.push(o);
     }
   }
   const before: number = merged.length;
   for (let i = 0; i < activeInbounds.length; i++) {
-    const o: Record<string, Object> = activeInbounds[i] as Record<string, Object>;
-    const t: string = o['type'] === undefined ? '' : o['type'].toString();
+    const o: Record<string, Object> = activeInbounds[i];
+    const ty: Object | undefined = o['type'];
+    const t: string = ty === undefined || ty === null ? '' : ty.toString();
     if (t === 'tun') {
       continue;
     }
@@ -812,8 +916,9 @@ export function buildVpnConfigFromActive(filesDir: string, mgr: resourceManager.
   if (merged.length === before) {
     // 激活配置没有可用入站时，退回随包 vpn-config.json 里的 non-tun 入站
     for (let i = 0; i < vpnInbounds.length; i++) {
-      const o: Record<string, Object> = vpnInbounds[i] as Record<string, Object>;
-      const t: string = o['type'] === undefined ? '' : o['type'].toString();
+      const o: Record<string, Object> = vpnInbounds[i];
+      const ty: Object | undefined = o['type'];
+      const t: string = ty === undefined || ty === null ? '' : ty.toString();
       if (t !== 'tun') {
         merged.push(o);
       }
@@ -832,16 +937,17 @@ export function buildVpnConfigFromActive(filesDir: string, mgr: resourceManager.
   //    local 走系统 getaddrinfo，而 VPN 起来后系统 DNS 指向 VpnConfig.dnsAddresses，
   //    查询必然进 tun；这类由 libc 创建的 socket 不受平台绑定控制，会一直超时。
   //    换成 sing-box 自己建的 UDP DNS（能走平台的 socket 绑定）。
-  const routeObj: Record<string, Object> = (baseObj['route'] as Record<string, Object>) ?? {};
+  const routeObj: Record<string, Object> = configRecord(baseObj['route']) ?? {};
   routeObj['auto_detect_interface'] = true;
   baseObj['route'] = routeObj;
 
-  const dnsObj: Record<string, Object> = (baseObj['dns'] as Record<string, Object>) ?? {};
-  const servers: Object[] = (dnsObj['servers'] as Object[]) ?? [];
-  const rewritten: Object[] = [];
+  const dnsObj: Record<string, Object> = configRecord(baseObj['dns']) ?? {};
+  const servers: Record<string, Object>[] = configRecords(dnsObj['servers']);
+  const rewritten: Record<string, Object>[] = [];
   for (let i = 0; i < servers.length; i++) {
-    const one: Record<string, Object> = servers[i] as Record<string, Object>;
-    const type: string = one['type'] === undefined ? '' : one['type'].toString();
+    const one: Record<string, Object> = servers[i];
+    const ty: Object | undefined = one['type'];
+    const type: string = ty === undefined || ty === null ? '' : ty.toString();
     if (type === 'local') {
       const udp: Record<string, Object> = {};
       const keys: string[] = Object.keys(one);
@@ -874,14 +980,14 @@ export function buildVpnConfigFromActive(filesDir: string, mgr: resourceManager.
 
   // 3) 保证 clash_api 存在：节点延迟、连接列表、流量统计都靠它。
   //    外部导入的配置经常没有 experimental.clash_api，缺了它界面就全是「—」。
-  const expObj: Record<string, Object> = (baseObj['experimental'] as Record<string, Object>) ?? {};
-  const apiObj: Record<string, Object> = (expObj['clash_api'] as Record<string, Object>) ?? {};
+  const expObj: Record<string, Object> = configRecord(baseObj['experimental']) ?? {};
+  const apiObj: Record<string, Object> = configRecord(expObj['clash_api']) ?? {};
   // 动态选一个不冲突的本机控制器端口；secret 一律换成 app 生成的这一个：
   // 既不因导入配置里的旧 secret 而全部 401，也不再是「无鉴权」——界面/扩展按同一文件取值。
   apiObj['external_controller'] = vpnClashController(JSON.stringify(baseObj));
   apiObj['secret'] = ensureClashSecret(filesDir);
   expObj['clash_api'] = apiObj;
-  const cacheObj: Record<string, Object> = (expObj['cache_file'] as Record<string, Object>) ?? {};
+  const cacheObj: Record<string, Object> = configRecord(expObj['cache_file']) ?? {};
   cacheObj['enabled'] = true;
   cacheObj['path'] = filesDir + '/cache.db';
   expObj['cache_file'] = cacheObj;
@@ -915,12 +1021,19 @@ export function getActiveKernel(filesDir: string): string {
 }
 
 export function setActiveKernel(filesDir: string, name: string): void {
-  writeText(filesDir + '/' + KERNEL_FILE, JSON.stringify({ kernel: name }));
+  // 白名单：这个值会被拼进目录路径（kernelDir）并落盘，任何非 ref1nd/official 的
+  // 输入（`../../etc`、绝对路径）都会让内核目录指到沙箱外。当前调用方只传常量，
+  // 但 writeText 落盘的字符串是持久的 —— 一旦哪天从设置项/导入配置里取，就是路径穿越。
+  const safe: string = name === KERNEL_OFFICIAL ? KERNEL_OFFICIAL : KERNEL_REF1ND;
+  writeText(filesDir + '/' + KERNEL_FILE, JSON.stringify({ kernel: safe }));
 }
 
 /** 某个内核的数据目录：files/ref1nd 或 files/official */
 export function kernelDir(filesDir: string, name: string): string {
-  const dir: string = filesDir + '/' + name;
+  // 与 setActiveKernel 同一套白名单：kernelDir 是「拼接即用」的，
+  // 这里不做校验就等于把目录穿越交给每个调用方自己保证。
+  const safe: string = name === KERNEL_OFFICIAL ? KERNEL_OFFICIAL : KERNEL_REF1ND;
+  const dir: string = filesDir + '/' + safe;
   ensureDir(dir);
   return dir;
 }
@@ -944,9 +1057,9 @@ export function migrateLegacyLayout(filesDir: string): void {
     if (n === KERNEL_FILE || n === KERNEL_REF1ND || n === KERNEL_OFFICIAL) {
       continue;
     }
-    // 原子写的临时文件（xxx.json.tmp 等）：迁移时扩展/看门狗可能正在写它们，
-    // 搬走会让写入方 rename(tmp→path) ENOENT → 预算/日志写入失败。留给写入方自己收尾。
-    if (n.endsWith('.tmp')) {
+    // 原子写的临时文件与失败恢复用的备份（xxx.json.tmp.… / xxx.json.bak.…）：
+    // 迁移时扩展/看门狗可能正在写它们，搬走会让写入方 rename(tmp→path) ENOENT → 预算/日志写入失败。
+    if (n.endsWith('.tmp') || n.indexOf('.tmp.') >= 0 || n.indexOf('.bak.') >= 0) {
       continue;
     }
     // 主进程根目录状态文件不参与迁移：vpn-desired / ui-bg / recovery / ui-crash

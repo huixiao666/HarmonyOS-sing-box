@@ -37,6 +37,7 @@ export struct TailscaleTerminalView {
   private outputOffset: number = 0;
   private ready: boolean = false;
   private polling: boolean = false;
+  private epoch: number = 0;
   private alive: boolean = false;
   private writes: Promise<void> = Promise.resolve();
   aboutToAppear(): void {
@@ -48,8 +49,17 @@ export struct TailscaleTerminalView {
     this.bridge.onURL = (url: string) => { this.openURL(url); };
     this.timer = setInterval(() => { this.poll(); }, 300);
   }
-  aboutToDisappear(): void { this.alive = false; clearInterval(this.timer); }
-  private activeChanged(): void { if (this.active && this.ready) { this.configure(); this.syncSize(); this.poll(); } }
+  aboutToDisappear(): void { this.alive = false; this.epoch++; clearInterval(this.timer); this.timer = -1; }
+  private activeChanged(): void {
+    this.epoch++;
+    if (this.active) { this.resumePolling(); }
+    else if (this.timer >= 0) { clearInterval(this.timer); this.timer = -1; }
+  }
+  private resumePolling(): void {
+    if (!this.alive || !this.active || !this.ready || this.timer >= 0) { return; }
+    this.timer = setInterval(() => { this.poll(); }, 300);
+    this.poll();
+  }
   private syncSize(): void {
     this.controller.runJavaScript('window.syncSize && window.syncSize()').catch(() => {});
   }
@@ -67,26 +77,45 @@ export struct TailscaleTerminalView {
   }
   private async poll(): Promise<void> {
     if (!this.alive || !this.active || !this.ready || this.polling) { return; }
+    const epoch: number = this.epoch;
     this.polling = true;
     try {
       const request: TailscaleRequest = new TailscaleRequest(); request.Tag = this.job.Tag; request.JobID = this.job.ID; request.Offset = this.outputOffset;
       const snapshot = await this.client.call('job', request);
-      if (!this.alive || !snapshot.Job) { return; }
+      if (!this.alive || !this.active || epoch !== this.epoch || !snapshot.Job) { return; }
       const state: TailscaleJob = snapshot.Job;
       const becameRunning: boolean = this.phase !== 'running' && state.Phase === 'running';
       this.phase = state.Phase; this.banner = state.Banner;
+      let pending: Promise<void> = Promise.resolve();
       if (becameRunning) { this.syncSize(); }
       if (state.OutputStart > this.outputOffset) {
-        await this.controller.runJavaScript('window.feed(' + JSON.stringify(new util.Base64Helper().encodeToStringSync(new util.TextEncoder().encodeInto('\r\n[较早输出已超出缓存]\r\n'))) + ')');
+        // runJavaScript 返回 Promise<string>，这里只要执行完，显式丢弃返回值，
+        // 否则 Promise<string> 与 Promise<void> 的链式类型对不上（ArkTS 静态检查会报错）。
+        pending = pending.then(async (): Promise<void> => {
+          await this.controller.runJavaScript('window.feed(' + JSON.stringify(new util.Base64Helper().encodeToStringSync(new util.TextEncoder().encodeInto('\r\n[较早输出已超出缓存]\r\n'))) + ')');
+        });
       }
-      if (state.Output) { await this.controller.runJavaScript('window.feed(' + JSON.stringify(state.Output) + ')'); }
-      this.outputOffset = state.OutputEnd;
+      if (state.Output) {
+        pending = pending.then(async (): Promise<void> => {
+          if (this.alive && this.active && epoch === this.epoch) {
+            await this.controller.runJavaScript('window.feed(' + JSON.stringify(state.Output) + ')');
+          }
+        });
+      }
+      await pending;
+      if (!this.alive || !this.active || epoch !== this.epoch) { return; }
+      if (state.OutputEnd < this.outputOffset || state.OutputEnd < state.OutputStart) { throw new Error('终端输出偏移无效'); }
+      if (state.OutputStart > this.outputOffset) {
+        // Gap: a later tail was already drawn; do not replay its overlapping bytes.
+        if (state.OutputEnd > state.OutputStart) { this.outputOffset = state.OutputStart; }
+      }
+      if (state.OutputEnd > this.outputOffset) { this.outputOffset = state.OutputEnd; }
       if (state.Done && !state.Output) {
         this.phase = 'finished';
         const exitStatus: string = state.Error && state.ExitCode === 0 && !state.Signal ? '' : ' · exit ' + state.ExitCode.toString() + (state.Signal ? ' · ' + state.Signal : '');
         this.banner = state.Banner + '\n' + (state.Error || '会话已结束') + exitStatus;
       }
-    } catch (e) { this.banner = (e as Error).message; }
+    } catch (e) { if (this.alive && this.active && epoch === this.epoch) { this.banner = (e as Error).message; } }
     finally { this.polling = false; }
   }
   private send(data: string): void {

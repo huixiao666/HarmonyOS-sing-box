@@ -5,6 +5,18 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { TailscaleClient, TailscaleRequest } from './TailscaleClient';
 
 export class TailscaleFiles {
+  private static newJobID(): string {
+    return util.generateRandomUUID(true);
+  }
+
+  private static cancelJob(client: TailscaleClient, tag: string, jobID: string): void {
+    if (!jobID) { return; }
+    const cancel: TailscaleRequest = new TailscaleRequest();
+    cancel.Tag = tag; cancel.JobID = jobID;
+    // A failure to cancel must not replace the original send/download error.
+    client.call('job-cancel', cancel).catch((_error: Object) => {});
+  }
+
   /**
    * 把对端给的文件名净化为可安全拼进路径的单段名字。
    *
@@ -14,21 +26,95 @@ export class TailscaleFiles {
    *   - 反斜杠在 Linux 上不是分隔符，但会进到文件名里，分享/保存时行为不一致。
    * Go 侧只在上传（file-create）时用 filepath.Base 校验过，下载方向没有。
    */
+  /** 文件名 UTF-8 字节数：Linux/鸿蒙单个文件名上限是 255 字节，不是 255 个字符 */
+  private static utf8Bytes(text: string): number {
+    let bytes: number = 0;
+    for (let i = 0; i < text.length; i++) {
+      const code: number = text.charCodeAt(i);
+      if (code < 0x80) {
+        bytes += 1;
+      } else if (code < 0x800) {
+        bytes += 2;
+      } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length &&
+        text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff) {
+        bytes += 4;
+        i++;
+      } else {
+        bytes += 3;
+      }
+    }
+    return bytes;
+  }
+
+  /** 稳定短哈希（36 进制 6 位）：截断/字符替换后区分不同原名，避免碰撞覆盖 */
+  private static shortHash(text: string): string {
+    let hash: number = 5381;
+    for (let i = 0; i < text.length; i++) {
+      hash = (hash * 131 + text.charCodeAt(i)) % 2147483647;
+    }
+    let out: string = hash.toString(36);
+    while (out.length < 6) {
+      out = '0' + out;
+    }
+    return out;
+  }
+
   static safeName(name: string): string {
-    let n: string = name === undefined || name === null ? '' : name;
+    const original: string = name === undefined || name === null ? '' : name;
+    let n: string = original;
     // 分隔符与反斜杠统一替换
     n = n.split('/').join('_').split('\\').join('_');
     // 控制字符（含 NUL）会让 openSync 直接失败或截断文件名
     n = n.replace(/[\u0000-\u001f\u007f]/g, '_');
+    const replaced: boolean = n !== original;
     // ".." / "." / 空：拼进路径会逃出目录
     if (n === '' || n === '.' || n === '..') {
       n = 'taildrop-' + Date.now().toString();
     }
-    // 过长名字在部分文件系统上会 ENAMETOOLONG
-    if (n.length > 200) {
+    // 旧实现按 UTF-16 长度 200 截断：100 个汉字只有 100 个字符，却是 300 字节，超过
+    // 文件系统 NAME_MAX(255) 直接 ENAMETOOLONG；且截断/替换后不同原名会得到同一个文件名。
+    // 现在按 UTF-8 字节截到 ≤200，截断或替换过的名字追加原名短哈希，扩展名尽量保留。
+    if (TailscaleFiles.utf8Bytes(n) > 200) {
+      const dot: number = n.lastIndexOf('.');
+      let ext: string = '';
+      if (dot > 0 && n.length - dot <= 16 && TailscaleFiles.utf8Bytes(n.substring(dot)) <= 16) {
+        ext = n.substring(dot);
+      }
+      const suffix: string = '~' + TailscaleFiles.shortHash(original);
+      const budget: number = 200 - TailscaleFiles.utf8Bytes(ext) - TailscaleFiles.utf8Bytes(suffix);
+      const body: string = n.substring(0, n.length - ext.length);
+      let kept: string = '';
+      let used: number = 0;
+      for (let i = 0; i < body.length; i++) {
+        const code: number = body.charCodeAt(i);
+        let width: number = 3;
+        let step: number = 1;
+        if (code < 0x80) {
+          width = 1;
+        } else if (code < 0x800) {
+          width = 2;
+        } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < body.length &&
+          body.charCodeAt(i + 1) >= 0xdc00 && body.charCodeAt(i + 1) <= 0xdfff) {
+          width = 4;
+          step = 2;
+        }
+        if (used + width > budget) {
+          break;
+        }
+        kept += body.substring(i, i + step);
+        used += width;
+        i += step - 1;
+      }
+      n = kept + suffix + ext;
+    } else if (replaced) {
+      // 替换过字符也加哈希：'a/b' 替换成 'a_b' 会与真的叫 'a_b' 的文件撞名
       const dot: number = n.lastIndexOf('.');
       const ext: string = dot > 0 && n.length - dot <= 16 ? n.substring(dot) : '';
-      n = n.substring(0, 200 - ext.length) + ext;
+      const body: string = n.substring(0, n.length - ext.length);
+      const suffixed: string = body + '~' + TailscaleFiles.shortHash(original) + ext;
+      if (TailscaleFiles.utf8Bytes(suffixed) <= 200) {
+        n = suffixed;
+      }
     }
     return n;
   }
@@ -37,7 +123,7 @@ export class TailscaleFiles {
     let jobID: string = '';
     try {
       const request: TailscaleRequest = new TailscaleRequest();
-      request.Tag = tag; request.StableID = peerID; request.GroupID = groupID;
+      request.Tag = tag; request.StableID = peerID; request.GroupID = groupID || TailscaleFiles.newJobID();
       request.Name = file.name || decodeURIComponent(uri.substring(uri.lastIndexOf('/') + 1));
       request.Size = fs.statSync(file.fd).size;
       const created = await client.call('file-create', request);
@@ -45,8 +131,9 @@ export class TailscaleFiles {
       let offset: number = 0;
       const codec: util.Base64Helper = new util.Base64Helper();
       while (offset < request.Size) {
-        const buffer: ArrayBuffer = new ArrayBuffer(Math.min(65536, request.Size - offset));
-        const count: number = fs.readSync(file.fd, buffer);
+        const chunkSize: number = Math.min(65536, request.Size - offset);
+        const buffer: ArrayBuffer = new ArrayBuffer(chunkSize);
+        const count: number = fs.readSync(file.fd, buffer, { offset: offset, length: chunkSize });
         if (count === 0) { throw new Error('文件在读取期间被截断'); }
         const chunk: TailscaleRequest = new TailscaleRequest();
         chunk.Tag = tag; chunk.JobID = jobID; chunk.Offset = offset;
@@ -58,10 +145,7 @@ export class TailscaleFiles {
       await client.call('file-commit', commit);
       return jobID;
     } catch (error) {
-      if (jobID) {
-        const cancel: TailscaleRequest = new TailscaleRequest(); cancel.Tag = tag; cancel.JobID = jobID;
-        try { await client.call('job-cancel', cancel); } catch (_) {}
-      }
+      TailscaleFiles.cancelJob(client, tag, jobID);
       throw new Error((error as Error).message);
     } finally { fs.closeSync(file); }
   }
@@ -71,6 +155,7 @@ export class TailscaleFiles {
     const opened = await client.call('file-open', request);
     const jobID: string = opened.Job!.ID;
     let target: fs.File | undefined = undefined;
+    let failed: boolean = false;
     try {
       target = fs.openSync(destination, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
       let offset: number = 0;
@@ -78,7 +163,11 @@ export class TailscaleFiles {
       // 对端声明的 Size 来自 Tailscale 内核，但它仍然决定了循环上界：
       // 若 Offset 因任何原因不再前进，while 会变成死循环并把界面卡住。
       // 这里显式要求每次前进，且累计写入不得超过声明大小。
-      if (total < 0) { throw new Error('对端声明了非法文件大小'); }
+      // 旧检查只判 total < 0：Size 缺失（undefined）或 NaN 时循环一次都不跑，
+      // 却把「新建的空文件」当成功返回 —— 必须有有限、非负的整数大小。
+      if (!Number.isFinite(total) || total < 0 || Math.floor(total) !== total) {
+        throw new Error('对端声明了非法文件大小');
+      }
       let written_total: number = 0;
       const codec: util.Base64Helper = new util.Base64Helper();
       while (offset < total) {
@@ -87,21 +176,37 @@ export class TailscaleFiles {
         const data: Uint8Array = codec.decodeSync(response.Data);
         if (data.length === 0) { throw new Error('文件读取提前结束'); }
         let written: number = 0;
-        while (written < data.length) {
-          const n: number = fs.writeSync(target.fd, data.buffer.slice(data.byteOffset + written, data.byteOffset + data.length));
+        let chunkOffset: number = 0;
+        while (chunkOffset < data.length) {
+          const chunk: ArrayBuffer = new ArrayBuffer(data.length - chunkOffset);
+          new Uint8Array(chunk).set(data.subarray(chunkOffset));
+          const n: number = fs.writeSync(target.fd, chunk);
           if (n === 0) { throw new Error('无法写入目标文件'); }
+          chunkOffset += n;
           written += n;
         }
         written_total += data.length;
         if (written_total > total) { throw new Error('收到超出声明大小的数据'); }
         const next: number = response.Offset;
-        if (!(next > offset)) { throw new Error('读取偏移未前进，已中止以免死循环'); }
+        if (next !== offset + data.length) { throw new Error('响应偏移与已收数据不符'); }
         offset = next;
       }
+    } catch (error) {
+      // 失败时不要留下半截文件：调用方看到的是「下载失败」，但磁盘上已有部分字节，
+      // 用户随后用同名的本地文件（或分享出去）会拿到损坏内容。
+      failed = true;
+      throw new Error((error as Error).message);
     } finally {
       if (target) { fs.closeSync(target); }
+      if (failed && target) {
+        try {
+          fs.unlinkSync(destination);
+        } catch (_e) {
+          // 目标可能是 picker 返回的 URI，删除失败时保持原样
+        }
+      }
       const close: TailscaleRequest = new TailscaleRequest(); close.Tag = tag; close.JobID = jobID;
-      try { await client.call('file-close', close); } catch (_) {}
+      client.call('file-close', close).catch((_error: Object) => {});
     }
   }
   static async save(context: common.UIAbilityContext, client: TailscaleClient, tag: string, name: string): Promise<void> {

@@ -50,18 +50,146 @@ export function copyTerminalPreferences(input: TerminalPreferences): TerminalPre
   result.remembered = input.remembered ?? result.remembered;
   return result;
 }
+/**
+ * 把 JSON.parse 出来的任意值按字段类型逐项清洗成 TerminalPreferences。
+ * 旧实现直接 as TerminalPreferences：手改坏的文件（fontSize 为字符串、fonts 不是数组、
+ * remembered 为空值）会原样流入设置页与终端渲染层，导致渲染异常。
+ */
+export function sanitizeTerminalPreferences(input: Object | null | undefined): TerminalPreferences {
+  const result: TerminalPreferences = new TerminalPreferences();
+  if (input === null || input === undefined || Array.isArray(input) || typeof input !== 'object') {
+    return result;
+  }
+  const obj: Record<string, Object> = input as Record<string, Object>;
+  const lightTheme: Object | undefined = obj['lightTheme'];
+  if (typeof lightTheme === 'string' && (lightTheme as string).length > 0) {
+    result.lightTheme = lightTheme as string;
+  }
+  const darkTheme: Object | undefined = obj['darkTheme'];
+  if (typeof darkTheme === 'string' && (darkTheme as string).length > 0) {
+    result.darkTheme = darkTheme as string;
+  }
+  const fontFamily: Object | undefined = obj['fontFamily'];
+  if (typeof fontFamily === 'string' && (fontFamily as string).length > 0) {
+    result.fontFamily = fontFamily as string;
+  }
+  const fontSize: Object | undefined = obj['fontSize'];
+  if (typeof fontSize === 'number') {
+    const n: number = fontSize as number;
+    if (Number.isFinite(n) && n >= 8 && n <= 48) {
+      result.fontSize = n;
+    }
+  }
+  const fontPath: Object | undefined = obj['fontPath'];
+  if (typeof fontPath === 'string') {
+    result.fontPath = fontPath as string;
+  }
+  const followTheme: Object | undefined = obj['followTheme'];
+  if (typeof followTheme === 'boolean') {
+    result.followTheme = followTheme as boolean;
+  }
+  const fonts: Object | undefined = obj['fonts'];
+  if (fonts !== undefined && fonts !== null && Array.isArray(fonts)) {
+    const entries: Object[] = fonts as Object[];
+    for (let i = 0; i < entries.length && result.fonts.length < 64; i++) {
+      if (typeof entries[i] === 'string' && (entries[i] as string).length > 0) {
+        result.fonts.push(entries[i] as string);
+      }
+    }
+  }
+  const lightCustom: Object | undefined = obj['lightCustom'];
+  if (typeof lightCustom === 'boolean') {
+    result.lightCustom = lightCustom as boolean;
+  }
+  const darkCustom: Object | undefined = obj['darkCustom'];
+  if (typeof darkCustom === 'boolean') {
+    result.darkCustom = darkCustom as boolean;
+  }
+  const lightConfig: Object | undefined = obj['lightConfig'];
+  if (typeof lightConfig === 'string') {
+    result.lightConfig = lightConfig as string;
+  }
+  const darkConfig: Object | undefined = obj['darkConfig'];
+  if (typeof darkConfig === 'string') {
+    result.darkConfig = darkConfig as string;
+  }
+  const remembered: Object | undefined = obj['remembered'];
+  if (remembered !== undefined && remembered !== null && Array.isArray(remembered)) {
+    const entries: Object[] = remembered as Object[];
+    for (let i = 0; i < entries.length && result.remembered.length < 50; i++) {
+      const candidate: Object = entries[i];
+      if (candidate === null || candidate === undefined || Array.isArray(candidate) || typeof candidate !== 'object') {
+        continue;
+      }
+      const item: Record<string, Object> = candidate as Record<string, Object>;
+      const id: Object | undefined = item['id'];
+      const username: Object | undefined = item['username'];
+      const terminalType: Object | undefined = item['terminalType'];
+      if (typeof id !== 'string' || (id as string).length === 0 || typeof username !== 'string' || typeof terminalType !== 'string') {
+        continue;
+      }
+      const quick: Object | undefined = item['quick'];
+      const entry: SSHRememberedOptions = {
+        id: id as string,
+        username: username as string,
+        terminalType: terminalType as string,
+        quick: typeof quick === 'boolean' ? quick as boolean : false
+      };
+      result.remembered.push(entry);
+    }
+  }
+  return result;
+}
+
 export function loadTerminalPreferences(directory: string): TerminalPreferences {
   const defaults: TerminalPreferences = new TerminalPreferences();
   try {
-    const data: TerminalPreferences = JSON.parse(fs.readTextSync(directory + '/tailscale-terminal.json')) as TerminalPreferences;
-    return copyTerminalPreferences(data);
+    const parsed: Object | null = JSON.parse(fs.readTextSync(directory + '/tailscale-terminal.json')) as Object | null;
+    return sanitizeTerminalPreferences(parsed);
   } catch (_) { return defaults; }
 }
+let terminalWriteSeq: number = 0;
 export function saveTerminalPreferences(directory: string, preferences: TerminalPreferences): void {
   const path: string = directory + '/tailscale-terminal.json';
-  const file: fs.File = fs.openSync(path + '.tmp', fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE);
-  try { fs.writeSync(file.fd, JSON.stringify(preferences)); } finally { fs.closeSync(file); }
-  fs.renameSync(path + '.tmp', path);
+  terminalWriteSeq++;
+  const tmp: string = path + '.tmp.' + Date.now().toString() + '.' + terminalWriteSeq.toString();
+  const file: fs.File = fs.openSync(tmp, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE);
+  let writeErr: Error | null = null;
+  try { fs.writeSync(file.fd, JSON.stringify(preferences)); } catch (e) { writeErr = e as Error; } finally { fs.closeSync(file); }
+  if (writeErr !== null) {
+    // 写失败（如磁盘满）：清掉半截临时文件，旧设置保持原样
+    try { fs.unlinkSync(tmp); } catch (e2) { /* 临时文件可能尚未创建 */ }
+    throw writeErr as Error;
+  }
+  // rename 覆盖在个别文件系统上会失败（与 VpnState.writeTextAtomic 同样处理）：
+  // 旧实现先 unlink 旧文件再 rename，第二次 rename 失败时旧设置已经被删掉；
+  // 现在先备份旧文件，失败时恢复，备份恢复不了也保留完整旧内容。
+  try {
+    fs.renameSync(tmp, path);
+    return;
+  } catch (e) {
+    // 走备份/恢复路径
+  }
+  const backup: string = path + '.bak.' + Date.now().toString() + '.' + terminalWriteSeq.toString();
+  let backedUp: boolean = false;
+  try {
+    fs.renameSync(path, backup);
+    backedUp = true;
+  } catch (e) {
+    // 目标不存在
+  }
+  try {
+    fs.renameSync(tmp, path);
+  } catch (e) {
+    if (backedUp) {
+      try { fs.renameSync(backup, path); } catch (e2) { /* 旧内容仍完整保存在 backup */ }
+    }
+    try { fs.unlinkSync(tmp); } catch (e3) { /* 临时文件可能已被移动 */ }
+    throw e as Error;
+  }
+  if (backedUp) {
+    try { fs.unlinkSync(backup); } catch (e) { /* 新文件已就位，备份清理失败不影响结果 */ }
+  }
 }
 export function terminalRenderOptions(preferences: TerminalPreferences, dark: boolean): TerminalRenderOptions {
   const selected: string = dark ? preferences.darkTheme : preferences.lightTheme;

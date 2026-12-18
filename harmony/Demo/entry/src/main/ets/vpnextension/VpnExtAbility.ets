@@ -8,9 +8,10 @@ import { http } from '@kit.NetworkKit';
 import nativeProbe from 'libentry.so';
 import officialProbe from 'libkernel_official.so';
 import { prepareKernelConfig, trimKernelLogs, withKernelLog, VPN_ACTIVE_NAME, getActiveKernel, kernelDir, KERNEL_OFFICIAL, KernelApi, fixLegacyPaths, trimRuntimeLog, trimCacheFile, trimLogsByTable, vpnClashApiBase, clashAuthHeader } from '../common/KernelConfig';
-import { writeVpnState, writeTextAtomic, isUiBackground,
+import { writeVpnState, writeTextAtomic, isUiBackground, cleanupStaleTempFiles,
   VPN_PHASE_STARTING, VPN_PHASE_RUNNING, VPN_PHASE_FAILED, VPN_PHASE_STOPPED } from '../common/VpnState';
 import { consumeRestartBudget, resetRestartBudget, selfHealLog } from '../common/Resilience';
+import { finiteDelay } from '../common/AsyncControl';
 
 const LOG_NAME: string = 'vpn-test.log';
 const LOG_MAX_BYTES: number = 512 * 1024;
@@ -100,6 +101,13 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private healLevel: number = 0;
   /** 自愈代数：每次升级 +1，用来让旧的兜底定时器失效，避免迟到的回调再触发一次自愈 */
   private healSeq: number = 0;
+  /**
+   * 自愈「本轮 30 秒仍未 running」兜底定时器句柄。
+   * 单独记一份是为了在自愈成功/失败时立刻清掉：旧实现只把它塞进 retryTimers 数组，
+   * 只有 onDestroy 才统一清，正常跑起来后这个 30 秒定时器仍然挂在队列里，
+   * 每自愈一次就多留一个。
+   */
+  private healGuardTimer: number = -1;
   /** 连接代号：每次 openConnection 递增，用来让旧轮次的异步回调失效 */
   private connGen: number = 0;
 
@@ -132,6 +140,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       const ctx: VpnExtensionContext = this.context;
       this.filesPath = ctx.filesDir;
       this.dirPath = kernelDir(ctx.filesDir, getActiveKernel(ctx.filesDir));
+      // 扩展进程也会因异常退出留下原子写临时/备份文件；启动时顺手回收根目录、providers 与当前内核目录
+      cleanupStaleTempFiles(ctx.filesDir);
+      cleanupStaleTempFiles(this.dirPath);
       this.clashApiBase = vpnClashApiBase(this.dirPath);
       this.api = this.isOfficial() ? (officialProbe as KernelApi) : (nativeProbe as KernelApi);
       this.log('VpnExtAbility onCreate');
@@ -499,6 +510,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       clearTimeout(this.startGuardTimer);
       this.startGuardTimer = -1;
     }
+    // 自愈成功了：本轮 30 秒兜底定时器立刻作废，否则它会在 30 秒后白醒一次
+    this.clearHealGuard();
     // 新会话第一轮必须重写状态文件（旧值可能是上个会话留下的）
     this.lastTrafficText = '';
     this.lastProxiesText = '';
@@ -759,7 +772,15 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       // 失败时 openConnection 自己的重试会再试，最终走到 fail() → 由 fail() 决定升级还是上报。
       this.openConnection(0);
       // 兜底：这一轮 30 秒仍未 running（例如 create 的 promise 一直不回）也要有结论
-      this.addRetryTimer(setTimeout(() => {
+      // 注意：这个定时器句柄要单独记住并在自愈成功/失败时清掉。
+      // 旧实现只 addRetryTimer 不清理，每轮自愈都会留一个 30 秒的 setTimeout 在队列里，
+      // 一直自愈就一路堆积（每个都会在 30 秒后醒来读一遍状态）。
+      if (this.healGuardTimer >= 0) {
+        clearTimeout(this.healGuardTimer);
+        this.healGuardTimer = -1;
+      }
+      this.healGuardTimer = setTimeout(() => {
+        this.healGuardTimer = -1;
         if (this.destroying || seq !== this.healSeq || !this.selfHealing ||
           this.phase === VPN_PHASE_RUNNING) {
           return;
@@ -772,7 +793,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
           this.healSeq++;
           this.fail('自愈失败：重建 VPN 会话后内核仍未运行');
         }
-      }, 30000));
+      }, 30000);
     }, delay));
   }
 
@@ -784,6 +805,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     if (this.destroying || this.healLevel >= 2) {
       return;
     }
+    // 本轮兜底已触发：先作废旧句柄，healRebuild 会给第 2 轮重新装一个
+    this.clearHealGuard();
     this.healLevel = 2;
     this.healSeq++;
     const seq: number = this.healSeq;
@@ -1160,7 +1183,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
           try {
             if (resp.responseCode === 200) {
               const o: Record<string, Object> = JSON.parse(resp.result.toString()) as Record<string, Object>;
-              d = Number((o['delay'] ?? 0).toString());
+              // 旧写法 Number(...) 不设防：非数字/负数/Infinity 会变成 NaN 写进 delay-res.json
+              // （'"delay":' + NaN → 非法 JSON），界面解析整份结果失败 → 整批测速丢失
+              d = finiteDelay(o['delay']);
             }
           } catch (e) {
             d = 0;
@@ -1402,7 +1427,20 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.retryTimers.push(id);
   }
 
+  /** 清掉自愈兜底定时器（自愈成功、失败升级、销毁时都要调，避免残留一个 30 秒空转） */
+  private clearHealGuard(): void {
+    if (this.healGuardTimer >= 0) {
+      try {
+        clearTimeout(this.healGuardTimer);
+      } catch (e) {
+        // 忽略
+      }
+      this.healGuardTimer = -1;
+    }
+  }
+
   private clearTimers(): void {
+    this.clearHealGuard();
     for (let i = 0; i < this.timers.length; i++) {
       try {
         clearInterval(this.timers[i]);
@@ -1435,9 +1473,18 @@ export default class VpnExtAbility extends VpnExtensionAbility {
 
   private sleep(ms: number): Promise<void> {
     return new Promise<void>((resolve: () => void) => {
-      setTimeout(() => {
+      // 必须登记句柄：onDestroy 里 clearTimers 会把它清掉。
+      // 旧实现是裸 setTimeout，扩展被销毁后这个定时器仍然会到期并把 promise resolve，
+      // 于是「等 500ms 再继续」的异步流程会在已销毁的 ability 上继续往下跑
+      // （只靠调用处的 destroying 守卫兜，守卫漏一处就是崩溃/幽灵重连）。
+      const id: number = setTimeout(() => {
+        const at: number = this.retryTimers.indexOf(id);
+        if (at >= 0) {
+          this.retryTimers.splice(at, 1);
+        }
         resolve();
       }, ms);
+      this.addRetryTimer(id);
     });
   }
 

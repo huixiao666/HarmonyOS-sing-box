@@ -41,25 +41,72 @@ function exists(path: string): boolean {
   }
 }
 
+let atomicWriteSeq: number = 0;
+
 /** 先写临时文件再 rename，避免界面读到写了一半的 JSON */
 export function writeTextAtomic(path: string, text: string): void {
-  const tmp: string = path + '.tmp';
+  atomicWriteSeq++;
+  // 唯一临时名：避免同一路径的先后写入共用同一个 .tmp 互相截断
+  const tmp: string = path + '.tmp.' + Date.now().toString() + '.' + atomicWriteSeq.toString();
   const file = fs.openSync(tmp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+  let writeErr: Error | null = null;
   try {
     fs.writeSync(file.fd, text);
+  } catch (e) {
+    writeErr = e as Error;
   } finally {
     fs.closeSync(file);
+  }
+  if (writeErr !== null) {
+    // 写失败：清掉半截临时文件，目标文件保持原样
+    try {
+      fs.unlinkSync(tmp);
+    } catch (e2) {
+      // 临时文件可能尚未创建成功
+    }
+    throw writeErr as Error;
+  }
+  try {
+    fs.renameSync(tmp, path);
+    return;
+  } catch (e) {
+    // 个别文件系统不允许 rename 覆盖：退回「先备份旧文件，新文件再就位」。
+    // 旧实现先 unlink 旧文件再 rename，第二次 rename 失败时旧内容永久丢失
+    // （ui-settings / 配置 / delay-res 等全部走这里）；现在任一步失败都会把备份恢复回原路径，
+    // 恢复也失败时旧内容仍完整保存在 backup，不在异常路径上删除它。
+  }
+  const backup: string = path + '.bak.' + Date.now().toString() + '.' + atomicWriteSeq.toString();
+  let backedUp: boolean = false;
+  try {
+    fs.renameSync(path, backup);
+    backedUp = true;
+  } catch (e) {
+    // 目标不存在：没有旧文件需要备份
   }
   try {
     fs.renameSync(tmp, path);
   } catch (e) {
-    // 个别文件系统不允许 rename 覆盖，退回「删除后重命名」
-    try {
-      fs.unlinkSync(path);
-    } catch (e2) {
-      // 目标不存在
+    if (backedUp) {
+      try {
+        fs.renameSync(backup, path);
+      } catch (e2) {
+        // 恢复失败：旧内容仍完整保存在 backup
+      }
     }
-    fs.renameSync(tmp, path);
+    try {
+      fs.unlinkSync(tmp);
+    } catch (e3) {
+      // 临时文件可能已被移动
+    }
+    const err: Error = e as Error;
+    throw err;
+  }
+  if (backedUp) {
+    try {
+      fs.unlinkSync(backup);
+    } catch (e) {
+      // 新文件已就位，备份清理失败不影响结果
+    }
   }
 }
 
@@ -124,7 +171,25 @@ export function writeVpnDesired(filesDir: string, on: boolean): void {
 export function isVpnDesired(filesDir: string): boolean {
   try {
     const raw: string = fs.readTextSync(filesDir + '/' + VPN_DESIRED_FILE);
-    return raw.indexOf('true') >= 0;
+    if (raw.length === 0) {
+      return false;
+    }
+    // 旧实现是 raw.indexOf('true') >= 0：文件里任何一个 true 都算「用户想要 VPN」。
+    // 将来若在 JSON 里加别的布尔字段（例如 "auto":true 表示上次是自动恢复的），
+    // 用户明明点了停止（"on":false，"auto":true），这里仍会返回 true →
+    // restoreVpnState 会把 VPN 又拉起来。改成严格解析 on 字段。
+    try {
+      const obj: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+      const on: Object | undefined = obj['on'];
+      if (on === undefined || on === null) {
+        return false;
+      }
+      // 兼容写成字符串 "true" 的历史格式
+      return on.toString() === 'true';
+    } catch (e) {
+      // 半截文件/非 JSON：按「没有期望」处理，宁可让用户手动开，也不要误连
+      return false;
+    }
   } catch (e) {
     return false;
   }
@@ -169,4 +234,53 @@ export function isUiBackground(filesDir: string): boolean {
   // 旧实现带了 2 小时 TTL：界面进程被杀、没人续写后 TTL 到期自动失效 → 后台降频整个没了。
   // 用户重新打开 App 时 onForeground 会清标记，不需要 TTL 兜底。
   return exists(filesDir + '/' + UI_BG_FILE);
+}
+
+/** 原子写中断遗留的临时/备份文件名：<原名>.tmp.<ts>[.<seq>] 或 <原名>.bak.<ts>[.<seq>] */
+const STALE_TEMP_PATTERN: RegExp = /\.(?:tmp|bak)\.([0-9]+)(?:\.[0-9]+)?$/;
+
+/**
+ * 回收超过 maxAgeMs 的原子写遗留临时/备份文件。
+ * 只删除文件名带数值时间戳且确已过期的 .tmp./.bak. 后缀文件：
+ * 正常配置、用户文件、名字里带字母或时间戳很新的文件一律不动；任何单文件失败都被忽略。
+ */
+function cleanupStaleTempFilesIn(directory: string, maxAgeMs: number, now: number): number {
+  let removed: number = 0;
+  let names: string[] = [];
+  try {
+    names = fs.listFileSync(directory);
+  } catch (e) {
+    return 0;
+  }
+  for (let i = 0; i < names.length; i++) {
+    const name: string = names[i];
+    const m: RegExpExecArray | null = STALE_TEMP_PATTERN.exec(name);
+    if (m === null) {
+      continue;
+    }
+    const ts: number = Number(m[1]);
+    if (!Number.isFinite(ts) || ts <= 0 || now - ts <= maxAgeMs) {
+      continue;
+    }
+    try {
+      fs.unlinkSync(directory + '/' + name);
+      removed++;
+    } catch (e) {
+      // 单个临时文件清理失败不影响其他文件
+    }
+  }
+  return removed;
+}
+
+/**
+ * 回收 filesDir 根目录及其 providers 子目录里过期的原子写遗留临时/备份文件。
+ * 先扫根目录再扫 providers（目录不存在时内部直接返回 0），返回两处合计删除数量。
+ */
+export function cleanupStaleTempFiles(directory: string, maxAgeMs: number = 86400000, now: number = Date.now()): number {
+  if (directory.length === 0) {
+    return 0;
+  }
+  let removed: number = cleanupStaleTempFilesIn(directory, maxAgeMs, now);
+  removed += cleanupStaleTempFilesIn(directory + '/providers', maxAgeMs, now);
+  return removed;
 }

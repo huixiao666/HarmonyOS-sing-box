@@ -17,6 +17,38 @@
  * 注意 4：1.0.25 起 WarpProbeRequest（端点探测入参）与 KernelApi.sbWarpProbe
  *         因零调用已删除；warpProbe* 状态字段此前已不存在，无连带清理项。
  */
+import { ensureClashSecret } from './KernelConfig';
+import { isValidConfigFileName } from './ConfigFiles';
+
+/** 严格解析端口：整段必须是纯数字且落在 1..65535，否则返回 0（交给调用方回退默认端口） */
+function strictPort(raw: string): number {
+  if (!/^[0-9]{1,5}$/.test(raw)) {
+    return 0;
+  }
+  const p: number = Number(raw);
+  return Number.isInteger(p) && p >= 1 && p <= 65535 ? p : 0;
+}
+
+/** JSON 字符串字面量转义：动态字段（密钥/SNI/主机名/目录）直接拼接会产出非法 JSON 甚至注入字段 */
+function jsonString(value: string): string {
+  let out: string = '';
+  for (let i = 0; i < value.length; i++) {
+    const ch: string = value.charAt(i);
+    const code: number = value.charCodeAt(i);
+    if (ch === '"') {
+      out += '\\"';
+    } else if (ch === '\\') {
+      out += '\\\\';
+    } else if (code < 0x20) {
+      // 控制字符（含换行/制表/NUL）一律走 \u00XX
+      const hex: string = code.toString(16);
+      out += '\\u' + '0000'.substring(hex.length) + hex;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
 
 /** 一个可用端点 */
 export interface WarpEndpoint {
@@ -76,8 +108,9 @@ export function splitEndpoint(endpoint: string, defaultPort: number = 2408): War
       const host: string = text.substring(1, close);
       const tail: string = text.substring(close + 1);
       if (tail.startsWith(':')) {
-        const p: number = Number.parseInt(tail.substring(1), 10);
-        if (!Number.isNaN(p) && p > 0) {
+        // 旧实现用 parseInt：端口 99999 / 70000 原样进配置（sing-box 直接报错），"443abc" 也被当成 443
+        const p: number = strictPort(tail.substring(1));
+        if (p > 0) {
           return { host: host, port: p };
         }
       }
@@ -98,23 +131,128 @@ export function splitEndpoint(endpoint: string, defaultPort: number = 2408): War
   if (idx <= 0) {
     return { host: text, port: defaultPort };
   }
-  const port: number = Number.parseInt(text.substring(idx + 1), 10);
-  if (Number.isNaN(port) || port <= 0) {
+  const port: number = strictPort(text.substring(idx + 1));
+  if (port === 0) {
     return { host: text, port: defaultPort };
   }
   return { host: text.substring(0, idx), port: port };
 }
 
-/** 172.16.0.2 → 172.16.0.2/32；已经带前缀的原样返回 */
+/**
+ * 校验并规范 WARP 配置文件名（用户对话框里的「配置名称」）。
+ * 返回 '' 表示名字不可用：调用方必须拒绝并提示，不能写盘。
+ *
+ * 旧实现只把非法字符替换成下划线就拼出了文件名：填 subscriptions / vpn-active / kernel / clash-secret
+ * 等保留名时会直接覆盖订阅账本、激活配置、内核指针或 Clash 密钥文件。
+ */
+export function resolveWarpConfigName(raw: string, fallback: string): string {
+  let base: string = raw.trim();
+  if (base.length === 0) {
+    base = fallback.trim();
+  }
+  base = base.replace(/[\\/:*?"<>|]/g, '_');
+  const name: string = base.endsWith('.json') ? base : base + '.json';
+  if (!isValidConfigFileName(name)) {
+    return '';
+  }
+  return name;
+}
+
+/** 严格 IPv4：四段十进制、每段 0..255，拒绝前导零（避免被内核当作八进制） */
+function isValidIpv4(addr: string): boolean {
+  if (!/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(addr)) {
+    return false;
+  }
+  const parts: string[] = addr.split('.');
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i].length > 1 && parts[i].startsWith('0')) {
+      return false;
+    }
+    const n: number = Number(parts[i]);
+    if (!Number.isInteger(n) || n < 0 || n > 255) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** 统计 IPv6 一段（不含压缩符 ::）展开后的 16bit 组数；非法返回 -1。末组允许内嵌 IPv4（占 2 组） */
+function ipv6PartGroups(part: string): number {
+  if (part.length === 0) {
+    return 0;
+  }
+  const tokens: string[] = part.split(':');
+  let groups: number = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const token: string = tokens[i];
+    if (token.indexOf('.') >= 0) {
+      // 点分十进制只能出现在最后一组
+      if (i !== tokens.length - 1 || !isValidIpv4(token)) {
+        return -1;
+      }
+      groups += 2;
+    } else if (/^[0-9a-fA-F]{1,4}$/.test(token)) {
+      groups += 1;
+    } else {
+      return -1;
+    }
+  }
+  return groups;
+}
+
+/** 严格 IPv6：最多一个 ::，总组数不足 8 时必须用 :: 压缩，拒绝 zone id 与其他字符 */
+function isValidIpv6(addr: string): boolean {
+  if (addr.length === 0 || addr.length > 45 || addr.indexOf('%') >= 0) {
+    return false;
+  }
+  if (addr.indexOf(':::') >= 0) {
+    return false;
+  }
+  const first: number = addr.indexOf('::');
+  if (first >= 0 && addr.indexOf('::', first + 2) >= 0) {
+    return false;
+  }
+  if (first >= 0) {
+    const left: string = addr.substring(0, first);
+    const right: string = addr.substring(first + 2);
+    const leftGroups: number = ipv6PartGroups(left);
+    const rightGroups: number = ipv6PartGroups(right);
+    return leftGroups >= 0 && rightGroups >= 0 && leftGroups + rightGroups < 8;
+  }
+  return ipv6PartGroups(addr) === 8;
+}
+
+/**
+ * 172.16.0.2 → 172.16.0.2/32；已经带前缀的校验后原样返回。
+ * 旧实现不校验内容：任意字符串都会进配置，直到内核启动才报错。
+ * 地址非法或前缀越界时抛出可读异常，由调用方直接拒写。
+ */
 function withPrefix(address: string, bits: string): string {
   const addr: string = address.trim();
   if (addr.length === 0) {
     return '';
   }
-  if (addr.indexOf('/') >= 0) {
-    return addr;
+  const maxBits: number = bits === '32' ? 32 : 128;
+  const family: string = bits === '32' ? 'IPv4' : 'IPv6';
+  let host: string = addr;
+  let prefix: number = maxBits;
+  const slash: number = addr.indexOf('/');
+  if (slash >= 0) {
+    host = addr.substring(0, slash);
+    const rawPrefix: string = addr.substring(slash + 1);
+    if (!/^(0|[1-9][0-9]?)$/.test(rawPrefix)) {
+      throw new Error('MASQUE ' + family + ' 前缀非法: ' + addr);
+    }
+    prefix = Number(rawPrefix);
+    if (prefix < 0 || prefix > maxBits) {
+      throw new Error('MASQUE ' + family + ' 前缀越界: ' + addr);
+    }
   }
-  return addr + '/' + bits;
+  const valid: boolean = bits === '32' ? isValidIpv4(host) : isValidIpv6(host);
+  if (!valid) {
+    throw new Error('MASQUE ' + family + ' 地址非法: ' + addr);
+  }
+  return host + '/' + prefix.toString();
 }
 
 /**
@@ -126,6 +264,9 @@ function withPrefix(address: string, bits: string): string {
  * 注意：MASQUE 的端点由 Cloudflare 固定分配（162.159.198.2:443），不需要也不支持"找最快端点"。
  */
 export function buildWarpMasqueConfig(poll: WarpPoll, filesDir: string): string {
+  if (filesDir.indexOf('"') >= 0 || filesDir.indexOf('\n') >= 0 || filesDir.indexOf('\r') >= 0) {
+    throw new Error('MASQUE 存储目录包含不支持的字符');
+  }
   const privateKey: string = poll.private_key !== undefined ? poll.private_key : '';
   const peerKey: string = poll.peer_public_key !== undefined ? poll.peer_public_key : '';
   const endpoint: string = poll.endpoint !== undefined && poll.endpoint !== '' ? poll.endpoint : '162.159.198.2:443';
@@ -143,10 +284,10 @@ export function buildWarpMasqueConfig(poll: WarpPoll, filesDir: string): string 
   const masqueV4: string = withPrefix(poll.ipv4 !== undefined ? poll.ipv4 : '', '32');
   const masqueV6: string = withPrefix(poll.ipv6 !== undefined ? poll.ipv6 : '', '128');
   if (masqueV4.length > 0) {
-    addresses.push('"' + masqueV4 + '"');
+    addresses.push('"' + jsonString(masqueV4) + '"');
   }
   if (masqueV6.length > 0) {
-    addresses.push('"' + masqueV6 + '"');
+    addresses.push('"' + jsonString(masqueV6) + '"');
   }
   if (addresses.length === 0) {
     // 没有本地地址时 sing-box 会在启动阶段报配置错误，这里提前给出可读原因
@@ -169,20 +310,20 @@ export function buildWarpMasqueConfig(poll: WarpPoll, filesDir: string): string 
   text += '      "tag": "' + WARP_TAG + '",\n';
   text += '      "mtu": ' + mtu + ',\n';
   text += '      "address": [' + addresses.join(', ') + '],\n';
-  text += '      "private_key": "' + privateKey + '",\n';
-  text += '      "peer_public_key": "' + peerKey + '",\n';
+  text += '      "private_key": "' + jsonString(privateKey) + '",\n';
+  text += '      "peer_public_key": "' + jsonString(peerKey) + '",\n';
   text += '      "http_version": 3,\n';
   text += '      "disable_version_fallback": true,\n';
   // 移动网上的 PMTUD 经常卡住，显式关掉并固定初始包大小
   text += '      "disable_path_mtu_discovery": true,\n';
   text += '      "initial_packet_size": 1200,\n';
-  text += '      "server": "' + parts.host + '",\n';
+  text += '      "server": "' + jsonString(parts.host) + '",\n';
   text += '      "server_port": ' + parts.port + ',\n';
   // 备用端点：当前端点连不上时自动轮换（sing-box 端已支持 fallback_servers）；
   // 主端点就是 .2 时不能再把 .2 填成备用，否则等于没有备用
   const fallbackHost: string = parts.host === '162.159.198.2' ? '162.159.198.1' : '162.159.198.2';
-  text += '      "fallback_servers": ["' + fallbackHost + ':443"],\n';
-  text += '      "tls": { "enabled": true, "server_name": "' + sni + '" }\n';
+  text += '      "fallback_servers": ["' + jsonString(fallbackHost + ':443') + '"],\n';
+  text += '      "tls": { "enabled": true, "server_name": "' + jsonString(sni) + '" }\n';
   text += '    }\n';
   text += '  ],\n';
   text += '  "route": {\n';
@@ -192,8 +333,11 @@ export function buildWarpMasqueConfig(poll: WarpPoll, filesDir: string): string 
   text += '    "default_domain_resolver": "warp-dns"\n';
   text += '  },\n';
   text += '  "experimental": {\n';
-  text += '    "cache_file": { "enabled": true, "path": "' + filesDir + '/cache.db", "store_dns": true },\n';
-  text += '    "clash_api": { "external_controller": "127.0.0.1:9090", "access_control_allow_origin": [] }\n';
+  text += '    "cache_file": { "enabled": true, "path": "' + jsonString(filesDir) + '/cache.db", "store_dns": true },\n';
+  // WARP 与普通配置共用控制端点和鉴权文件。不能依赖旧 secret 或裸 loopback。
+  const controller: string = '127.0.0.1:9090';
+  text += '    "clash_api": { "external_controller": "' + controller +
+    '", "secret": "' + jsonString(ensureClashSecret(filesDir)) + '", "access_control_allow_origin": [] }\n';
   text += '  }\n';
   text += '}\n';
   return text;

@@ -1,6 +1,7 @@
 import { ShareExtensionAbility, Want, UIExtensionContentSession } from '@kit.AbilityKit';
 import { systemShare } from '@kit.ShareKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
 import { getActiveKernel, kernelDir } from '../common/KernelConfig';
 
 /** 单条文本分享的落盘上限：分享面板可以塞进任意大的文本，不设上限会把 cacheDir 撑爆 */
@@ -44,14 +45,19 @@ export default class TaildropShareAbility extends ShareExtensionAbility {
         if (record.uri) { uris.push(record.uri); }
         else if (record.content) {
           // 大小上限：超出就跳过并提示，而不是把整段文本写进磁盘
-          if (record.content.length > MAX_SHARED_TEXT_BYTES) {
+          // 注意：String.length 是 UTF-16 码元数，不是落盘字节数。
+          // 中文/emoji 在 UTF-8 里占 3~4 字节，用 length 判断会让上限实际放宽到 ~24 MB。
+          // 这里按 UTF-8 实际编码长度判断。
+          const content: string = record.content;
+          const encoded: number = new util.TextEncoder().encodeInto(content).byteLength;
+          if (encoded > MAX_SHARED_TEXT_BYTES) {
             error = '分享的文本超过 8 MB，已跳过';
             continue;
           }
           const path: string = this.context.cacheDir + '/' + SHARED_TMP_PREFIX +
             Date.now().toString() + '-' + i.toString() + '.txt';
           const file: fs.File = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-          try { fs.writeSync(file.fd, record.content); } finally { fs.closeSync(file); }
+          try { fs.writeSync(file.fd, content); } finally { fs.closeSync(file); }
           uris.push(path);
         }
       }

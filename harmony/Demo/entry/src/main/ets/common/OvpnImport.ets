@@ -28,6 +28,13 @@ export interface OvpnConvertResult {
   warnings: string[];
 }
 
+function jsonObject(value: Object | undefined): Record<string, Object> | undefined {
+  if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  return value as Record<string, Object>;
+}
+
 function looksHtml(text: string): boolean {
   const head: string = text.trimStart().substring(0, 200).toLowerCase();
   return head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('<head') ||
@@ -380,35 +387,36 @@ export function convertOvpnToSingBoxConfig(ovpnText: string, username: string, p
   } catch (e) {
     throw new Error('配置模板不是合法 JSON：' + (e as Error).message);
   }
-  if (parsedTemplate === null || parsedTemplate === undefined || Array.isArray(parsedTemplate)) {
+  const cfg: Record<string, Object> | undefined = jsonObject(parsedTemplate);
+  if (cfg === undefined) {
     throw new Error('配置模板顶层必须是 JSON 对象');
   }
-  const cfg: Record<string, Object> = parsedTemplate as Record<string, Object>;
   cfg['endpoints'] = [ep];
   const rawOutbounds: Object | undefined = cfg['outbounds'];
   const oldOutbounds: Object[] =
     (rawOutbounds !== undefined && rawOutbounds !== null && Array.isArray(rawOutbounds))
       ? rawOutbounds as Object[] : [];
   let wired: boolean = false;
+  const cleanOutbounds: Record<string, Object>[] = [];
   for (let i = 0; i < oldOutbounds.length; i++) {
-    const item: Object = oldOutbounds[i];
-    // outbounds 里混进 null/标量时 `as` 不会报错，但取 ['type'] 会抛
-    if (item === null || item === undefined || Array.isArray(item)) {
+    // 非对象条目既不能参与接线，也不能原样写回生成配置（sing-box 会拒绝整份配置）
+    const o: Record<string, Object> | undefined = jsonObject(oldOutbounds[i]);
+    if (o === undefined) {
       continue;
     }
-    const o: Record<string, Object> = item as Record<string, Object>;
     if (o['type'] === 'selector' && o['tag'] === '📦 sing-box') {
       o['outbounds'] = ['ovpn'];
       o['default'] = 'ovpn';
       wired = true;
     }
+    cleanOutbounds.push(o);
   }
   if (!wired) {
     // 静默生成「没有出口」的配置只会让用户在启动时才看到一句内核报错
     throw new Error('默认模板里没有「📦 sing-box」选择器，无法把 OpenVPN 接进出口');
   }
-  cfg['outbounds'] = oldOutbounds;
-  const oldLog: Record<string, Object> = (cfg['log'] as Record<string, Object>) ?? {};
+  cfg['outbounds'] = cleanOutbounds as Object[];
+  const oldLog: Record<string, Object> = jsonObject(cfg['log']) ?? {};
   oldLog['level'] = 'info';
   cfg['log'] = oldLog;
   const summary: OvpnSummary = {

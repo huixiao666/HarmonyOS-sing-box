@@ -19,7 +19,7 @@
 
 | 安装包 | 内核 | 订阅 |
 | --- | --- | --- |
-| `HarmonyOS-sing-box-1.1.3-unsigned.hap`（未签名，需重签后安装；1.1.2 的旧包仍保留在旧 Release） | 官方 `1.15.0-beta.1` + [reF1nd](https://github.com/reF1nd/sing-box) `1.15.0-beta.1-reF1nd` 双内核 | ✅（reF1nd 模式支持 providers） |
+| `HarmonyOS-sing-box-1.1.3-unsigned.hap`（未签名，需重签后安装；2026-12-21 内核更新版，152,354,045 B；1.1.2 的旧包仍保留在旧 Release） | 官方 `1.15.0-beta.4` + [reF1nd](https://github.com/reF1nd/sing-box) `1.15.0-beta.2-reF1nd` 双内核 | ✅（reF1nd 模式支持 providers） |
 
 最新版本：<https://github.com/huixiao666/HarmonyOS-sing-box/releases/latest>
 
@@ -52,7 +52,7 @@
 - 原配置的 DNS、分流规则、规则集原样保留——规则只引用组名，换订阅不用改规则。
 
 > `providers` 是 [reF1nd/sing-box](https://github.com/reF1nd/sing-box) 分支独有的能力（上游 SagerNet 版没有），
-> 本项目内核因此使用该分支：`1.15.0-beta.1-reF1nd`，细节见 `docs/KERNEL.md`。
+> 本项目内核因此使用该分支：`1.15.0-beta.2-reF1nd`（2026-12-21 起；此前为 `1.15.0-beta.1-reF1nd`），官方内核同步升级到 `1.15.0-beta.4`，细节见 `docs/KERNEL.md`。
 
 订阅下载单独指定了 DNS（UDP 223.5.5.5 + `ipv4_only`）：系统解析器在纯 IPv4 网络上可能只回
 AAAA，直连 dial 会失败并让内核启动直接 FATAL；provider 的健康检查默认关掉，延迟测试交给
@@ -81,7 +81,7 @@ urltest，冷启动约 2s（开启健康检查时实测要 40s+）。
 - **远程控制**：只保存服务器地址，未接远程协议；
 - **通知**：两个开关只保存偏好，未接系统通知；
 - **特权增强**：没有 ROOT / LSPosed，隐藏设置、接口重命名仅展示；
-- 内核为 sing-box `1.15.0-beta.1-reF1nd`（预发布版），配置字段随上游变化，升级见 `docs/KERNEL.md`；
+- 内核为 sing-box `1.15.0-beta.2-reF1nd`（预发布版；官方内核 `1.15.0-beta.4`），配置字段随上游变化，升级见 `docs/KERNEL.md`；
 - 订阅只在 **reF1nd 内核**下有效（上游没有 `providers`），换成官方内核后配置里要删掉 `providers`。
 
 ## 目录
@@ -110,15 +110,15 @@ docs/                  构建、签名、内核说明
 
    | 预编译内核 | 说明 |
    | --- | --- |
-   | `sing-box-1.1.0-core-libs.zip` → `libsbbridge.a` | reF1nd `1.15.0-beta.1-reF1nd` 内核（带订阅 providers），构建为 `libentry.so` |
-   | 同上 → `libsbbridge_official.a` | 官方 `1.15.0-beta.1` 内核，构建为 `libkernel_official.so` |
+   | `sing-box-1.1.3-core-libs.zip` → `libsbbridge.a` | reF1nd `1.15.0-beta.2-reF1nd` 内核（带订阅 providers），构建为 `libentry.so` |
+   | 同上 → `libsbbridge_official.a` | 官方 `1.15.0-beta.4` 内核，构建为 `libkernel_official.so` |
 
    把下载的 `.a` 放到 `harmony/Demo/entry/libs/arm64-v8a/` 即可直接构建 HAP。
 
-   想自己编（需要 Go 1.26 + OpenHarmony NDK）：
+   想自己编（需要 Go 1.26.11 + OpenHarmony NDK）：
 
    ```powershell
-   powershell -File tools/update-core.ps1 -Version 1.15.0-beta.1-reF1nd -Repo reF1nd/sing-box -SkipHap
+   powershell -File tools/update-core.ps1 -Version 1.15.0-beta.2-reF1nd -Repo reF1nd/sing-box -SkipHap
    ```
 
 2. 用 DevEco Studio 打开 `harmony/Demo`，配置签名（见下）；
@@ -150,8 +150,8 @@ Release 里的 `singbox-1.0.0-release.hap` 是**发布证书**签名，profile �
 
 ## 内核与补丁
 
-内核 `1.15.0-beta.1-reF1nd`（[reF1nd/sing-box](https://github.com/reF1nd/sing-box)，
-在上游 `1.15.0-beta.1` 基础上加了订阅源 `providers` 等能力），并打了几个 HarmonyOS 必需的补丁：
+内核 `1.15.0-beta.2-reF1nd`（[reF1nd/sing-box](https://github.com/reF1nd/sing-box)，带订阅源 `providers` 等能力；
+官方内核同步使用 `1.15.0-beta.4`），并打了几个 HarmonyOS 必需的补丁（以下 5 条为初版说明，均为历史记录）：
 
 - `option/tun.go` + `protocol/tun/inbound.go`：把系统 VPN 扩展拿到的 tun fd 传进 sing-tun；
 - `route/network.go`：鸿蒙禁止 netlink，禁用网络监视器（否则日志每秒刷 `netlinkrib: permission denied`）；
@@ -160,13 +160,16 @@ Release 里的 `singbox-1.0.0-release.hap` 是**发布证书**签名，profile �
 - `platform_openinterface_*.go`：上游与 reF1nd 的 `PlatformInterface` 签名不同
   （`OpenInterface` 多一个参数、reF1nd 多了 `CreateAutoRedirectListener`），用 `ref1nd` 构建标签切换。
 
-换上游/换分支只要给脚本指定仓库：
+以上补丁已在 2026-12-21 复刻到 beta.4 / beta.2-reF1nd 源码树，详见 `docs/WHATS-NEW-1.1.3.md` 的“内核更新（2026-12-21）”一节，
+另外还有 sing-tun `UDPEgressPool` nil 守卫、wireguard-go 关闭 GSO/PKTINFO、WARP-MASQUE 端点 `warp-masque`。
+
+换上游/换分支只要给脚本指定仓库（示例；`-SkipHap` 只编库）：
 
 ```powershell
 # 官方版
-powershell -File tools/update-core.ps1 -Version 1.15.0-beta.1 -SkipHap
-# reF1nd 版（自动追加 ref1nd 构建标签）
-powershell -File tools/update-core.ps1 -Version 1.15.0-beta.1-reF1nd -Repo reF1nd/sing-box -SkipHap
+powershell -File tools/update-core.ps1 -Version 1.15.0-beta.4 -SkipHap
+# reF1nd 版（自动追加 ref1nd 构建标签；订阅 providers 只在带 -reF1nd 的标签里）
+powershell -File tools/update-core.ps1 -Version 1.15.0-beta.2-reF1nd -Repo reF1nd/sing-box -SkipHap
 ```
 
 细节见 `docs/KERNEL.md`。

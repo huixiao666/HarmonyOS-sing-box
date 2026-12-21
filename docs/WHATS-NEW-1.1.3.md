@@ -1,7 +1,7 @@
 # HarmonyOS sing-box 1.1.3 发布说明 — 修复已知问题，文档说明
 
 发布日期：2026-12-21
-适用平台：HarmonyOS API 26（arm64-v8a，默认 + 平板），双内核：reF1nd `1.15.0-beta.1-reF1nd` / 官方 `1.15.0-beta.1`
+适用平台：HarmonyOS API 26（arm64-v8a，默认 + 平板），双内核：reF1nd `1.15.0-beta.2-reF1nd` / 官方 `1.15.0-beta.4`（2026-12-21 内核更新；初版 1.1.3 包为 beta.1 组合）
 版本：versionName `1.1.3` / versionCode `1000013`（bundleName `com.singuedene.singbox`）
 
 本版本没有新增界面功能，集中修复第十九轮深度审计发现的 17 组已知问题，并补充构建与验证文档。
@@ -10,7 +10,7 @@
 
 | 附件 | 说明 |
 | --- | --- |
-| `HarmonyOS-sing-box-1.1.3-unsigned.hap` | 未签名安装包（151,474,401 字节，release 构建）。真机安装前需用 DevEco Studio 自动签名或 AGC 证书重签；直接 `hdc install` 会被系统拒绝（`9568320 no signature file`） |
+| `HarmonyOS-sing-box-1.1.3-unsigned.hap` | 未签名安装包（**152,354,045 字节**，release 构建，含更新后的双内核）。真机安装前需用 DevEco Studio 自动签名或 AGC 证书重签；直接 `hdc install` 会被系统拒绝（`9568320 no signature file`） |
 | `HarmonyOS-sing-box-1.1.3-unsigned.hap.sha256` | 上面 HAP 的 SHA-256（`<大写HEX> *<文件名>`） |
 | `sing-box-1.1.3-core-libs.zip` | 两个内核静态库 `libsbbridge.a`（reF1nd）与 `libsbbridge_official.a`（官方），放到 `harmony/Demo/entry/libs/arm64-v8a/` 后即可本地构建 |
 | `libsbbridge.h` / `libsbbridge_official.h` | 对应的 cgo 头文件（`SBStart/SBStop/SBStats/SBWarp…/SBTailscaleRemoteStart` 等 C 接口声明） |
@@ -51,28 +51,41 @@
 - 连续点击 ping 不再创建无法取消的重复任务；关闭会话时取消/移除失败即中止且不切换当前会话。
 - "停止此批发送"现在也能取消到列表尚未刷新的正在上传文件；关闭文件出错时仍正确清理半截文件并释放服务端任务。
 
+## 内核更新（2026-12-21）
+
+- reF1nd 内核：`1.15.0-beta.1-reF1nd` → **`1.15.0-beta.2-reF1nd`**（`v1.15.0-beta.2-reF1nd` 标签；不带 `-reF1nd` 后缀的 beta.2/3/4 标签没有 `provider/` 订阅能力，未采用）
+- 官方内核：`1.15.0-beta.1` → **`1.15.0-beta.4`**（上游最新发布）
+- 鸿蒙补丁全部复刻：tun `file_descriptor` 透传、`DisableNetworkMonitor`、gVisor `IsSocketFD` fstat 放行（已在模块内）、sing-tun `UDPEgressPool` nil 守卫、wireguard-go 关闭 GSO/PKTINFO、WARP-MASQUE 端点 `warp-masque`、Go 运行时 overlay
+- beta.4 适配：`httpclient.ConfigureHTTP2Transport` / `NewHTTP2Config` 已不导出，`protocol/warpmasque/http2_config.go` 改为直接按 `option.HTTP2Options` 构造 `http.HTTP2Config` + `http2.ConfigureTransports`
+- `libentry.so` 实测含 `1.15.0-beta.2-reF1nd`，`libkernel_official.so` 含 `1.15.0-beta.4`；两个 `.so` 共 137.3 MB；`verify-release.ps1 -ExpectKernel dual -AllowUnsigned` → **PASS（0 项警告）**
+- 内核库哈希与体积见下方“校验”；旧 beta.1 库备份于 `E:\1\dist\kernel-backup-beta1\`
+
 ## 构建信息
 
 - 源码：`harmony/Demo`（ArkTS + C++ N-API），release 构建 `BUILD SUCCESSFUL`，`module.json` 为 `debug=false / buildMode=release`
-- 内核：reF1nd `1.15.0-beta.1-reF1nd`（`libsbbridge.a` 214,471,194 B）+ 官方 `1.15.0-beta.1`（`libsbbridge_official.a` 205,662,994 B），均带 `with_tailscale` 与 `with_openvpn`
+- 内核（2026-12-21 更新）：reF1nd `1.15.0-beta.2-reF1nd`（`libsbbridge.a` 216,119,298 B）+ 官方 `1.15.0-beta.4`（`libsbbridge_official.a` 206,375,130 B），均带 `with_tailscale`、`with_openvpn`、WARP-MASQUE 端点（`warp-masque`）及鸿蒙补丁（tun fd 透传、禁用 netlink 监视器、gVisor IsSocketFD fstat 放行、sing-tun UDPEgressPool nil 守卫、wireguard-go 关闭 GSO/PKTINFO）
 - 工程根新增 `hvigorw.bat` 转发脚本，便于在非默认盘安装 DevEco Studio 时用命令行构建（遵循 `DEVECO_HOME` / `DEVECO_SDK_HOME`）
 
 ## 校验
 
 ```text
-HAP     HarmonyOS-sing-box-1.1.3-unsigned.hap    151,474,401 字节
-SHA-256 B1D323779BA5F93D05A309CECEF9DA92DDAFBFD6315B83C8D98F1D6D4F94A6BD
-libsbbridge.a          C0B85335CB5319C6509D9886FD0A187339A304913ED9348EDD7CE77F3379D468
-libsbbridge_official.a 936413CBF8D974AFC36F30BA21F7AE461E95A0A97864375239D69D9A23BFBADA
+HAP     HarmonyOS-sing-box-1.1.3-unsigned.hap    152,354,045 字节
+SHA-256 BC03AA278A1A429426014DB3CD716ECAE2CF6A2B7507A0815AE4D3FF4DC98C58
+libsbbridge.a          5AE8D06D4F038E137F439EC3A262348CA304087CD6F6CFE9328944FCA1F6FBD3  (reF1nd 1.15.0-beta.2-reF1nd)
+libsbbridge_official.a B3AE449582B35DC65B4BB71C584D9C66568C2BEC6F59CD973D15CB59860C0826  (official 1.15.0-beta.4)
+sing-box-1.1.3-core-libs.zip  105,376,251 字节
+SHA-256 4dbfff02dd4dd771a29795ea58a82e1d8e0588b3d41551df20ec92a7557e2bed
 ```
+
+> 初版 1.1.3 构建（beta.1 内核组合：HAP 151,474,401 B / SHA-256 `B1D32377…4A6BD`）已被本次内核更新构建取代。
 
 HAP 同名 `.sha256` 文件一行：`<大写HEX> *HarmonyOS-sing-box-1.1.3-unsigned.hap`；核心库压缩包同名 `.sha256` 为 `sha256sum` 格式。
 
 ## 验证范围说明
 
-- 已在 HUAWEI CAS-AL50（OpenHarmony 7.0 / API 26）上用 r19 源码的签名构建完成：覆盖安装、启动无崩溃、VPN 启动（已启动 / 节点 249 ms / 隧道 1）、回桌面 25 秒再回前台后仪表持续刷新、日志页可读内核日志、停止服务恢复正常。
-- 仍待真机逐项验证：长时任务取消行为、真实订阅源导入、Wi‑Fi↔蜂窝切网、WARP 首次注册、Taildrop/Tailscale 实网。
-- `verify-release.ps1`（`-ExpectKernel auto -AllowUnsigned`）对 `HarmonyOS-sing-box-1.1.3-unsigned.hap` 实测 **PASS（0 项警告）**。
+- 已在 HUAWEI CAS-AL50（OpenHarmony 7.0 / API 26）上用 r19 源码的**初版（beta.1 内核）**签名构建完成：覆盖安装、启动无崩溃、VPN 启动（已启动 / 节点 249 ms / 隧道 1）、回桌面 25 秒再回前台后仪表持续刷新、日志页可读内核日志、停止服务恢复正常。**内核更新后的 1.1.3（beta.4 + beta.2-reF1nd）仅完成 release 构建与静态校验，尚未在真机安装运行验证。**
+- 仍待真机逐项验证：长时任务取消行为、真实订阅源导入、Wi‑Fi↔蜂窝切网、WARP 首次注册、Taildrop/Tailscale 实网；更新后的新内核的 VPN 启动、订阅 providers、OpenVPN、Tailscale、WARP-MASQUE 实网行为。
+- `verify-release.ps1`（`-ExpectKernel dual -AllowUnsigned`）对更新后的 `HarmonyOS-sing-box-1.1.3-unsigned.hap` 实测 **PASS（0 项警告）**，识别为 `1.15.0-beta.2-reF1nd + 1.15.0-beta.4 + 官方(1.15.0-beta.4)`，两个 `.so` 共 137.3 MB。
 - Node 离线回归 **25 套全部通过（`TOTAL_SUITES=25 FAILED=0`）**，含本轮新增断言（`audit-round18.cjs` 23 条、`audit-fuzz-round16.cjs` 111 条断言）。
 
 ## 文档

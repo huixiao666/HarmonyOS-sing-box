@@ -70,10 +70,10 @@ module.exports = { methods, compiled, inboxIsolation };
 function subscriptionAndBackup() {
  const os = require('node:os');
  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-review-'));
+ // 真实句柄桩：OpenMode 位与设备一致，openSync 返回数字 fd，writeSync 接受 ArrayBuffer/字符串并按该 fd 写入
  const io = { accessSync: fs.existsSync, statSync: fs.statSync, readTextSync: p => fs.readFileSync(p, 'utf8'),
   listFileSync: fs.readdirSync, copyFileSync: fs.copyFileSync, mkdirSync: fs.mkdirSync, rmdirSync: fs.rmdirSync,
-  unlinkSync: fs.unlinkSync, renameSync: fs.renameSync, OpenMode: {}, openSync: p => ({fd:fs.openSync(p,'w')}),
-  closeSync: f => fs.closeSync(f.fd), writeSync: fs.writeSync };
+  unlinkSync: fs.unlinkSync, renameSync: fs.renameSync, ...require('./tailscale-test-support.cjs').fileIo() };
  try {
   const sub = common('Subscriptions', io), config = common('ConfigFiles', io), kernel = common('KernelConfig', io);
   const template = JSON.stringify({outbounds:[{type:'selector',tag:'select',outbounds:['direct']},{type:'direct',tag:'direct'}],route:{final:'select'}});
@@ -141,6 +141,11 @@ async function subscriptionControllers() {
   fs:{accessSync:p=>p.replace('/data/','') in files,readTextSync:()=>files.provider,statSync:()=>({isFile:()=>true}),listFileSync:()=>['example.json','tailscale-terminal.json','vpn-state.json','ui-settings.json'],
    copyFileSync:(a,b)=>{files[b.replace('/data/','')]=files[a.replace('/data/','')];},unlinkSync:p=>{delete files[p.replace('/data/','')];}},
   renderSubscriptionConfig:sub.renderSubscriptionConfig,downloadSubscription:async()=>({content:downloaded,usage:null}),providerFilePath:()=>'/provider',
+  // updateSubscription 现在会调用从 Subscriptions 导入的 applyUsageSnapshot（写用量快照）；
+  // 提取出来单独测试时若不提供会 ReferenceError → 每次更新都被判失败并回滚，造成假失败。
+  applyUsageSnapshot:sub.applyUsageSnapshot,cleanupSubscriptionFiles:sub.cleanupSubscriptionFiles,
+  // r19：providerOnly 热更新写盘前会先用 parseNodeLinks 校验下载内容，抽取的类需要注入该真实函数
+  parseNodeLinks:sub.parseNodeLinks,
   writeProviderFile:(_d,_i,c)=>{files.provider=c;},saveSubscriptions:()=>{},toast:t=>toasts.push(t),isKernelConfigFile:common('ConfigFiles',{}).isKernelConfigFile
  });
  const controller=Object.assign(new Index(),{subs:[item],ctxDir:()=>'/data',isOfficialKernel:()=>false,subConfigTemplate:()=>template,

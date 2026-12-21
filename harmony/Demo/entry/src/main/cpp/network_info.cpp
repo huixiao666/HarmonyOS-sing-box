@@ -77,8 +77,8 @@ void Addresses(std::ostream& out, const NetConn_NetAddr* addresses, int count, b
 extern "C" char* ohos_network_snapshot()
 {
     try {
+        // 刷新「绑出站用的物理网句柄」缓存（给 ohos_bind_socket 用）；快照里的 Default 标记另算。
         ohos_capture_physical_net(nullptr, 0);
-        const int defaultId = ohos_default_net_id();
         auto nets = std::make_unique<NetConn_NetHandleList>();
         const int rc = OH_NetConn_GetAllNets(nets.get());
         if (rc != 0) return strdup(("{\"Error\":" + JsonString("GetAllNets: " + std::to_string(rc)) + "}").c_str());
@@ -87,10 +87,16 @@ extern "C" char* ohos_network_snapshot()
         auto append = [&](NetConn_NetHandle handle) {
             if (std::none_of(handles.begin(), handles.end(), [&](const auto& item) { return item.netId == handle.netId; })) handles.push_back(handle);
         };
-        if (defaultId >= 0) append(NetConn_NetHandle{defaultId});
+        // 旧实现把缓存里的「物理网句柄」netId 当作 Default 标记：多活网络时系统默认网 A 与物理缓存 B
+        // 不一致，Go 侧 platformInterfaceMonitor 会把 B 当成默认接口回调给 sing-box（选错出站网卡）。
+        // 这里 Default 一律以系统当前默认网（OH_NetConn_GetDefaultNet）为准。
+        int defaultId = -1;
         NetConn_NetHandle currentDefault{};
-        if (OH_NetConn_GetDefaultNet(&currentDefault) == 0) append(currentDefault);
-        int missingProps = 0, missingName = 0, missingIndex = 0;
+        if (OH_NetConn_GetDefaultNet(&currentDefault) == 0) {
+            defaultId = currentDefault.netId;
+            append(currentDefault);
+        }
+        int missingProps = 0, missingName = 0, missingIndex = 0, missingBearer = 0;
         std::ostringstream out;
         out << "{\"Interfaces\":[";
         bool first = true;
@@ -104,7 +110,14 @@ extern "C" char* ohos_network_snapshot()
             if (index == 0) { ++missingIndex; continue; }
             NetConn_NetCapabilities caps{};
             int bearer = -1;
-            if (OH_NetConn_GetNetCapabilities(&handles[i], &caps) == 0 && caps.bearerTypesSize > 0) {
+            // 能力查询失败/为空时旧实现输出 Bearer:-1，Go 侧把非 0/1 一律当以太网且不计费：
+            // 蜂窝口被误判成「廉价以太网」，会影响默认接口排序/计费判断。这里直接跳过并计数，
+            // 下次刷新再试（与 missingProps 的处理一致）。
+            if (OH_NetConn_GetNetCapabilities(&handles[i], &caps) != 0 || caps.bearerTypesSize <= 0) {
+                ++missingBearer;
+                continue;
+            }
+            {
                 bool vpn = false;
                 for (int j = 0; j < std::clamp(caps.bearerTypesSize, 0, NETCONN_MAX_BEARER_TYPE_SIZE); ++j) {
                     if (caps.bearerTypes[j] == NETCONN_BEARER_VPN) vpn = true;
@@ -123,8 +136,9 @@ extern "C" char* ohos_network_snapshot()
             Addresses(out, props->dnsList, std::clamp(props->dnsListSize, 0, NETCONN_MAX_ADDR_SIZE), false);
             out << '}';
         }
-        if (first && defaultId >= 0) {
-            const std::string error = "No physical interface from OHOS: handles=" + std::to_string(count) + ", properties=" + std::to_string(missingProps) + ", names=" + std::to_string(missingName) + ", indexes=" + std::to_string(missingIndex);
+        if (first) {
+            // 没有任何可用接口时给出可诊断的错误（无论系统当前是否有默认网）。
+            const std::string error = "No physical interface from OHOS: handles=" + std::to_string(count) + ", properties=" + std::to_string(missingProps) + ", names=" + std::to_string(missingName) + ", indexes=" + std::to_string(missingIndex) + ", bearers=" + std::to_string(missingBearer);
             return strdup(("{\"Error\":" + JsonString(error) + "}").c_str());
         }
         out << "]}";

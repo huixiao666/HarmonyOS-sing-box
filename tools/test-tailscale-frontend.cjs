@@ -8,12 +8,8 @@ const path = require('node:path');
 const { common } = require('./tailscale-test-support.cjs');
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-ui-'));
 const fileIo = {
-  OpenMode: { CREATE: 1, READ_WRITE: 2, TRUNC: 4 },
-  accessSync: file => fs.existsSync(file),
-  readTextSync: file => fs.readFileSync(file, 'utf8'),
-  openSync: file => ({fd:fs.openSync(file, 'w')}),
-  closeSync: file => fs.closeSync(file.fd),
-  writeSync: (fd,text) => fs.writeSync(fd,text),
+  ...require('./tailscale-test-support.cjs').fileIo(),
+  // 覆盖 build 目录可能已存在的目标文件（rename 语义），并保留 mkdir/unlink
   renameSync: (from,to) => fs.renameSync(from,to),
   mkdirSync: file => fs.mkdirSync(file,{recursive:true}),
   unlinkSync: file => fs.unlinkSync(file),

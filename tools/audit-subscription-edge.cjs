@@ -7,7 +7,7 @@ const { compiled } = require('./tailscale-test-support.cjs');
 const R = path.resolve(__dirname, '../harmony/Demo/entry/src/main/ets');
 
 let renameImpl = (src, dst) => fs.renameSync(src, dst);
-let writeImpl = (fd, data) => fs.writeSync(fd, data);
+let writeImpl = (fd, data) => require('./tailscale-test-support.cjs').nodeWrite(fd, data);
 const fileIo = {
   OpenMode: { CREATE: 1, READ_WRITE: 2, TRUNC: 4 },
   accessSync: p => fs.existsSync(p),
@@ -32,6 +32,7 @@ const mod = compiled(fs.readFileSync(path.join(R, 'common/Subscriptions.ets'), '
         } }
       };
     }
+    if (name === './AsyncControl') { return require('./tailscale-test-support.cjs').loadAsyncControl(fileIo); }
     throw new Error('Unexpected import ' + name);
   }
 }, 'Subscriptions');
@@ -130,7 +131,7 @@ check('atomic(写临时文件失败时旧文件保留且清理临时文件)', ()
   } catch (e) {
     threw = true;
   } finally {
-    writeImpl = (fd, data) => fs.writeSync(fd, data);
+    writeImpl = (fd, data) => require('./tailscale-test-support.cjs').nodeWrite(fd, data);
   }
   return {
     threw,

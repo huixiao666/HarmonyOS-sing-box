@@ -1,6 +1,7 @@
 import { http } from '@kit.NetworkKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { util, buffer } from '@kit.ArkTS';
+import { writeAllText } from './AsyncControl';
 
 /**
  * 订阅（sing-box 官方叫 provider，reF1nd 分支实现）。
@@ -124,7 +125,8 @@ function exists(path: string): boolean {
 function writeText(path: string, text: string): void {
   const file = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
   try {
-    fs.writeSync(file.fd, text);
+    // 短写保护：订阅原文/派生配置只写出一部分时，内核 provider 解析会直接失败。
+    writeAllText(file.fd, text);
   } finally {
     fs.closeSync(file);
   }
@@ -140,7 +142,8 @@ function writeTextAtomic(path: string, text: string): void {
   const file = fs.openSync(tmp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
   let writeErr: Error | null = null;
   try {
-    fs.writeSync(file.fd, text);
+    // 短写保护：订阅账本/原文/节点文件被截断时，rename 后的读侧只会拿到半截 JSON。
+    writeAllText(file.fd, text);
   } catch (e) {
     writeErr = e as Error;
   } finally {
@@ -198,10 +201,34 @@ function writeTextAtomic(path: string, text: string): void {
   }
 }
 
+const CONFIG_FILE_MAX: number = 80;
+const CONFIG_FILE_EXT: string = '.json';
+const CONFIG_HASH_SUFFIX_LEN: number = 9; // '~' + 8 位小写 hex
+/** 追加哈希后缀后仍不超过 80：80 - 5(.json) - 9(~hash) = 66 */
+const CONFIG_BODY_LIMIT: number = CONFIG_FILE_MAX - CONFIG_FILE_EXT.length - CONFIG_HASH_SUFFIX_LEN;
+
+/** 截断文件名正文时不要切开 UTF-16 代理对，否则 provider/配置名会带孤立代理项。 */
+function configFilePrefix(text: string, maxUnits: number): string {
+  if (text.length <= maxUnits) {
+    return text;
+  }
+  let end: number = maxUnits;
+  const last: number = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) {
+    end -= 1;
+  }
+  return text.substring(0, end);
+}
+
 /**
  * 配置文件名必须是扁平的 .json。
  * 旧版订阅名直接拼成 <name>.json，含 / 或 .. 时会写到子目录甚至沙箱外；
  * 订阅记录里的 config 字段又会被直接拿来 writeTo / unlink，必须在读入时兜底。
+ *
+ * 规范形：正文 ≤66 code units，必要时追加 '~' + 8 位 hex，总长始终 ≤80。
+ * 初版截到 76 + '.json' 再追加 9 字符哈希得到 90 字符，下一次 loadSubscriptions
+ * 会再次截断并重算哈希，config 文件名漂移、原配置成为孤儿；现在任何输出都保证
+ * 二次调用原样返回（幂等）。
  */
 function sanitizeConfigFile(raw: string): string {
   let out: string = raw.trim();
@@ -210,26 +237,28 @@ function sanitizeConfigFile(raw: string): string {
     out = out.substring(slash + 1);
   }
   const original: string = out;
-  out = out.split('..').join('.');
+  // 连续点要折叠到稳定：一次 split('..') 处理不了 '...' / '....'，下一轮还会变化。
+  while (out.indexOf('..') >= 0) {
+    out = out.split('..').join('.');
+  }
   const bad: string[] = [':', '*', '?', '"', '<', '>', '|', '\n', '\r', '\t'];
   for (let i = 0; i < bad.length; i++) {
     out = out.split(bad[i]).join('-');
   }
-  if (!out.endsWith('.json')) {
-    out = out + '.json';
+  if (!out.endsWith(CONFIG_FILE_EXT)) {
+    out = out + CONFIG_FILE_EXT;
   }
+  // 发生替换（如 a/b → a-b）时也要加哈希，避免与字面名 a-b.json 相撞。
+  let mutated: boolean = out !== original && out !== original + CONFIG_FILE_EXT;
   if (out.length <= 5) {
     out = 'sub.json';
   }
-  // 超长截断后可能与另一个不同原名得到相同文件名（用户可能两条订阅都指向同一配置）；
-  // 仅当发生截断/字符替换时追加原串短哈希，普通名字保持原样以兼容旧账本。
-  const truncated: boolean = out.length > 80;
-  const mutated: boolean = (out !== original && out !== original + '.json') || truncated;
-  if (out.length > 80) {
-    out = out.substring(0, 76) + '.json';
+  if (out.length > CONFIG_FILE_MAX) {
+    mutated = true;
   }
   if (mutated) {
-    out = out.substring(0, out.length - 5) + '~' + tagHash(original) + '.json';
+    const stem: string = configFilePrefix(out.substring(0, out.length - CONFIG_FILE_EXT.length), CONFIG_BODY_LIMIT);
+    out = stem + '~' + tagHash(original) + CONFIG_FILE_EXT;
   }
   return out;
 }
@@ -239,7 +268,7 @@ function sanitizeConfigFile(raw: string): string {
  * listConfigs 会过滤这些文件，但旧账本里的 config 可能已经存成了保留名。
  */
 const RESERVED_CONFIG_BASES: string[] = ['traffic', 'vpn-config', 'kernel-config', 'dashboard',
-  'subscriptions', 'vpn-active', 'ui-settings', 'proxies', 'vpn-state', 'delay-req', 'delay-res',
+  'subscriptions', 'vpn-active', 'ui-settings', 'tailscale-terminal', 'proxies', 'vpn-state', 'delay-req', 'delay-res',
   'warp-masque-identity', 'log-level', 'providers', 'action-req', 'action-res', 'recovery',
   'vpn-desired', 'restart-budget-ui', 'restart-budget-ext', 'restart-budget-watchdog',
   'kernel', 'clash-config', 'clash-secret', 'vpn-restarts'];
@@ -343,10 +372,12 @@ export function loadSubscriptions(filesDir: string): SubItem[] {
       // 修复前的版本可能把保留名存进 config（如订阅名 subscriptions → subscriptions.json）：
       // 再进订阅页 rebuild 时 writeTo(item.config) 会把账本/状态文件覆盖 → 改成安全名并写回。
       if (isReservedConfigBase(cfg)) {
-        let alt: string = 'sub-' + cfg;
+        // 新名字也必须经过同一套规范化和 80 字符上限：直接拼 'sub-' 可能得到 84 字符，
+        // 下次加载又被截断重算哈希，账本里保存的 config 与实际使用的文件名就会分叉。
+        let alt: string = sanitizeConfigFile('sub-' + cfg);
         let seq: number = 2;
-        while (usedConfigs.indexOf(alt) >= 0) {
-          alt = 'sub-' + seq + '-' + cfg;
+        while (usedConfigs.indexOf(alt) >= 0 || alt === cfg) {
+          alt = sanitizeConfigFile('sub-' + seq.toString() + '-' + cfg);
           seq++;
         }
         cfg = alt;
@@ -355,10 +386,10 @@ export function loadSubscriptions(filesDir: string): SubItem[] {
       // 两条订阅共用同一个 config 文件名（旧账本脏数据）：后写者会覆盖先写者的配置，
       // 删掉其中一条还会把另一条的配置文件一起删掉。加载时给后出现的条目改名并写回。
       if (usedConfigs.indexOf(cfg) >= 0) {
-        let alt: string = 'sub-' + cfg;
+        let alt: string = sanitizeConfigFile('sub-' + cfg);
         let seq: number = 2;
-        while (usedConfigs.indexOf(alt) >= 0) {
-          alt = 'sub-' + seq + '-' + cfg;
+        while (usedConfigs.indexOf(alt) >= 0 || alt === cfg) {
+          alt = sanitizeConfigFile('sub-' + seq.toString() + '-' + cfg);
           seq++;
         }
         cfg = alt;
@@ -662,6 +693,9 @@ export function buildSubscriptionConfig(templateText: string, filesDir: string, 
 
   // 模板里连叶子组都没有（异常输入）：兜底造主选择器时必须挂上 provider，
   // 否则就是内核会拒绝的空 selector。
+  // 备注（r19 未改）：若模板里已有纯节点组（autoTag）同时又含名为 PROXY 的组，兜底创建会与其重名；
+  // 直接改成复用 autoTag 会改变既有回归 audit-subscriptions「dynamic(含样例节点与自动测速组)」期望的
+  // ruleOutbounds=PROXY，本轮无法运行回归确认，先记录为待办，不贸然改行为。
   const created: Record<string, Object>[] = [];
   if (mainTag.length === 0) {
     mainTag = 'PROXY';
@@ -851,12 +885,16 @@ export function normalizeInterval(raw: string): string {
     }
   }
   const m: number = Number.parseInt(num, 10);
-  // `NaN <= 0` 在 JS/ArkTS 里是 false，必须显式 isFinite 判断，避免写出 "NaNh"。
-  if (!Number.isFinite(m) || m <= 0) {
-    return MIN_INTERVAL;
+  // 位数极多（如 310 个 9）的纯数字串 parseInt 得到 Infinity：旧逻辑 !isFinite 命中后返回最小间隔 1h，
+  // 与注释「超大钳到一年」相反，自动更新会变成每小时请求一次。只有 NaN 才算「非数字」回退默认。
+  if (Number.isNaN(m)) {
+    return '24h';
   }
-  if (m > MAX_INTERVAL_HOURS) {
+  if (!Number.isFinite(m) || m > MAX_INTERVAL_HOURS) {
     return MAX_INTERVAL_HOURS.toString() + 'h';
+  }
+  if (m <= 0) {
+    return MIN_INTERVAL;
   }
   return m + 'h';
 }
@@ -929,14 +967,22 @@ export function parseSubscriptionUsage(raw: string, tag: string): SubUsage | nul
   }
 }
 
-/** 订阅流量/到期：Clash 兼容接口 /providers/proxies 里带 subscriptionInfo */
-export async function fetchSubscriptionUsage(base: string, tag: string): Promise<SubUsage | null> {
+/**
+ * 订阅流量/到期：Clash 兼容接口 /providers/proxies 里带 subscriptionInfo。
+ * header 必须由调用方传入本机 Clash API 的鉴权头（Authorization: Bearer <secret>）：
+ * 本地内核由 normalizeLocalConfig 写入了随机 secret，且 store-selected/store-fakeip 等全局缓存
+ * 在重启后会让未带鉴权的请求拿到 401——旧签名没有 header 可选参数，结果恒为 null、用量永远空白。
+ */
+export async function fetchSubscriptionUsage(base: string, tag: string,
+  header?: Record<string, string>): Promise<SubUsage | null> {
   const client = http.createHttp();
+  const reqHeader: Record<string, string> = header !== undefined ? header : {};
   try {
     const resp = await client.request(base + '/providers/proxies', {
       method: http.RequestMethod.GET,
       connectTimeout: 5000,
       readTimeout: 5000,
+      header: reqHeader,
       // 与下载订阅同理：不声明 STRING 时二进制响应会变成 ArrayBuffer
       expectDataType: http.HttpDataType.STRING
     });
@@ -981,23 +1027,89 @@ function tagHash(input: string): string {
   return ('00000000'.substring(0, 8 - hex.length)) + hex;
 }
 
-/** provider 标签同时用作文件名与内核标识：去掉路径分隔符等危险字符 */
+const TAG_BODY_LIMIT: number = 52;
+const TAG_HASH_SUFFIX_LEN: number = 9; // '~' + 8 位十六进制
+
+/** 截断时不要从 UTF-16 代理对中间切开（否则会产生孤立代理项，文件名编码异常） */
+function tagPrefix(text: string, maxUnits: number): string {
+  if (text.length <= maxUnits) {
+    return text;
+  }
+  let end: number = maxUnits;
+  const last: number = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) {
+    end -= 1;
+  }
+  return text.substring(0, end);
+}
+
+/** 去掉禁用字符/`..` 替换与首尾空白之后是否已无需再清洗 */
+function isStableTagBody(body: string): boolean {
+  if (body.length === 0 || body.length > TAG_BODY_LIMIT || body !== body.trim() || body.indexOf('..') >= 0) {
+    return false;
+  }
+  const bad: string[] = ['/', '\\', ':', '*', '?', '"', '<', '>', '|', '\n', '\r', '\t'];
+  for (let i = 0; i < bad.length; i++) {
+    if (body.indexOf(bad[i]) >= 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * 是否已经是 sanitizeTag 自己生成的「安全正文~8位小写hex」形态。
+ * loadSubscriptions / providerFilePath 会对已保存的 tag 再调一次 sanitizeTag；
+ * 旧实现第二次会把 52 字符正文后的 '~hash' 当普通正文再算一次哈希（tagHash 输入变了），
+ * 导致重启后 tag 变化 → provider 文件名对不上 → 订阅节点全部消失。
+ */
+function isCanonicalTag(tag: string): boolean {
+  if (tag.length <= TAG_HASH_SUFFIX_LEN || tag.length > TAG_BODY_LIMIT + TAG_HASH_SUFFIX_LEN) {
+    return false;
+  }
+  const sep: number = tag.length - TAG_HASH_SUFFIX_LEN;
+  if (tag.charAt(sep) !== '~') {
+    return false;
+  }
+  for (let i = sep + 1; i < tag.length; i++) {
+    const c: number = tag.charCodeAt(i);
+    const digit: boolean = c >= 0x30 && c <= 0x39;
+    const lowerHex: boolean = c >= 0x61 && c <= 0x66;
+    if (!digit && !lowerHex) {
+      return false;
+    }
+  }
+  return isStableTagBody(tag.substring(0, sep));
+}
+
+/**
+ * provider 标签同时用作文件名与内核标识：去掉路径分隔符等危险字符。
+ * 幂等：isCanonicalTag 的输出原样返回；任何替换或截断都追加原串短哈希，避免不同原名撞到同一文件。
+ */
 export function sanitizeTag(name: string): string {
   const raw: string = name.trim();
+  if (isCanonicalTag(raw)) {
+    return raw;
+  }
   let out: string = raw;
   const bad: string[] = ['/', '\\', ':', '*', '?', '"', '<', '>', '|', '\n', '\r', '\t'];
   for (let i = 0; i < bad.length; i++) {
     out = out.split(bad[i]).join('-');
   }
-  out = out.split('..').join('.');
+  // 一次 split('..').join('.') 只能折叠成对的点：'...' 会留下 '..'，第二轮清洗又变一次。
+  // 循环折叠到不再出现连续点（每轮长度严格减小，最多 log 次），与 isStableTagBody 的判定一致，保证幂等。
+  while (out.indexOf('..') >= 0) {
+    out = out.split('..').join('.');
+  }
   if (out.length === 0) {
     out = 'sub';
   }
-  // 截断或替换危险字符后可能与另一个不同原始标签得到相同结果：
-  // 仅当发生过替换/截断时追加原串短哈希，普通标签保持原样以兼容旧账本路径。
-  const mutated: boolean = out !== raw || out.length > 60;
-  if (out.length > 52) {
-    out = out.substring(0, 52);
+  let mutated: boolean = out !== raw;
+  // 旧实现只在 >60 时记 mutated、却按 >52 截断：53–60 字符的普通标签被静默截短且不加哈希，
+  // 前 52 字符相同的两个订阅会共用同一个 provider 文件。现在只要发生截断就打哈希。
+  if (out.length > TAG_BODY_LIMIT) {
+    out = tagPrefix(out, TAG_BODY_LIMIT);
+    mutated = true;
   }
   if (mutated) {
     out = out + '~' + tagHash(raw);
@@ -1089,7 +1201,9 @@ export async function downloadSubscription(url: string): Promise<DownloadResult>
       throw new Error('HTTP ' + resp.responseCode);
     }
     const text: string = resp.result.toString();
-    if (text.length === 0) {
+    // 纯空白同样视为空：旧实现只判 length===0，'\n  ' 会通过并被 providerOnly 热更新写进 provider，
+    // 内核解析失败、原有节点被清空，界面却提示已更新。
+    if (text.trim().length === 0) {
       throw new Error('订阅内容为空');
     }
     // 按 UTF-8 字节数限制：text.length 是 UTF-16 码元数，中文占 3 字节，
@@ -1098,12 +1212,12 @@ export async function downloadSubscription(url: string): Promise<DownloadResult>
     if (encodedBytes > 8 * 1024 * 1024) {
       throw new Error('订阅内容过大（超过 8 MB）');
     }
-    // 机场/WAF/限流可能返回 HTTP 200 的 HTML（登录页/错误页）：直接写入 provider 会让
+    // 机场/WAF/限流可能返回 HTTP 200 的网页（登录页/错误页/XML/任意标签片段）：直接写入 provider 会让
     // 内核 local provider 解析失败（下次启动内核直接起不来），界面却显示「已更新」。
-    // 明显是网页就报错，保留旧 provider 文件不动。
+    // 任何以 '<' 开头的响应都不可能是订阅节点格式（JSON 以 '{' 或 '[' 开头、base64/节点链接为普通字符），
+    // 一律报错并保留旧节点——旧实现只认 <!doctype/<html/<head/<body/<!-- 前缀，<div>/<title>/<?xml 能绕过。
     const head: string = text.trimStart().substring(0, 200).toLowerCase();
-    if (head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('<head') ||
-      head.startsWith('<body') || head.startsWith('<!--')) {
+    if (head.charAt(0) === '<') {
       throw new Error('订阅返回的是网页（可能被劫持或需要登录），已保留旧节点');
     }
     // 订阅用量/到期：当前配置用的是 local provider，/providers/proxies 里不会有
@@ -1267,8 +1381,7 @@ export function parseNodeLinks(raw: string): Record<string, Object>[] {
     try {
       // base64 列表经常会折行：先去掉换行/空白再解码，否则解码结果为乱码
       const compact: string = text.split('\n').join('').split('\r').join('').split(' ').join('');
-      const decoded: string = util.TextDecoder.create('utf-8').decodeToString(
-        new Uint8Array(buffer.from(compact, 'base64').buffer));
+      const decoded: string = decodeUtf8Bytes(compact);
       if (decoded.indexOf('://') >= 0) {
         text = decoded;
       }
@@ -1495,10 +1608,32 @@ function queryMap(query: string): Map<string, string> {
   return params;
 }
 
+/**
+ * 把 base64 文本解码成 UTF-8 文本。
+ * buffer.from 返回 @ohos.buffer.Buffer，它的 .buffer 是底层的整块内存池（byteOffset 可能非 0）：
+ * 旧代码 new Uint8Array(b.buffer) 会把池前缀垃圾/别的对象残片一并解码，污染 ss 节点的 method/password
+ * 或 base64 节点列表的首行。必须按 byteOffset + length 构造视图。
+ */
+function decodeUtf8Bytes(text: string): string {
+  const b: buffer.Buffer = buffer.from(text, 'base64');
+  const view: Uint8Array = new Uint8Array(b.buffer, b.byteOffset, b.length);
+  return util.TextDecoder.create('utf-8').decodeToString(view);
+}
+
+/** 依次取第一个非空参数值（空串/空白视同缺失），用于 sni→host/peer 这类回退链。 */
+function firstNonEmptyParam(params: Map<string, string>, keys: string[]): string {
+  for (let i = 0; i < keys.length; i++) {
+    const v: string | undefined = params.get(keys[i]);
+    if (v !== undefined && v.trim().length > 0) {
+      return v.trim();
+    }
+  }
+  return '';
+}
+
 function decodeBase64(text: string): string {
   try {
-    return util.TextDecoder.create('utf-8').decodeToString(
-      new Uint8Array(buffer.from(text, 'base64').buffer));
+    return decodeUtf8Bytes(text);
   } catch (e) {
     return '';
   }
@@ -1546,7 +1681,9 @@ function parseVlessLink(line: string, n: number): Record<string, Object> | null 
   if (security === 'tls' || security === 'reality') {
     const tls: Record<string, Object> = {};
     tls['enabled'] = true;
-    const sni: string = params.get('sni') ?? params.get('host') ?? '';
+    // 空串不回退：`sni=&host=cdn.example.com` 时旧写法 ?? 被 '' 短路，tls 缺少 server_name，
+    // 内核按 IP 校验证书必然失败。取第一个非空值。
+    const sni: string = firstNonEmptyParam(params, ['sni', 'host']);
     if (sni.length > 0) {
       tls['server_name'] = sni;
     }
@@ -1589,25 +1726,85 @@ function parseVlessLink(line: string, n: number): Record<string, Object> | null 
     o['tls'] = tls;
   }
 
-  const netType: string = (params.get('type') ?? 'tcp').trim().toLowerCase();
+  const transport: Record<string, Object> | null = buildLinkTransport(params);
+  if (transport === null) {
+    // 未知/暂不支持的传输（kcp、xhttp 等）：返回 null 让该条被跳过，
+    // 旧实现静默产出「无 transport 的裸 TCP 节点」，必然连不通还会写进配置。
+    return null;
+  }
+  if (Object.keys(transport).length > 0) {
+    o['transport'] = transport;
+  }
+  return o;
+}
+
+/**
+ * 把 vless / trojan 链接的 type(/network)、host、path、servicename 等参数转成 sing-box transport。
+ * 返回 null 表示该传输不被支持/无法表达，调用方应丢弃该节点（不要伪装成 TCP）。
+ * 返回空对象表示裸 TCP（不写 transport 字段）。
+ * sing-box 支持：ws、grpc、httpupgrade、http(h2)；tcp 带 headerType=http 时映射为 http。
+ */
+function buildLinkTransport(params: Map<string, string>): Record<string, Object> | null {
+  // network= 是旧写法（许多面板对 vless 用 type=、对 trojan 用 peer/host，个别用 network=），两者都认，type 优先。
+  const rawType: string = params.get('type') ?? params.get('network') ?? 'tcp';
+  const netType: string = rawType.trim().toLowerCase();
+  const pathRaw: string = (params.get('path') ?? '').trim();
+  const host: string = (params.get('host') ?? '').trim();
   if (netType === 'ws') {
     const transport: Record<string, Object> = {};
     transport['type'] = 'ws';
-    transport['path'] = params.get('path') ?? '/';
-    const host: string = params.get('host') ?? '';
+    transport['path'] = pathRaw.length > 0 ? pathRaw : '/';
     if (host.length > 0) {
       const headers: Record<string, Object> = {};
       headers['Host'] = host;
       transport['headers'] = headers;
     }
-    o['transport'] = transport;
-  } else if (netType === 'grpc') {
+    return transport;
+  }
+  if (netType === 'grpc') {
     const transport: Record<string, Object> = {};
     transport['type'] = 'grpc';
-    transport['service_name'] = params.get('servicename') ?? '';
-    o['transport'] = transport;
+    transport['service_name'] = (params.get('servicename') ?? '').trim();
+    return transport;
   }
-  return o;
+  if (netType === 'httpupgrade') {
+    const transport: Record<string, Object> = {};
+    transport['type'] = 'httpupgrade';
+    if (host.length > 0) {
+      transport['host'] = host;
+    }
+    if (pathRaw.length > 0) {
+      transport['path'] = pathRaw;
+    }
+    return transport;
+  }
+  if (netType === 'http' || netType === 'h2') {
+    const transport: Record<string, Object> = {};
+    transport['type'] = 'http';
+    if (host.length > 0) {
+      transport['host'] = [host] as string[];
+    }
+    if (pathRaw.length > 0) {
+      transport['path'] = pathRaw;
+    }
+    return transport;
+  }
+  if (netType === 'tcp' || netType === 'raw' || netType.length === 0) {
+    const headerType: string = (params.get('headertype') ?? params.get('headerType') ?? params.get('header-type') ?? '').trim().toLowerCase();
+    if (headerType === 'http') {
+      const transport: Record<string, Object> = {};
+      transport['type'] = 'http';
+      if (host.length > 0) {
+        transport['host'] = [host] as string[];
+      }
+      if (pathRaw.length > 0) {
+        transport['path'] = pathRaw;
+      }
+      return transport;
+    }
+    return {};
+  }
+  return null;
 }
 
 /** trojan://password@host:port?sni=&allowInsecure=&type=ws&path=&host=#name */
@@ -1639,7 +1836,8 @@ function parseTrojanLink(line: string, n: number): Record<string, Object> | null
   o['server_port'] = Number(hp[1]);
   o['password'] = password;
 
-  const sni: string = params.get('sni') ?? params.get('peer') ?? params.get('host') ?? '';
+  // 同 VLESS：空 sni= 不得短路 peer/host 回退
+  const sni: string = firstNonEmptyParam(params, ['sni', 'peer', 'host']);
   const tls: Record<string, Object> = {};
   tls['enabled'] = true;
   if (sni.length > 0) {
@@ -1662,22 +1860,12 @@ function parseTrojanLink(line: string, n: number): Record<string, Object> | null
   }
   o['tls'] = tls;
 
-  const netType: string = (params.get('type') ?? 'tcp').trim().toLowerCase();
-  if (netType === 'ws') {
-    const transport: Record<string, Object> = {};
-    transport['type'] = 'ws';
-    transport['path'] = params.get('path') ?? '/';
-    const hostHeader: string = params.get('host') ?? '';
-    if (hostHeader.length > 0) {
-      const headers: Record<string, Object> = {};
-      headers['Host'] = hostHeader;
-      transport['headers'] = headers;
-    }
-    o['transport'] = transport;
-  } else if (netType === 'grpc') {
-    const transport: Record<string, Object> = {};
-    transport['type'] = 'grpc';
-    transport['service_name'] = params.get('servicename') ?? '';
+  // 与 VLESS 共用同一传输映射：ws/grpc/httpupgrade/http(h2)；未支持的传输返回 null（跳过而非伪装 TCP）。
+  const transport: Record<string, Object> | null = buildLinkTransport(params);
+  if (transport === null) {
+    return null;
+  }
+  if (Object.keys(transport).length > 0) {
     o['transport'] = transport;
   }
   return o;

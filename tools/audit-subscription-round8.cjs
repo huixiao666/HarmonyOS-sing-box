@@ -25,7 +25,7 @@ const fileIo = {
       const n = Math.min(shortWriteLimit, buf.length);
       return fs.writeSync(fd, buf.subarray(0, n));
     }
-    return fs.writeSync(fd, data);
+    return require('./tailscale-test-support.cjs').nodeWrite(fd, data);
   },
   renameSync: (a, b) => {
     if (failRenameOn !== null && String(b).includes(failRenameOn)) { throw new Error('EIO injected rename'); }
@@ -51,6 +51,7 @@ function makeKit(overrides) {
         } }
       };
     }
+    if (name === './AsyncControl') { return require('./tailscale-test-support.cjs').loadAsyncControl(fileIo); }
     throw new Error('Unexpected import ' + name);
   } };
 }

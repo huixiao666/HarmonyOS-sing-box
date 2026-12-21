@@ -11,7 +11,7 @@ import { prepareKernelConfig, trimKernelLogs, withKernelLog, VPN_ACTIVE_NAME, ge
 import { writeVpnState, writeTextAtomic, isUiBackground, cleanupStaleTempFiles,
   VPN_PHASE_STARTING, VPN_PHASE_RUNNING, VPN_PHASE_FAILED, VPN_PHASE_STOPPED } from '../common/VpnState';
 import { consumeRestartBudget, resetRestartBudget, selfHealLog } from '../common/Resilience';
-import { finiteDelay } from '../common/AsyncControl';
+import { finiteDelay, writeAllText } from '../common/AsyncControl';
 
 const LOG_NAME: string = 'vpn-test.log';
 const LOG_MAX_BYTES: number = 512 * 1024;
@@ -969,8 +969,10 @@ export default class VpnExtAbility extends VpnExtensionAbility {
             // 拿不到就保持原样
           }
           if (text !== this.lastTrafficText) {
-            this.lastTrafficText = text;
+            // 先落盘成功再记 lastTrafficText：写盘失败时不更新「上次已写内容」，
+            // 否则内容不变就不再重试，traffic.json 永远停在写失败前的那一刻（旧实现顺序相反）。
             writeTextAtomic(this.dirPath + '/traffic.json', text);
+            this.lastTrafficText = text;
           }
         }
         this.statsInFlight = false;
@@ -1027,8 +1029,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
             missing = true;
           }
           if (body !== this.lastProxiesText || missing) {
-            this.lastProxiesText = body;
+            // 写盘成功后才更新去重缓存：失败时下一轮仍会重试，不会永久停在旧快照。
             writeTextAtomic(this.dirPath + '/proxies.json', body);
+            this.lastProxiesText = body;
           }
         }
         this.proxiesInFlight = false;
@@ -1103,21 +1106,24 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       const prevRaw: string = fs.readTextSync(this.dirPath + '/delay-res.json');
       const prevObj: Record<string, Object> = JSON.parse(prevRaw) as Record<string, Object>;
       const prevId: number = Number((prevObj['id'] ?? 0).toString());
-      const prevDone: boolean = (prevObj['done'] ?? false).toString() === 'true';
+      // 上一轮已给出终态（完成/被取消/已过期）就不要再重放同一批。
+      const prevDone: boolean = (prevObj['done'] ?? false).toString() === 'true' ||
+        (prevObj['cancelled'] ?? false).toString() === 'true' || (prevObj['expired'] ?? false).toString() === 'true';
       if (prevId === id && prevDone) {
-        this.log('delay req already done, skipped');
+        this.log('delay req already finished, skipped');
         return;
       }
     } catch (e) {
       // 没有旧结果文件
     }
     // 扩展重建后 delayLastId 归零会重放上一次的 delay-req；时间戳太旧的直接丢掉。
-    // 必须补一条 done 终态：否则界面会一直轮询到自己的 deadline（N×13s+10s，可能几分钟）。
+    // 必须补一条终态：否则界面会一直轮询到自己的 deadline（N×13s+10s，可能几分钟）。
+    // expired=true 与 done=false 并存：界面据此区分「已过期」与「全部测完」，不再把过期当成功。
     if (ts > 0 && Date.now() - ts > 120000) {
       this.log('delay req expired, skipped');
       try {
         writeTextAtomic(this.dirPath + '/delay-res.json',
-          '{"id":' + id + ',"done":true,"results":[],"expired":true}');
+          '{"id":' + id + ',"done":false,"results":[],"expired":true}');
       } catch (e) {
         // ignore
       }
@@ -1143,7 +1149,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
           ',"results":[' + parts.join(',') + ']}');
       }
       if (cancelled) {
-        writeTextAtomic(resPath, '{"id":' + id + ',"done":true,"results":[' + parts.join(',') + ']}');
+        // 不伪装成完整结果：done=false + cancelled=true，界面停止等待并明确提示「测速被中断」。
+        writeTextAtomic(resPath, '{"id":' + id + ',"done":false,"cancelled":true,"results":[' + parts.join(',') + ']}');
         this.log('delay test cancelled (phase left RUNNING)');
       } else {
         this.log('delay test done: ' + names.length + ' node(s)');
@@ -1342,8 +1349,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         if (resp.responseCode === 200) {
           const body: string = resp.result.toString();
           if (body !== this.lastProvidersText) {
-            this.lastProvidersText = body;
+            // 写盘成功后才更新去重缓存：失败时下一轮仍会重试，不会永久停在旧快照。
             writeTextAtomic(this.dirPath + '/providers.json', body);
+            this.lastProvidersText = body;
           }
         }
       }).catch(() => {
@@ -1502,7 +1510,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       const line: string = '[' + new Date().toISOString() + '] ' + text + '\n';
       const file = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.APPEND);
       try {
-        fs.writeSync(file.fd, line);
+        // 短写保护：vpn-test.log 是扩展侧唯一的持久化取证日志，短写会让关键错误行缺半截。
+        writeAllText(file.fd, line);
       } finally {
         fs.closeSync(file);
       }

@@ -257,6 +257,9 @@ export function convertOvpnToSingBoxConfig(ovpnText: string, username: string, p
 
   let proto: string = 'udp';
   const servers: Record<string, Object>[] = [];
+  // 与 servers 一一对应的逐服务器协议：'' 表示该 remote 没写 proto，循环结束后统一回落到全局 proto。
+  // OpenVPN 的 `proto` 可以写在 `remote` 之后，旧实现在解析 remote 的当下就取 proto，会错误地写成默认 udp。
+  const remoteProto: string[] = [];
   let cipher: string = '';
   let dataCiphers: string[] = [];
   let fallback: string = '';
@@ -281,6 +284,8 @@ export function convertOvpnToSingBoxConfig(ovpnText: string, username: string, p
       }
       const s: Record<string, Object> = { 'server': host, 'server_port': port, 'network': proto };
       servers.push(s);
+      // OpenVPN 语法：remote host [port] [proto]。逐服务器 proto 优先级高于全局 proto。
+      remoteProto.push(tok.length > 3 ? normProto(tok[3]) : '');
     } else if (key === 'cipher' && tok.length > 1) {
       cipher = tok[1];
     } else if (key === 'data-ciphers' && tok.length > 1) {
@@ -304,6 +309,11 @@ export function convertOvpnToSingBoxConfig(ovpnText: string, username: string, p
 
   if (servers.length === 0) {
     throw new Error('没有找到 remote 服务器（不是有效的 .ovpn）');
+  }
+  // 解析完全部指令后全局 proto 才是最终值（兼容 proto 写在 remote 后面）；逐服务器显式 proto 保持不变。
+  for (let i = 0; i < servers.length; i++) {
+    // 非空：该 remote 自己声明的协议覆盖全局；为空：采用解析完全部指令后的最终全局 proto。
+    servers[i]['network'] = remoteProto[i] === '' ? proto : remoteProto[i];
   }
   if (blocks['ca'] === undefined && blocks['cert'] === undefined) {
     warnings.push('没有找到内嵌证书（<ca>/<cert>）');
@@ -422,7 +432,7 @@ export function convertOvpnToSingBoxConfig(ovpnText: string, username: string, p
   const summary: OvpnSummary = {
     server: servers[0]['server'] as string,
     port: servers[0]['server_port'] as number,
-    network: proto,
+    network: servers[0]['network'] as string,
     usedAuth: usedAuth
   };
   return { config: JSON.stringify(cfg, null, 2), summary: summary, warnings: warnings };

@@ -81,6 +81,10 @@ export class TailscaleNotifications {
   async tick(): Promise<void> {
     if (this.inFlight || !this.directory) { return; }
     this.inFlight = true;
+    // status 是否已成功取得并提交到 AppStorage（Busy/Badge）。之后的「通知发布」失败（撤回通知权限、
+    // WantAgent 请求拒绝等）属于次要故障，不能把已成功的任务忙碌状态/角标清空：旧实现统一 catch 复位为
+    // Busy=false、角标 ''，入口据此可能提前结束长时任务，界面角标也一直为空。
+    let statusLoaded: boolean = false;
     try {
       if (this.rootDirectory) {
         const directory: string = kernelDir(this.rootDirectory, getActiveKernel(this.rootDirectory));
@@ -96,6 +100,7 @@ export class TailscaleNotifications {
       const epoch: number = this.epoch;
       const result = await this.client.call('status');
       if (epoch !== this.epoch) { return; }
+      statusLoaded = true;
       this.onActivity();
       const failed: boolean = (result.Jobs ?? []).some((job: TailscaleJob) => job.Kind === 'send' && !!job.Error && job.Error !== 'Cancelled');
       const count: number = (result.Endpoints ?? []).reduce((sum: number, endpoint: TailscaleEndpoint) => sum + (endpoint.UnreadFileCount ?? 0), 0);
@@ -105,8 +110,10 @@ export class TailscaleNotifications {
       for (const endpoint of result.Endpoints ?? []) { await this.endpoint(endpoint); }
       for (const job of result.Jobs ?? []) { await this.job(job); }
     } catch (_) {
-      AppStorage.setOrCreate(this.directory.endsWith('/remote-control') ? 'tailscaleRemoteBusy' : 'tailscaleLocalBusy', false);
-      AppStorage.setOrCreate(this.directory.endsWith('/remote-control') ? 'tailscaleRemoteBadge' : 'tailscaleLocalBadge', '');
+      if (!statusLoaded) {
+        AppStorage.setOrCreate(this.directory.endsWith('/remote-control') ? 'tailscaleRemoteBusy' : 'tailscaleLocalBusy', false);
+        AppStorage.setOrCreate(this.directory.endsWith('/remote-control') ? 'tailscaleRemoteBadge' : 'tailscaleLocalBadge', '');
+      }
       this.onActivity();
     } finally { this.inFlight = false; }
   }
@@ -142,9 +149,15 @@ export class TailscaleNotifications {
           job.Name + ' → ' + job.PeerName + ' · ' + (job.Error || progress.toString() + '%'), 'inbox', job.ID, !job.Done);
       }
     }
-    if (job.Kind === 'ssh' && job.NoticeSerial > 0 && this.changed(job.ID + '-notice', job.NoticeSerial.toString())) {
+    if (job.Kind === 'ssh' && job.NoticeSerial > 0) {
+      // 只有「确实要发布」时才把 serial 记进 seen。旧顺序先 changed() 记账再判断是否前台可见：
+      // 用户正在前台看着终端时条件为假、不发通知，但 serial 已记为已见；随后切到后台，changed() 永远为 false，
+      // 这条 SSH 通知永远不会再提醒。语义是「用户没看到的才提醒」，不是「首次出现时若没看就永久丢弃」。
       const root: string = this.directory.split('/remote-control')[0].substring(0, this.directory.split('/remote-control')[0].lastIndexOf('/'));
-      if (isUiBackground(root) || Date.now() - (job.LastViewedAt ?? 0) > 3000) { await this.publish(job.ID + '-notice', job.Tag, job.Name, job.Notice, 'terminals', job.ID); }
+      if ((isUiBackground(root) || Date.now() - (job.LastViewedAt ?? 0) > 3000) &&
+        this.changed(job.ID + '-notice', job.NoticeSerial.toString())) {
+        await this.publish(job.ID + '-notice', job.Tag, job.Name, job.Notice, 'terminals', job.ID);
+      }
     }
     if (job.Kind === 'ssh' && job.Done && this.changed(job.ID + '-exit', 'done')) {
       const local: string = this.directory.split('/remote-control')[0];

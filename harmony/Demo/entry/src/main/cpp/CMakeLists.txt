@@ -53,10 +53,12 @@ target_link_libraries(kernel_official PUBLIC
     libace_napi.z.so
     libnet_connection.so
     libdl.so
+    # 与 entry 一致优先绑定本库符号：两个内核 .so 导出同名 N-API/Tailscale/bind 符号且各有独立的
+    # g_defaultNet，缺少 -Bsymbolic 时官方内核内部调用可能被先加载的 libentry.so 抢占。
+    "-Wl,-Bsymbolic"
     "-Wl,--whole-archive"
     sbbridge_official
-    "-Wl,--no-whole-archive"
-    "-Wl,-Bsymbolic")
+    "-Wl,--no-whole-archive")
 
 add_custom_command(TARGET kernel_official POST_BUILD
     COMMAND ${NODE_EXE} "${TOOLS_DIR}/patch-tls.js" "$<TARGET_FILE:kernel_official>"

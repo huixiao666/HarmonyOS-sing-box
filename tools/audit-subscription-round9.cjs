@@ -7,7 +7,7 @@ const { compiled } = require('./tailscale-test-support.cjs');
 const R = path.resolve(__dirname, '../harmony/Demo/entry/src/main/ets');
 const VALID_UUID = '11111111-2222-4333-8444-555555555555';
 
-let writeImpl = (fd, data) => fs.writeSync(fd, data);
+let writeImpl = (fd, data) => require('./tailscale-test-support.cjs').nodeWrite(fd, data);
 const fileIo = {
   OpenMode: { CREATE: 1, READ_WRITE: 2, TRUNC: 4 },
   accessSync: p => fs.existsSync(p),
@@ -38,6 +38,7 @@ function loadSubs() {
           } }
         };
       }
+      if (name === './AsyncControl') { return require('./tailscale-test-support.cjs').loadAsyncControl(fileIo); }
       throw new Error('Unexpected import ' + name);
     }
   }, 'Subscriptions');
@@ -216,14 +217,21 @@ check('static(两次调用输出一致，无节点 tag 污染)', () => {
       if (name === '@kit.ArkTS') {
         return {
           util: { TextDecoder: { create: (enc, opt) => { const impl = new TextDecoder(enc, opt); return { decodeToString: i => impl.decode(i) }; } }, generateRandomUUID: () => '00000000-0000-4000-8000-000000000000' },
-          buffer: {}
+          buffer: require('./tailscale-test-support.cjs').compatBuffer()
         };
       }
       if (name === '@kit.NetworkKit') { return { http: {} }; }
       if (name === '@kit.AbilityKit') { return {}; }
       if (name === '@kit.LocalizationKit') { return {}; }
       if (name === './VpnState') { return { VPN_DESIRED_FILE: 'vpn-desired.json', UI_BG_FILE: 'ui-bg' }; }
-      if (name === './AsyncControl') { return { PollGate: class {}, utf8LogTail: () => '' }; }
+      if (name === './AsyncControl') {
+        // r19：KernelConfig 现在从 AsyncControl 导入 writeAllBytesView 替代裸 writeSync(content.buffer)
+        return {
+          PollGate: class {}, utf8LogTail: () => '',
+          writeAllText: (fd, text) => { kio.writeSync(fd, text); return typeof text === 'string' ? Buffer.byteLength(text, 'utf8') : 0; },
+          writeAllBytesView: (fd, view) => { const b = Buffer.from(view.buffer, view.byteOffset, view.byteLength); kio.writeSync(fd, new Uint8Array(b).buffer); return b.length; }
+        };
+      }
       throw new Error('Unexpected import ' + name);
     }
   }, 'KernelConfig');

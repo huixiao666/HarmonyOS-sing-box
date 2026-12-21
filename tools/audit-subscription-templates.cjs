@@ -23,6 +23,7 @@ const mod = compiled(fs.readFileSync(path.join(R, 'common/Subscriptions.ets'), '
         } }
       };
     }
+    if (name === './AsyncControl') { return require('./tailscale-test-support.cjs').loadAsyncControl(fileIo); }
     throw new Error('Unexpected import ' + name);
   }
 }, 'Subscriptions');

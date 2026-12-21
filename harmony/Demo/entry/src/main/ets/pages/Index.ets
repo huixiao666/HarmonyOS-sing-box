@@ -35,7 +35,7 @@ import { watchdogLog, consumeRestartBudget,
 import { WarpEndpoint, WarpPoll, WARP_STATE_IDLE, WARP_STATE_RUNNING,
   WARP_STATE_DONE, WARP_STATE_FAILED, buildWarpMasqueConfig, resolveWarpConfigName } from '../common/Warp';
 import { BpSize, BreakpointWatcher, breakpointOf, screenWidthVp } from '../common/Breakpoints';
-import { PollGate, utf8LogTail } from '../common/AsyncControl';
+import { PollGate, utf8LogTail, writeAllText, writeAllBytesView } from '../common/AsyncControl';
 
 // 语义色全部走资源（base 为浅色、dark 为深色），跟随系统深浅色自动切换
 const BG: ResourceColor = $r('app.color.bg');
@@ -639,7 +639,9 @@ struct Index {
     }
     this.renderGate.resume();
     this.timerId = setInterval(() => {
-      if (this.renderGate.active && !this.uiBg && !this.disposed) {
+      // 不能再用缓存的 this.uiBg 当门禁：后台期间读到 true 后，回前台时没有别处复位它，
+      // 轮询会被永久卡死。是否后台交给 tick() 每次从 ui-bg 标记重新判断。
+      if (this.renderGate.active && !this.disposed) {
         this.tick();
       }
     }, 500);
@@ -3258,7 +3260,8 @@ struct Index {
       for (let i = 0; i < names.length; i++) {
         const p: string = path + '/' + names[i];
         try {
-          const st = fs.statSync(p);
+          // lstat 不跟随符号链接/目录联接：只统计该目录真正拥有的数据，避免把外部目标容量算进来或因循环链接递归
+          const st = fs.lstatSync(p);
           if (st.isDirectory()) {
             total += this.dirSize(p);
           } else {
@@ -3351,24 +3354,72 @@ struct Index {
     this.logSizeText = this.formatSize(total);
   }
 
+  /**
+   * 递归删除缓存目录下的一个条目；返回是否彻底删除。
+   * 目录必须自底向上逐层删（fileIo.rmdirSync 只能删空目录）；用 lstat 不跟随符号链接，避免误删链接指向的外部目录。
+   */
+  private removeCacheEntry(path: string, depth: number): boolean {
+    if (depth > 32) {
+      return false;
+    }
+    let isDir: boolean = false;
+    try {
+      isDir = fs.lstatSync(path).isDirectory();
+    } catch (e) {
+      return false;
+    }
+    if (!isDir) {
+      try {
+        fs.unlinkSync(path);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+    let names: string[] = [];
+    try {
+      names = fs.listFileSync(path);
+    } catch (e) {
+      return false;
+    }
+    let allOk: boolean = true;
+    for (let i = 0; i < names.length; i++) {
+      if (!this.removeCacheEntry(path + '/' + names[i], depth + 1)) {
+        allOk = false;
+      }
+    }
+    if (!allOk) {
+      // 有子项被占用：保留父目录，下次还能继续清
+      return false;
+    }
+    try {
+      fs.rmdirSync(path);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   private clearAppCache(): void {
     try {
       const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      const before: number = this.dirSize(ctx.cacheDir);
       const names: string[] = fs.listFileSync(ctx.cacheDir);
+      let failed: number = 0;
       for (let i = 0; i < names.length; i++) {
-        const p: string = ctx.cacheDir + '/' + names[i];
-        try {
-          if (fs.statSync(p).isDirectory()) {
-            fs.rmdirSync(p);
-          } else {
-            fs.unlinkSync(p);
-          }
-        } catch (e) {
-          // skip
+        if (!this.removeCacheEntry(ctx.cacheDir + '/' + names[i], 0)) {
+          failed++;
         }
       }
       this.computeCacheSize();
-      toast('缓存已清理');
+      const after: number = this.dirSize(ctx.cacheDir);
+      const freed: number = before > after ? before - after : 0;
+      if (failed === 0) {
+        toast('缓存已清理，释放 ' + this.formatSize(freed));
+      } else {
+        // 不再无条件报成功：被系统/内核占用的条目删不掉时如实告知，用户能看出缓存为何没降
+        toast('已清理部分缓存，释放 ' + this.formatSize(freed) + '，' + failed + ' 项被占用');
+      }
     } catch (e) {
       toast('清理失败：' + (e as Error).message);
     }
@@ -3384,32 +3435,42 @@ struct Index {
       'vpn-test.log', 'vpn-test.log.1', 'warp-trace.log', 'traffic.json', 'proxies.json', 'sub-error.log', 'ui-crash.log',
       'watchdog.log', 'vpn-selfheal.log'];
     let freed: number = 0;
+    let failed: number = 0;
     for (let i = 0; i < dirs.length; i++) {
       if (dirs[i].length === 0) {
         continue;
       }
       for (let k = 0; k < names.length; k++) {
         const p: string = dirs[i] + '/' + names[k];
+        let before: number = 0;
         try {
-          freed += fs.statSync(p).size;
+          before = fs.statSync(p).size;
         } catch (e) {
           continue;
         }
         try {
           if (names[k].endsWith('.log')) {
-            // 运行中的内核用 O_APPEND 持有 fd，截断后还能继续写；删除会导致新日志写不进来
+            // 运行中的内核用 O_APPEND 持有 fd，截断后还能继续写；删除会让新日志写不进来。
+            // closeSync 抛错说明截断结果不可确认：抛出后由外层计入 failed，不计入释放量。
             const f = fs.openSync(p, fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
             fs.closeSync(f);
           } else {
             fs.unlinkSync(p);
           }
+          // 只有操作真正成功才计入释放量：旧实现先累加 stat.size 再尝试删除，
+          // 文件被占用/权限失败时仍提示「已清理日志 X」，容量其实没降。
+          freed += before > 0 ? before : 0;
         } catch (e) {
-          // 单个失败跳过
+          failed++;
         }
       }
     }
     this.computeDataSize();
-    toast('已清理日志 ' + this.formatSize(freed));
+    if (failed === 0) {
+      toast('已清理日志 ' + this.formatSize(freed));
+    } else {
+      toast('已清理部分日志，释放 ' + this.formatSize(freed) + '，' + failed.toString() + ' 个文件未能清理');
+    }
   }
 
   /** 把内置 rawfile/abc 下的规则集全部写回工作目录，返回写入个数 */
@@ -3439,7 +3500,8 @@ struct Index {
         const f = fs.openSync(dir + '/' + names[i],
           fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
         try {
-          fs.writeSync(f.fd, raw.buffer);
+          // 规则集字节完整写入（短写循环 + 只写视图有效范围）才算恢复成功
+          writeAllBytesView(f.fd, raw);
           ok++;
         } finally {
           fs.closeSync(f);
@@ -3572,6 +3634,8 @@ struct Index {
 
   /** 把工作目录里的文件导出到用户选择的位置（系统保存面板，默认下载目录） */
   private async exportFile(rel: string): Promise<void> {
+    let targetUri: string = '';
+    let targetTouched: boolean = false;
     try {
       const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
       const src: string = this.ctxDir() + '/' + rel;
@@ -3583,20 +3647,24 @@ struct Index {
       if (uris.length === 0) {
         return;
       }
+      targetUri = uris[0];
       // 先试 copyFileSync：由系统按流复制，不把整文件读进 ArkTS 堆。
       // 旧实现先 new ArrayBuffer(size) 再尝试复制，导出几百 MB 的备份/日志会直接 OOM。
       let wrote: boolean = false;
       try {
-        fs.copyFileSync(src, uris[0]);
+        targetTouched = true;
+        fs.copyFileSync(src, targetUri);
         wrote = true;
       } catch (e) {
         wrote = false;
       }
       if (!wrote) {
-        // 逐块复制（1 MB/块）：既避免大文件占满内存，也保证两个 fd 都必然关闭
+        // 逐块复制（1 MB/块）：既避免大文件占满内存，也保证两个 fd 都必然关闭。
+        // fs.writeSync 可能短写（只写请求的一部分并返回实际字节数）：必须按返回值推进，
+        // 旧实现忽略返回值，即使只写出 77 KB 也按「复制完成」报成功，留下截断文件。
         const rf = fs.openSync(src, fs.OpenMode.READ_ONLY);
         try {
-          const df = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+          const df = fs.openSync(targetUri, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
           try {
             const size: number = fs.statSync(rf.fd).size;
             const chunk: number = 1024 * 1024;
@@ -3608,7 +3676,14 @@ struct Index {
               if (read <= 0) {
                 break;
               }
-              fs.writeSync(df.fd, buf.slice(0, read));
+              let chunkWritten: number = 0;
+              while (chunkWritten < read) {
+                const n: number = fs.writeSync(df.fd, buf.slice(chunkWritten, read));
+                if (n <= 0) {
+                  throw new Error('写入目标文件失败');
+                }
+                chunkWritten += n;
+              }
               offset += read;
             }
             wrote = offset >= size;
@@ -3621,6 +3696,14 @@ struct Index {
       }
       toast(wrote ? ('已导出：' + parts[parts.length - 1]) : '导出失败');
     } catch (e) {
+      // 回退分块写失败时不要留下半截文件：它看起来像导出的配置，实际无法解析。
+      if (targetTouched && targetUri.length > 0) {
+        try {
+          fs.unlinkSync(targetUri);
+        } catch (e2) {
+          // picker URI 不允许删除时保持原样
+        }
+      }
       toast('导出失败');
     }
   }
@@ -3758,7 +3841,7 @@ struct Index {
       const f = fs.openSync(dir + '/config.json',
         fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
       try {
-        fs.writeSync(f.fd, cfgText);
+        writeAllText(f.fd, cfgText);
       } finally {
         fs.closeSync(f);
       }
@@ -7487,6 +7570,9 @@ struct Index {
     return $r('app.color.log_error');
   }
 
+  /** 最近一批扩展测速是否被中断/过期（而非测完所有节点） */
+  private delayBatchInterrupted: boolean = false;
+
   /** 并发测试当前策略组里的所有节点，结果写回 this.nodes */
   private async testGroupDelays(): Promise<void> {
     const targets: string[] = this.groupItems(this.pickedGroup);
@@ -7546,6 +7632,8 @@ struct Index {
         const got: number = await this.testViaExtension([name]);
         if (got > 0) {
           toast(name + '：' + this.nodeDelay(name) + ' ms');
+        } else if (this.delayBatchInterrupted) {
+          toast(name + '：测速被中断（扩展重启或请求过期），请重试');
         } else {
           toast(name + '：测试失败');
         }
@@ -7602,7 +7690,13 @@ struct Index {
           }
         }
       }
-      toast(got > 0 ? '测速完成（' + got + '/' + targets.length + ' 成功）' : '测速失败，请稍后重试');
+      if (this.vpnOn && this.delayBatchInterrupted) {
+        // 扩展自愈/停止或请求过期会提前结束本批：区分于「全部测完」与「单节点失败」。
+        toast(got > 0 ? ('测速被中断：已测 ' + got + '/' + targets.length + ' 个，其余请重试')
+          : '测速被中断（扩展重启或请求过期），请稍后重试');
+      } else {
+        toast(got > 0 ? '测速完成（' + got + '/' + targets.length + ' 成功）' : '测速失败，请稍后重试');
+      }
     } finally {
       this.testingDelay = false;
     }
@@ -7617,6 +7711,7 @@ struct Index {
   private async testViaExtension(targets: string[]): Promise<number> {
     const dir: string = this.ctxDir();
     const now: number = Date.now();
+    this.delayBatchInterrupted = false;
     // 严格单调递增，避免同一毫秒内两批测速撞 id 被扩展当重复请求丢掉
     const id: number = this.nextActionId();
     // ts：扩展重建后可用它丢掉上一轮遗留的旧测速请求（避免重放 + 占住 delayInFlight）
@@ -7672,6 +7767,11 @@ struct Index {
         }
         applied = Math.max(applied, arr.length);
         done = (obj['done'] ?? false).toString() === 'true';
+        // 扩展在自愈/停止时中断了本批测速（或请求已过期）：也是终态，停止等待并明确区分于「全部成功」。
+        if ((obj['cancelled'] ?? false).toString() === 'true' || (obj['expired'] ?? false).toString() === 'true') {
+          this.delayBatchInterrupted = true;
+          done = true;
+        }
       } catch (e) {
         // 扩展正在写这个文件，下一轮再读
       }
@@ -7730,7 +7830,8 @@ struct Index {
       const file = fs.openSync(this.ctxDir() + '/dashboard.json',
         fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
       try {
-        fs.writeSync(file.fd, JSON.stringify(obj));
+        // 即使有原子写落盘，写满全部字节才算保存成功（TRUNC 后短写会留下半截 JSON）
+        writeAllText(file.fd, JSON.stringify(obj));
       } finally {
         fs.closeSync(file);
       }
@@ -7844,9 +7945,13 @@ struct Index {
    * （比如订阅名填 subscriptions → 生成 subscriptions.json 后被账本覆盖）。
    */
   private isReservedConfigName(name: string): boolean {
-    const base: string = name.endsWith('.json') ? name.substring(0, name.length - 5) : name;
+    // 与 ConfigFiles.RESERVED_CONFIG_BASES / Subscriptions.RESERVED_CONFIG_BASES 保持同一清单：
+    // 大小写不敏感（Windows/跨平台同步目录可能忽略大小写），带不带 .json 都认。
+    // 漏掉 tailscale-terminal 会让同名配置覆盖终端偏好文件。
+    const lower: string = name.toLowerCase();
+    const base: string = lower.endsWith('.json') ? lower.substring(0, lower.length - 5) : lower;
     const reserved: string[] = ['traffic', 'vpn-config', 'kernel-config', 'dashboard', 'subscriptions',
-      'vpn-active', 'ui-settings', 'proxies', 'vpn-state', 'delay-req', 'delay-res',
+      'vpn-active', 'ui-settings', 'tailscale-terminal', 'proxies', 'vpn-state', 'delay-req', 'delay-res',
       'warp-masque-identity', 'log-level', 'providers', 'action-req', 'action-res',
       'recovery', 'vpn-desired', 'restart-budget-ui', 'restart-budget-ext', 'restart-budget-watchdog',
       'kernel', 'clash-config', 'clash-secret', 'vpn-restarts'];
@@ -8112,10 +8217,19 @@ struct Index {
       if (uris.length === 0) {
         return;
       }
-      const content: string = this.readUriText(uris[0]);
       const maxBytes: number = 8 * 1024 * 1024;
-      if (content.length > maxBytes) {
+      const content: string = this.readUriText(uris[0], maxBytes);
+      // String.length 是 UTF-16 码元数；中文/emoji 在 UTF-8 中占 3~4 字节，必须按真实落盘字节判断。
+      const contentBytes: number = new util.TextEncoder().encodeInto(content).byteLength;
+      if (contentBytes > maxBytes) {
         toast('导入失败：配置文件过大（上限 8 MB）');
+        return;
+      }
+      // 与编辑器保存同一套结构校验：语法合法但 inbounds/outbounds 结构损坏的配置
+      // 不能直接设为激活配置，否则要到点启动时才失败。
+      const structural: string = validateKernelConfig(content);
+      if (structural.length > 0) {
+        toast('导入失败：' + structural);
         return;
       }
       const parsed: Record<string, Object> = JSON.parse(content) as Record<string, Object>;
@@ -8190,38 +8304,71 @@ struct Index {
   }
 
   // ---------------- 订阅 ----------------
+  /** ensureProviderFiles 重入保护：连点「订阅管理」不应并发跑两轮下载 */
+  private ensuringProviders: boolean = false;
+
+  /**
+   * 打开订阅页。旧实现先 await ensureProviderFiles()（逐条串行补下载，坏链接每条可能挂满 45s）
+   * 再 openSubPage：期间界面没有任何变化。现在先展示已有状态与页面，再在后台补缺失的 provider。
+   */
   private async openSubscriptions(): Promise<void> {
     this.subs = loadSubscriptions(this.ctxDir());
-    await this.ensureProviderFiles();
     this.rebuildSubscriptionConfigs();
     this.subUsage = [];
     this.subUsageLoaded = false;
     this.openSubPage('subscriptions');
     this.loadSubUsage();
+    await this.ensureProviderFiles();
   }
 
   /** 订阅原文缺失时补下载（local provider 必须有文件，否则内核启动会失败） */
   private async ensureProviderFiles(): Promise<void> {
-    for (let i = 0; i < this.subs.length; i++) {
-      const item: SubItem = this.subs[i];
-      let path: string = '';
-      try {
-        path = providerFilePath(this.ctxDir(), item);
-        if (fs.accessSync(path)) {
-          continue;
+    if (this.ensuringProviders || this.subBusy) {
+      return;
+    }
+    this.ensuringProviders = true;
+    try {
+      // 遍历快照：下载是 await，期间用户可能删除/新增订阅（this.subs 会被整体替换）。
+      const snapshot: SubItem[] = this.subs.slice(0);
+      for (let i = 0; i < snapshot.length; i++) {
+        if (this.disposed) {
+          return;
         }
-      } catch (e) {
-        // 没文件，往下补
+        const item: SubItem = snapshot[i];
+        let path: string = '';
+        try {
+          path = providerFilePath(this.ctxDir(), item);
+          if (fs.accessSync(path)) {
+            continue;
+          }
+        } catch (e) {
+          // 没文件，往下补
+        }
+        try {
+          const dl = await downloadSubscription(item.url);
+          if (this.disposed) {
+            return;
+          }
+          // 下载在途期间该订阅可能已被删除或替换（同名新 URL）：只按旧对象无条件写盘会把已删订阅的
+          // provider 文件「复活」成孤儿。必须仍在当前账本且 url 一致才落盘。
+          const still: SubItem | undefined = this.subs.find((entry: SubItem) =>
+            entry.name === item.name && entry.config === item.config && entry.url === item.url);
+          if (!still || providerFilePath(this.ctxDir(), still) !== path) {
+            continue;
+          }
+          writeProviderFile(this.ctxDir(), still, dl.content);
+          this.markSubUpdated(still);
+          this.applySubUsage(still, dl.usage);
+        } catch (e) {
+          if (this.disposed) {
+            return;
+          }
+          this.writeTo('sub-error.log', 'fail ' + item.name + ' err=' + (e as Error).message);
+          toast(item.name + ' 订阅下载失败：' + (e as Error).message);
+        }
       }
-      try {
-        const dl = await downloadSubscription(item.url);
-        writeProviderFile(this.ctxDir(), item, dl.content);
-        this.markSubUpdated(item);
-        this.applySubUsage(item, dl.usage);
-      } catch (e) {
-        this.writeTo('sub-error.log', 'fail ' + item.name + ' err=' + (e as Error).message);
-        toast(item.name + ' 订阅下载失败：' + (e as Error).message);
-      }
+    } finally {
+      this.ensuringProviders = false;
     }
   }
 
@@ -8381,11 +8528,21 @@ struct Index {
       // 与订阅公共模块共用严格口径：脏值回退 24h、0 抬到 1h、超大钳到一年。
       const h: number = Number.parseInt(normalizeInterval(s.interval), 10);
       const intervalMs: number = h * 3600 * 1000;
-      const autoKey: string = s.name + '|' + s.config;
+      // 与 updateSubscription 的防重入 key 同口径（含 url）：同名 + 新 URL 的重建订阅不应被旧尝试记录挡住。
+      const autoKey: string = s.name + '|' + s.url + '|' + s.config;
       if (now - last >= intervalMs && this.subAutoTried.indexOf(autoKey) < 0) {
-        // 本会话只自动尝试一次，失败后不再每分钟重试（避免反复 toast / 耗流量）
+        // 本会话只自动尝试一次，失败后不再每分钟重试（避免反复 toast / 耗流量）。
+        // 但旧实现在调用前就记下额度：若此时用户正手动更新同一订阅，updateSubscription 被防重入挡掉，
+        // 额度却被白白消耗，本会话再也不会自动更新。现在依据返回值：只有真正发起过才保留记录。
         this.subAutoTried.push(autoKey);
-        this.updateSubscription(s);
+        this.updateSubscription(s, s.mode ?? 'nodes', true).then((result: string) => {
+          if (result === 'busy' || result === 'stale') {
+            const at: number = this.subAutoTried.indexOf(autoKey);
+            if (at >= 0) {
+              this.subAutoTried.splice(at, 1);
+            }
+          }
+        });
       }
     }
   }
@@ -8450,7 +8607,8 @@ struct Index {
         if (this.vpnOn) {
           u = vpnProvidersRaw.length > 0 ? parseSubscriptionUsage(vpnProvidersRaw, items[i].tag) : null;
         } else {
-          u = await fetchSubscriptionUsage(this.apiBase, items[i].tag);
+          // 本机内核的 Clash API 带随机 secret（normalizeLocalConfig 注入），必须附带鉴权头，否则恒 401。
+          u = await fetchSubscriptionUsage(this.apiBase, items[i].tag, this.clashHeaders());
           if (this.disposed) {
             return;
           }
@@ -8461,7 +8619,9 @@ struct Index {
         continue;
       }
       const used: number = u.upload + u.download;
-      let s: string = '已用 ' + formatBytes(used) + ' / ' + formatBytes(u.total);
+      // formatBytes(0) 返回占位符 '—'（已有回归锁定其行为）；用量为 0 是有效数值，这里单独显示 0 B。
+      const usedText: string = used === 0 ? '0 B' : formatBytes(used);
+      let s: string = '已用 ' + usedText + ' / ' + formatBytes(u.total);
       if (u.expire > 0) {
         const d: Date = new Date(u.expire * 1000);
         s += ' · ' + d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate() + ' 到期';
@@ -8726,15 +8886,29 @@ struct Index {
     }
   }
 
-  private async updateSubscription(item: SubItem, mode: string = item.mode ?? 'nodes'): Promise<void> {
+  /**
+   * 更新一条订阅（下载 → 校验 → 原子提交 config/provider/账本，失败逆序回滚）。
+   * 返回 'done' 成功；'busy' 同一订阅已有更新在进行（本次被防重入挡掉，未发起任何操作）；
+   * 'failed' 失败已回滚/回退；'stale' 下载期间订阅被删除或替换、或内核目录已切换，结果作废。
+   * autoUpdateDueSubs 依赖该结果区分「真正尝试过」与「被挡掉」，后者不应消耗本会话的自动更新额度。
+   */
+  private async updateSubscription(item: SubItem, mode: string = item.mode ?? 'nodes',
+    auto: boolean = false): Promise<string> {
     // 防重入：自动更新与手动「立即更新」可能撞在一起（同一订阅下载两次、写盘互相覆盖）
     // 同名订阅可对应不同 config（旧账本脏数据）：key 加入 config 维度避免互相阻塞。
     const key: string = item.name + '|' + item.url + '|' + item.config;
     if (this.subUpdating.indexOf(key) >= 0) {
-      return;
+      // 旧实现在此静默 return：自动更新已消耗「本会话只试一次」的额度却没有真的更新；
+      // 用户切换订阅模式时也无任何提示。非自动调用给可见反馈。
+      if (!auto) {
+        toast('「' + item.name + '」正在更新，请稍后再试');
+      }
+      return 'busy';
     }
     this.subUpdating.push(key);
-    toast('正在更新 ' + item.name + '…');
+    if (!auto) {
+      toast('正在更新 ' + item.name + '…');
+    }
     const directory: string = this.ctxDir();
     const configPath: string = directory + '/' + item.config;
     const providerPath: string = providerFilePath(directory, item);
@@ -8753,7 +8927,7 @@ struct Index {
       // 下载期间用户可能已删除这条订阅、或删掉后又新建了同名但不同 URL 的订阅：
       // 只按 name 判会把旧内容写进新订阅的配置/provider。改成 name+config+url 都要对上。
       const current: SubItem | undefined = this.subs.find((entry: SubItem) => entry.name === item.name && entry.config === item.config);
-      if (!current || current.url !== item.url || directory !== this.ctxDir()) { return; }
+      if (!current || current.url !== item.url || directory !== this.ctxDir()) { return 'stale'; }
       const next: SubItem = { name: current.name, url: current.url, tag: current.tag, config: current.config, interval: current.interval, mode: mode };
       next.updatedAt = Date.now();
       // 时间与用量和新 provider/config 一起只提交一次账本，避免三次写入互相覆盖/半成功。
@@ -8769,6 +8943,15 @@ struct Index {
       } catch (_) { /* 配置可能被手工删除，按需要重建处理 */ }
       const providerOnly: boolean = mode === 'nodes' && (current.mode ?? 'nodes') === 'nodes' &&
         !this.isOfficialKernel() && configExists;
+      if (providerOnly) {
+        // 纯 provider 热更新不重新渲染配置，但同样要校验下载内容确实是可解析的节点：
+        // 否则 HTTP 200 的网页/乱码/空 base64 会直接把原本可用的 provider 覆盖掉，内核重载后节点清空，
+        // 界面却提示「已更新」。与新增订阅走同一口径（parseNodeLinks 至少 1 个节点），不通过则抛错→回滚。
+        const parsedNodes: Record<string, Object>[] = parseNodeLinks(content);
+        if (parsedNodes.length === 0) {
+          throw new Error('订阅内容中没有可解析的节点（请检查链接或订阅格式）；已保留旧节点');
+        }
+      }
       // 失败回滚：写任何文件前先备份旧内容；任一步失败按逆序恢复，避免 provider 已换新、
       // 配置/账本仍是旧的半成功状态（内核重载时节点与规则不匹配）。
       if (!providerOnly) {
@@ -8806,12 +8989,13 @@ struct Index {
       try { if (providerBackedUp && fs.accessSync(providerBackupPath)) { fs.unlinkSync(providerBackupPath); } } catch (_) { /* 备份清理失败不影响结果 */ }
       toast('已更新 ' + current.name + (providerOnly ? '，内核会自动重载（不生效就重启服务）' : '，重启服务后生效'));
       this.loadSubUsage();
+      return 'done';
     } catch (e) {
       const message: string = (e as Error).message;
       if (committed) {
         // 账本已提交，不能再用旧文件回滚导致磁盘与账本错配。
         toast('更新已保存，但刷新界面失败：' + message);
-        return;
+        return 'done';
       }
       // 逆序回滚：恢复 provider、配置旧内容；账本回退为更新前条目。
       let keepProviderBackup: boolean = false;
@@ -8848,6 +9032,7 @@ struct Index {
       } else {
         toast('更新失败：' + message);
       }
+      return 'failed';
     } finally {
       const idx: number = this.subUpdating.indexOf(key);
       if (idx >= 0) {
@@ -8868,15 +9053,28 @@ struct Index {
       if (uris.length === 0) {
         return;
       }
+      const bytes: Uint8Array = new util.TextEncoder().encodeInto(content);
+      const expectedBytes: number = content.length === 0 ? 0 : bytes.byteLength;
       const out = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      // fs.writeSync(string) 返回的是「实际写入的字节数」，不是 JS 字符串长度：
+      // 旧实现拿它和 content.length（UTF-16 码元数）比较，任何含中文/emoji 的配置
+      // 都会在完整写出后被误判为「写入不完整」；而且单次写可能短写，必须循环写余量。
       let writtenChars: number = 0;
       try {
-        writtenChars = fs.writeSync(out.fd, content);
+        while (writtenChars < expectedBytes) {
+          const remaining: ArrayBuffer = bytes.buffer.slice(bytes.byteOffset + writtenChars,
+            bytes.byteOffset + expectedBytes);
+          const n: number = fs.writeSync(out.fd, remaining);
+          if (n <= 0) {
+            break;
+          }
+          writtenChars += n;
+        }
       } finally {
         fs.closeSync(out);
       }
-      if (writtenChars !== content.length) {
-        throw new Error('写入不完整：' + writtenChars.toString() + '/' + content.length.toString() + ' 字符');
+      if (writtenChars !== expectedBytes) {
+        throw new Error('写入不完整：' + writtenChars.toString() + '/' + expectedBytes.toString() + ' 字节');
       }
       toast('已导出到所选位置');
     } catch (e) {
@@ -8884,13 +9082,30 @@ struct Index {
     }
   }
 
-  private readUriText(uri: string): string {
+  private readUriText(uri: string, maxBytes: number = 16 * 1024 * 1024): string {
     const file = fs.openSync(uri, fs.OpenMode.READ_ONLY);
     try {
       const stat = fs.statSync(file.fd);
-      const buf: ArrayBuffer = new ArrayBuffer(stat.size);
-      fs.readSync(file.fd, buf);
-      return util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf));
+      const size: number = Number.isFinite(stat.size) && stat.size > 0 ? stat.size : 0;
+      // 分享/选择面板可能返回任意大小的文件：先看 stat，避免 new ArrayBuffer(size) 直接 OOM。
+      if (size > maxBytes) {
+        throw new Error('文件过大（上限 ' + Math.floor(maxBytes / 1024 / 1024).toString() + ' MB）');
+      }
+      const buf: ArrayBuffer = new ArrayBuffer(size);
+      // 单次 readSync 可能短读（文件系统/URI 只返回一部分）：循环读满或读到 EOF，
+      // 只解码实际读到的字节，避免尾部 0 字节变成 \u0000 或内容被悄悄截断。
+      let offset: number = 0;
+      while (offset < size) {
+        const want: number = Math.min(1024 * 1024, size - offset);
+        const part: ArrayBuffer = new ArrayBuffer(want);
+        const n: number = fs.readSync(file.fd, part);
+        if (n <= 0) {
+          break;
+        }
+        new Uint8Array(buf, offset, n).set(new Uint8Array(part, 0, n));
+        offset += n;
+      }
+      return util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf, 0, offset));
     } finally {
       fs.closeSync(file);
     }
@@ -9011,12 +9226,22 @@ struct Index {
       cfg = undefined;
     }
     if (cfg !== undefined) {
-      const arr: Object[] = (cfg['outbounds'] as Object[]) ?? [];
+      // outbounds/providers 来自用户可编辑的配置：可能是非数组（对象/字符串），
+      // 数组里也可能混进 null/标量（手写配置、导入外部配置）。旧实现直接 `as Object[]`
+      // 再 `arr[i]['tag']`，遇到 null 元素会抛 TypeError，而本方法在 .onAppear 初始化链里
+      // 没有 try 包裹 —— 一次抛错就会让后面的设置加载/轮询启动全部跳过，页面卡在初始态。
+      const rawOutbounds: Object | undefined = cfg['outbounds'];
+      const arr: Object[] = Array.isArray(rawOutbounds) ? rawOutbounds as Object[] : [];
       this.collectNodeServers(arr, '', list);
 
-      const provs: Object[] = (cfg['providers'] as Object[]) ?? [];
+      const rawProvs: Object | undefined = cfg['providers'];
+      const provs: Object[] = Array.isArray(rawProvs) ? rawProvs as Object[] : [];
       for (let i = 0; i < provs.length; i++) {
-        const prov: Record<string, Object> = provs[i] as Record<string, Object>;
+        const provRaw: Object | undefined = provs[i];
+        if (provRaw === null || provRaw === undefined || typeof provRaw !== 'object' || Array.isArray(provRaw)) {
+          continue;
+        }
+        const prov: Record<string, Object> = provRaw as Record<string, Object>;
         const ptag: string = prov['tag'] !== undefined ? prov['tag'].toString() : '';
         const path: string = prov['path'] !== undefined ? prov['path'].toString() : '';
         if (ptag.length === 0 || path.length === 0) {
@@ -9037,7 +9262,12 @@ struct Index {
 
   private collectNodeServers(arr: Object[], prefix: string, list: NodeServer[]): void {
     for (let i = 0; i < arr.length; i++) {
-      const rec: Record<string, Object> = arr[i] as Record<string, Object>;
+      // 数组元素未必是对象：null / 数字 / 字符串都会让 rec['tag'] 抛错或产生幽灵节点，直接跳过
+      const item: Object | undefined = arr[i];
+      if (item === null || item === undefined || typeof item !== 'object' || Array.isArray(item)) {
+        continue;
+      }
+      const rec: Record<string, Object> = item as Record<string, Object>;
       const tag: string = rec['tag'] !== undefined ? rec['tag'].toString() : '';
       const server: string = rec['server'] !== undefined ? rec['server'].toString() : '';
       const port: string = rec['server_port'] !== undefined ? rec['server_port'].toString() : '';
@@ -9252,74 +9482,120 @@ struct Index {
       raw = '';
     }
     this.buildConnList(raw);
+    // 流量详情面板打开时同步重算按目标聚合：tick 每 2 秒刷新 connList，旧实现只更新了连接列表，
+    // 聚合行数值/排序保持打开瞬间的快照，必须手动点「刷新」才变。
+    if (this.showTraffic) {
+      this.buildTrafficRows();
+    }
   }
 
   private buildConnList(raw: string): void {
     const list: ConnDetail[] = [];
+    let parsedOk: boolean = false;
     if (raw !== '') {
       try {
-        const obj: ConnResp = JSON.parse(raw) as ConnResp;
-        this.tunUpTotal = obj.uploadTotal ?? 0;
-        this.tunDownTotal = obj.downloadTotal ?? 0;
-        const arr: ConnItem[] = Array.isArray(obj.connections) ? obj.connections : [];
-        for (let i = 0; i < arr.length && i < 200; i++) {
-          const item: ConnItem = arr[i];
-          const meta: ConnMeta = item.metadata ?? {} as ConnMeta;
-          const destIP: string = meta.destinationIP ?? '';
-          const destPort: string = meta.destinationPort ?? '';
-          const host: string = meta.host !== undefined && meta.host !== ''
-            ? meta.host : (destIP + ':' + destPort);
-          const chain: string[] = item.chains ?? [];
-          list.push({
-            id: item.id ?? '',
-            host: host,
-            chain: chain.join(' → '),
-            upload: item.upload ?? 0,
-            download: item.download ?? 0,
-            network: meta.network ?? '',
-            type: meta.type ?? '',
-            sourceIP: meta.sourceIP ?? '',
-            sourcePort: meta.sourcePort ?? '',
-            destIP: destIP,
-            destPort: destPort,
-            rule: item.rule ?? '',
-            rulePayload: item.rulePayload ?? '',
-            start: item.start ?? '',
-            processPath: meta.processPath ?? ''
-          });
-        }
-        const tunnelRows: ConnDetail[] = [];
-        const names: string[] = [];
-        const leaf: string = this.currentLeaf();
-        if (leaf.length > 0) {
-          names.push(leaf);
-        }
-        for (let i = 0; i < list.length; i++) {
-          const parts: string[] = list[i].chain.split(' → ');
-          for (let j = 0; j < parts.length; j++) {
-            if (names.indexOf(parts[j]) < 0) {
-              names.push(parts[j]);
+        const parsedRoot: Object = JSON.parse(raw) as Object;
+        if (parsedRoot !== null && parsedRoot !== undefined && typeof parsedRoot === 'object' &&
+          !Array.isArray(parsedRoot)) {
+          parsedOk = true;
+          const obj: Record<string, Object> = parsedRoot as Record<string, Object>;
+          const textOf = (rec: Record<string, Object>, key: string): string => {
+            const v: Object | undefined = rec[key];
+            return v === undefined || v === null ? '' : v.toString();
+          };
+          const numOf = (rec: Record<string, Object>, key: string): number => {
+            const v: Object | undefined = rec[key];
+            if (v === undefined || v === null) {
+              return 0;
+            }
+            const n: number = Number(v.toString());
+            return Number.isFinite(n) ? n : 0;
+          };
+          this.tunUpTotal = numOf(obj, 'uploadTotal');
+          this.tunDownTotal = numOf(obj, 'downloadTotal');
+          const rawConns: Object | undefined = obj['connections'];
+          const arr: Object[] = Array.isArray(rawConns) ? rawConns as Object[] : [];
+          for (let i = 0; i < arr.length && list.length < 200; i++) {
+            const rawItem: Object | undefined = arr[i];
+            // traffic.json 可能来自内核错误页/半写文件：数组元素可能是 null/标量，
+            // metadata/chains 也可能是错误类型；逐项校验，单条坏数据不能让整张连接列表消失。
+            if (rawItem === null || rawItem === undefined || typeof rawItem !== 'object' ||
+              Array.isArray(rawItem)) {
+              continue;
+            }
+            const item: Record<string, Object> = rawItem as Record<string, Object>;
+            let meta: Record<string, Object> = {};
+            const rawMeta: Object | undefined = item['metadata'];
+            if (rawMeta !== undefined && rawMeta !== null && typeof rawMeta === 'object' &&
+              !Array.isArray(rawMeta)) {
+              meta = rawMeta as Record<string, Object>;
+            }
+            const destIP: string = textOf(meta, 'destinationIP');
+            const destPort: string = textOf(meta, 'destinationPort');
+            const metaHost: string = textOf(meta, 'host');
+            const host: string = metaHost.length > 0 ? metaHost : (destIP + ':' + destPort);
+            const chainNames: string[] = [];
+            const rawChains: Object | undefined = item['chains'];
+            if (Array.isArray(rawChains)) {
+              const chainArr: Object[] = rawChains as Object[];
+              for (let j = 0; j < chainArr.length; j++) {
+                const rawName: Object | undefined = chainArr[j];
+                if (typeof rawName === 'string' && (rawName as string).length > 0) {
+                  chainNames.push(rawName as string);
+                }
+              }
+            }
+            list.push({
+              id: textOf(item, 'id'),
+              host: host,
+              chain: chainNames.join(' → '),
+              upload: numOf(item, 'upload'),
+              download: numOf(item, 'download'),
+              network: textOf(meta, 'network'),
+              type: textOf(meta, 'type'),
+              sourceIP: textOf(meta, 'sourceIP'),
+              sourcePort: textOf(meta, 'sourcePort'),
+              destIP: destIP,
+              destPort: destPort,
+              rule: textOf(item, 'rule'),
+              rulePayload: textOf(item, 'rulePayload'),
+              start: textOf(item, 'start'),
+              processPath: textOf(meta, 'processPath')
+            });
+          }
+          const tunnelRows: ConnDetail[] = [];
+          const names: string[] = [];
+          const leaf: string = this.currentLeaf();
+          if (leaf.length > 0) {
+            names.push(leaf);
+          }
+          for (let i = 0; i < list.length; i++) {
+            const parts: string[] = list[i].chain.split(' → ');
+            for (let j = 0; j < parts.length; j++) {
+              if (parts[j].length > 0 && names.indexOf(parts[j]) < 0) {
+                names.push(parts[j]);
+              }
             }
           }
-        }
-        const added: string[] = [];
-        for (let i = 0; i < this.nodeServers.length; i++) {
-          const ns: NodeServer = this.nodeServers[i];
-          if (names.indexOf(ns.name) < 0 || added.indexOf(ns.addr) >= 0) {
-            continue;
+          const added: string[] = [];
+          for (let i = 0; i < this.nodeServers.length; i++) {
+            const ns: NodeServer = this.nodeServers[i];
+            if (names.indexOf(ns.name) < 0 || added.indexOf(ns.addr) >= 0) {
+              continue;
+            }
+            added.push(ns.addr);
+            tunnelRows.push(this.makeTunnelRow(ns.addr, ns.name));
           }
-          added.push(ns.addr);
-          tunnelRows.push(this.makeTunnelRow(ns.addr, ns.name));
+          if (tunnelRows.length === 0) {
+            tunnelRows.push(this.makeTunnelRow('—', ''));
+          }
+          this.connList = tunnelRows.concat(list);
         }
-        if (tunnelRows.length === 0) {
-          tunnelRows.push(this.makeTunnelRow('—', ''));
-        }
-        this.connList = tunnelRows.concat(list);
       } catch (e) {
-        // ignore
+        parsedOk = false;
       }
     }
-    if (raw === '') {
+    if (!parsedOk) {
       this.connList = [this.makeTunnelRow('—', '')];
     }
     this.connUpdatedAt = this.hms();
@@ -10107,10 +10383,10 @@ struct Index {
     if (this.showWarp && this.warpPolling) {
       this.pollWarpOnce();
     }
-    // 应用在后台时只保留低频看门狗，别让长时任务把 500ms 的全量刷新也拖着跑
-    if (this.tickCount % 2 === 0) {
-      this.uiBg = isUiBackground(this.filesRoot());
-    }
+    // 应用在后台时只保留低频看门狗，别让长时任务把 500ms 的全量刷新也拖着跑。
+    // 每次 tick 都从磁盘重新读 ui-bg 标记（原先是隔拍才读）：EntryAbility.onForeground
+    // 会删除该标记，缓存值若不能及时刷新，界面回前台后会一直走后台分支不再刷新。
+    this.uiBg = isUiBackground(this.filesRoot());
     if (!this.renderGate.active || this.disposed) {
       // 后台时 UI 刷新全部停掉，但隧道看护必须继续：
       // 旧实现把 syncVpnState 也一起停在了 tickCount==0（每 2 秒才看一次），
@@ -10208,8 +10484,9 @@ struct Index {
           expectDataType: http.HttpDataType.STRING
         });
         if (resp.responseCode === 200) {
-          this.applyConnJson(resp.result.toString());
-          ok = true;
+          // 200 不等于内容是合法 JSON（错误页/半截响应）：applyConnJson 返回是否真正解析并应用。
+          // 旧实现无条件 ok=true，坏响应既不清退避也不回退读 traffic.json 文件兜底。
+          ok = this.applyConnJson(resp.result.toString());
         }
       } catch (e) {
         ok = false;
@@ -10218,10 +10495,12 @@ struct Index {
       }
       if (ok) {
         this.apiFailCount = 0;
-        this.nextStatsAt = now + 500;
+        // 成功时也以「完成时刻」为基准：请求耗时接近 1.5s 时，用发起时刻 now+500 已过期，
+        // 下一拍会立刻再发，退避/节流形同虚设。
+        this.nextStatsAt = Date.now() + 500;
       } else {
         this.applyConnFile();
-        this.backoff(now);
+        this.backoff();
       }
       try {
         const stats: string = this.kb().sbStats();
@@ -10233,16 +10512,20 @@ struct Index {
       }
     } catch (e) {
       this.applyConnFile();
-      this.backoff(now);
+      this.backoff();
     } finally {
       this.statsInFlight = false;
     }
   }
 
-  /** 内核 API 连不上时逐步退避（1s / 1.5s / 2s），避免持续堆积超时请求 */
-  private backoff(now: number): void {
+  /**
+   * 内核 API 连不上时逐步退避（1s / 1.5s / 2s），避免持续堆积超时请求。
+   * 以调用时刻（请求结束）为基准：旧实现用请求发起时刻计算，失败耗时 1.5s 时退避早已过期，
+   * 真实间隔退化成「每拍都发 + 每次都打满超时」，递增退避对慢超时完全失效。
+   */
+  private backoff(): void {
     this.apiFailCount = Math.min(this.apiFailCount + 1, 3);
-    this.nextStatsAt = now + 500 * (this.apiFailCount + 1);
+    this.nextStatsAt = Date.now() + 500 * (this.apiFailCount + 1);
   }
 
   private applyConnFile(): void {
@@ -10254,95 +10537,125 @@ struct Index {
     }
   }
 
-  private applyConnJson(raw: string): void {
+  /**
+   * 应用一份 Clash /connections JSON（HTTP 响应或扩展落盘的 traffic.json）。
+   * 返回 true 仅表示 raw 是合法 JSON 对象且已提交到状态；解析失败/非对象返回 false，调用方可据此回退与退避。
+   */
+  private applyConnJson(raw: string): boolean {
     // 页面销毁后不再接收异步/文件轮询结果，避免向已销毁组件写 @State
     if (this.disposed) {
-      return;
+      return false;
     }
+    let parsed: Object;
     try {
-      const obj: ConnResp = JSON.parse(raw) as ConnResp;
-      if (this.vpnOn && obj.memory !== undefined && obj.memory > 0) {
-        this.heapMB = Math.round(obj.memory / 1048576);
-      }
-      if (this.vpnOn && obj.pssKb !== undefined && obj.pssKb > 0) {
-        this.kernelPssMB = Math.round(obj.pssKb / 1024);
-      }
-      if (this.vpnOn && obj.rssKb !== undefined && obj.rssKb > 0) {
-        this.memMB = Math.round(obj.rssKb / 1024);
-      }
-      if (this.vpnOn && obj.goroutines !== undefined && obj.goroutines > 0) {
-        this.goroutines = obj.goroutines;
-      }
-      // 内核/中间层字段类型不一定可靠：先清洗成有限数字与数组，
-      // 否则 undefined/字符串会污染累计流量并让界面显示 NaN/undefined
-      const upNum: number = Number(obj.uploadTotal);
-      const downNum: number = Number(obj.downloadTotal);
-      const up: number = Number.isFinite(upNum) ? upNum : 0;
-      const down: number = Number.isFinite(downNum) ? downNum : 0;
-      const conns: ConnItem[] = Array.isArray(obj.connections) ? obj.connections : [];
-      // 代理流量：只统计经过内核的连接，和上面的系统流量区分开
-      const pNow: number = Date.now();
-      if (this.lastProxyUp >= 0) {
-        let pDt: number = pNow - this.lastProxyMs;
-        if (pDt <= 0 || pDt > 5000) {
-          pDt = 500;
-        }
+      parsed = JSON.parse(raw) as Object;
+    } catch (e) {
+      return false;
+    }
+    if (parsed === null || parsed === undefined || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return false;
+    }
+    const obj: Record<string, Object> = parsed as Record<string, Object>;
+    const memory: number = Number(obj['memory']);
+    const pssKb: number = Number(obj['pssKb']);
+    const rssKb: number = Number(obj['rssKb']);
+    const goroutines: number = Number(obj['goroutines']);
+    if (this.vpnOn && Number.isFinite(memory) && memory > 0) {
+      this.heapMB = Math.round(memory / 1048576);
+    }
+    if (this.vpnOn && Number.isFinite(pssKb) && pssKb > 0) {
+      this.kernelPssMB = Math.round(pssKb / 1024);
+    }
+    if (this.vpnOn && Number.isFinite(rssKb) && rssKb > 0) {
+      this.memMB = Math.round(rssKb / 1024);
+    }
+    if (this.vpnOn && Number.isFinite(goroutines) && goroutines > 0) {
+      this.goroutines = goroutines;
+    }
+    // 内核/中间层字段类型不一定可靠：先清洗成有限数字与数组，
+    // 否则 undefined/字符串会污染累计流量并让界面显示 NaN/undefined
+    const upNum: number = Number(obj['uploadTotal']);
+    const downNum: number = Number(obj['downloadTotal']);
+    const up: number = Number.isFinite(upNum) ? upNum : 0;
+    const down: number = Number.isFinite(downNum) ? downNum : 0;
+    const rawConns: Object | undefined = obj['connections'];
+    const conns: Object[] = Array.isArray(rawConns) ? rawConns as Object[] : [];
+    // 代理流量：只统计经过内核的连接，和上面的系统流量区分开
+    const pNow: number = Date.now();
+    if (this.lastProxyUp >= 0) {
+      const pDt: number = pNow - this.lastProxyMs;
+      if (pDt > 0 && pDt <= 5000) {
         const pUp: number = Math.max(0, (up - this.lastProxyUp) * 1000 / pDt);
         const pDown: number = Math.max(0, (down - this.lastProxyDown) * 1000 / pDt);
         this.proxyUp = Math.round(this.proxyUp * 0.35 + pUp * 0.65);
         this.proxyDown = Math.round(this.proxyDown * 0.35 + pDown * 0.65);
+      } else if (pDt > 5000) {
+        // 间隔过大（后台回前台 / 息屏 / 主线程长时间阻塞）：累计量涨的是整段间隔的字节，
+        // 不能把分母钳成 500ms 再去除 —— 那会把 60s 的增量放大 120 倍，仪表「内核 ↑」与曲线出现假尖峰。
+        // 这一帧只重置基线，不更新速率。
+        this.proxyUp = 0;
+        this.proxyDown = 0;
       }
-      this.lastProxyUp = up;
-      this.lastProxyDown = down;
-      this.lastProxyMs = pNow;
-      if (!this.ifaceStatsReady) {
-        // 拿不到系统网卡计数时，退回用 Clash 的累计值估算速度
-        const nowMs: number = Date.now();
-        if (this.lastSampleMs <= 0 || up < this.lastUp || down < this.lastDown) {
-          // 首帧（lastSampleMs=0）或计数回退：只建立基线，不能拿「GB 级累计量 - 0」
-          // 去除以被钳到 500 的 dt 算速度 —— 旧实现首帧会冒出 GB/s 级尖刺并污染曲线。
-          this.upSpeed = 0;
-          this.downSpeed = 0;
-          this.lastSampleMs = nowMs;
-          this.lastUp = up;
-          this.lastDown = down;
-          this.upTotal = up;
-          this.downTotal = down;
-          this.pushHistory(0, 0);
-        } else {
-          let dtMs: number = nowMs - this.lastSampleMs;
-          if (dtMs <= 0 || dtMs > 5000) {
-            dtMs = 500;
-          }
-          const instUp: number = Math.max(0, (up - this.lastUp) * 1000 / dtMs);
-          const instDown: number = Math.max(0, (down - this.lastDown) * 1000 / dtMs);
-          this.upSpeed = Math.round(this.upSpeed * 0.35 + instUp * 0.65);
-          this.downSpeed = Math.round(this.downSpeed * 0.35 + instDown * 0.65);
-          this.lastSampleMs = nowMs;
-          this.lastUp = up;
-          this.lastDown = down;
-          this.upTotal = up;
-          this.downTotal = down;
-          this.pushHistory(this.upSpeed, this.downSpeed);
-        }
-      }
-      let outboundCount: number = 0;
-      const seen: string[] = [];
-      for (let i = 0; i < conns.length; i++) {
-        const chain: string[] = conns[i].chains ?? [];
-        if (chain.length > 0) {
-          const name: string = chain[0];
-          if (!seen.includes(name)) {
-            seen.push(name);
-            outboundCount++;
-          }
-        }
-      }
-      this.inboundCount = conns.length;
-      this.outboundCount = outboundCount;
-    } catch (e) {
-      // 忽略
     }
+    this.lastProxyUp = up;
+    this.lastProxyDown = down;
+    this.lastProxyMs = pNow;
+    if (!this.ifaceStatsReady) {
+      // 拿不到系统网卡计数时，退回用 Clash 的累计值估算速度
+      const nowMs: number = Date.now();
+      const fallbackDt: number = nowMs - this.lastSampleMs;
+      if (this.lastSampleMs <= 0 || up < this.lastUp || down < this.lastDown || fallbackDt <= 0 || fallbackDt > 5000) {
+        // 首帧（lastSampleMs=0）、计数回退、或多轮之后才重新走到这里（网卡读数曾经可用，基线早已陈旧）：
+        // 只建立基线并把速率归零。旧实现只在首帧/计数回退时重置，陈旧基线配上被钳到 500 的 dt
+        // 会算出几十 MB/s 的虚假尖刺并污染曲线。
+        this.upSpeed = 0;
+        this.downSpeed = 0;
+        this.lastSampleMs = nowMs;
+        this.lastUp = up;
+        this.lastDown = down;
+        this.upTotal = up;
+        this.downTotal = down;
+        this.pushHistory(0, 0);
+      } else {
+        const instUp: number = Math.max(0, (up - this.lastUp) * 1000 / fallbackDt);
+        const instDown: number = Math.max(0, (down - this.lastDown) * 1000 / fallbackDt);
+        this.upSpeed = Math.round(this.upSpeed * 0.35 + instUp * 0.65);
+        this.downSpeed = Math.round(this.downSpeed * 0.35 + instDown * 0.65);
+        this.lastSampleMs = nowMs;
+        this.lastUp = up;
+        this.lastDown = down;
+        this.upTotal = up;
+        this.downTotal = down;
+        this.pushHistory(this.upSpeed, this.downSpeed);
+      }
+    }
+    let outboundCount: number = 0;
+    let inboundCount: number = 0;
+    const seen: string[] = [];
+    for (let i = 0; i < conns.length; i++) {
+      const rawItem: Object | undefined = conns[i];
+      if (rawItem === null || rawItem === undefined || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+        continue;
+      }
+      inboundCount++;
+      const item: Record<string, Object> = rawItem as Record<string, Object>;
+      const rawChains: Object | undefined = item['chains'];
+      // chains 必须是数组：字符串也有 length，旧实现会把 "bad" 拆成 b/a/d 当成三个出站。
+      if (rawChains === undefined || rawChains === null || !Array.isArray(rawChains)) {
+        continue;
+      }
+      const chain: Object[] = rawChains as Object[];
+      if (chain.length > 0 && typeof chain[0] === 'string') {
+        const name: string = chain[0] as string;
+        if (name.length > 0 && !seen.includes(name)) {
+          seen.push(name);
+          outboundCount++;
+        }
+      }
+    }
+    this.inboundCount = inboundCount;
+    this.outboundCount = outboundCount;
+    return true;
   }
 
   /** 系统网卡流量清零，准备从 0 开始统计本次服务会话 */
@@ -10729,7 +11042,18 @@ struct Index {
     const file = fs.openSync(path, fs.OpenMode.READ_ONLY);
     try {
       const buf: ArrayBuffer = new ArrayBuffer(len);
-      const read: number = fs.readSync(file.fd, buf, { offset: start, length: len });
+      // 单次 readSync 可能短读；旧实现只读一次，loadLog 却按 stat.size 记水位，
+      // 文件不再增长时这段缺失的日志永远不会补读。这里循环读满尾部窗口。
+      let read: number = 0;
+      while (read < len) {
+        const part: ArrayBuffer = new ArrayBuffer(Math.min(64 * 1024, len - read));
+        const n: number = fs.readSync(file.fd, part, { offset: start + read, length: part.byteLength });
+        if (n <= 0) {
+          break;
+        }
+        new Uint8Array(buf, read, n).set(new Uint8Array(part, 0, n));
+        read += n;
+      }
       // 短读时缓冲区尾部是 0，整块解码会得到一长串 \u0000
       let text: string = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf, 0, read));
       if (start > 0) {
@@ -10967,18 +11291,24 @@ struct Index {
       const dp: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
       const opts: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
       opts.newFileNames = ['sing-box-log-' + this.logStamp() + '.txt'];
+      // 用户看到的那份日志在打开系统保存面板之前就定下来：await 期间 tick 仍会 loadLog 追加/裁剪行，
+      // 或停止服务触发 clearLog。旧实现 await 回来再读 this.allLogLines，写出的可能是新日志甚至 0 字节，
+      // 与 toast 行数也对不上。这里先做快照，写出与提示都只用快照。
+      const snapshot: string[] = this.allLogLines.slice(0);
+      const logText: string = snapshot.join('\n');
       const uris: string[] = await dp.save(opts);
       if (uris.length === 0) {
         return;
       }
       const out = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
       try {
-        // 导出原文而不是展示行：logLines 被截断到 64 字符并隐藏了测速行，报障时没有价值
-        fs.writeSync(out.fd, this.allLogLines.join('\n'));
+        // 导出原文而不是展示行：logLines 被截断到 64 字符并隐藏了测速行，报障时没有价值。
+        // 短写保护：日志可能含中文节点名，必须写满全部 UTF-8 字节才提示「已保存」。
+        writeAllText(out.fd, logText);
       } finally {
         fs.closeSync(out);
       }
-      toast('已保存 ' + this.allLogLines.length + ' 行到所选位置');
+      toast('已保存 ' + snapshot.length.toString() + ' 行到所选位置');
     } catch (e) {
       toast('保存失败：' + (e as Error).message);
     }
@@ -10991,12 +11321,18 @@ struct Index {
   }
 
   private deleteLogs(): void {
+    let truncated: boolean = false;
+    let failure: string = '';
     try {
-      const f = fs.openSync(this.ctxDir() + '/kernel.log',
-        fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      fs.closeSync(f);
+      // 文件存在才截断：原先用 CREATE|TRUNC，文件本来不存在时也把它创建出来并报「已删除」
+      if (fs.accessSync(this.ctxDir() + '/kernel.log')) {
+        const f = fs.openSync(this.ctxDir() + '/kernel.log',
+          fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+        fs.closeSync(f);
+      }
+      truncated = true;
     } catch (e) {
-      // 文件不存在或无权限时只清空界面缓存
+      failure = (e as Error).message;
     }
     // 复用 clearLog：水位/原文/logSource/更新时间一起复位
     // （旧实现只清 4 个字段 → 删完还显示旧「更新时间」；水位没归 -1 时，
@@ -11004,7 +11340,8 @@ struct Index {
     this.clearLog();
     this.logPaused = false;
     this.logFollow = true;
-    toast('日志已删除');
+    // 只有真正截断/文件不存在时才提示成功；失败不能让用户以为磁盘日志已清空。
+    toast(truncated ? '日志已删除' : ('部分清理：界面缓存已清空，但日志文件未能截断（' + failure + '）'));
   }
 
   private logColor(line: string): ResourceColor {

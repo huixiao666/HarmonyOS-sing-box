@@ -32,6 +32,7 @@ function vpnStateWith(io) {
   return compiled(read('common/VpnState.ets'), {
     require: name => {
       if (name === '@kit.CoreFileKit') { return { fileIo: io }; }
+      if (name === './AsyncControl') { return require('./tailscale-test-support.cjs').loadAsyncControl(io); }
       throw new Error('Unexpected import ' + name);
     }
   });
@@ -85,6 +86,7 @@ function resilienceWith(io) {
     require: name => {
       if (name === '@kit.CoreFileKit') { return { fileIo: io }; }
       if (name === '@kit.PerformanceAnalysisKit') { return { hilog: { warn() {}, info() {} } }; }
+      if (name === './AsyncControl') { return require('./tailscale-test-support.cjs').loadAsyncControl(io); }
       throw new Error('Unexpected import ' + name);
     }
   });
@@ -234,7 +236,8 @@ pending.push(checkAsync('TailscaleFiles.download 拒绝 NaN Size（不得创建�
 function loadAsyncControl() {
   return compiled(read('common/AsyncControl.ets'), {
     require: name => {
-      if (name === '@kit.ArkTS') { return { util: { TextDecoder: { create: () => ({ decodeToString: () => '' }) } } }; }
+      if (name === '@kit.ArkTS') { return { util: { TextDecoder: { create: () => ({ decodeToString: () => '' }) }, TextEncoder: class { encodeInto(text) { return Buffer.from(String(text), 'utf8'); } } }, buffer: require('./tailscale-test-support.cjs').compatBuffer() }; }
+      if (name === '@kit.CoreFileKit') { return { fileIo: {} }; }
       throw new Error('Unexpected import ' + name);
     }
   });
@@ -277,6 +280,7 @@ function loadSubs() {
           buffer: { from: (text, enc) => { const b = Buffer.from(text, enc); return { buffer: b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) }; } }
         };
       }
+      if (name === './AsyncControl') { return require('./tailscale-test-support.cjs').loadAsyncControl(io); }
       throw new Error('Unexpected import ' + name);
     }
   });

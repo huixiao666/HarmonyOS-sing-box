@@ -10,7 +10,7 @@ const fileIo = {
   readTextSync: p => fs.readFileSync(p, 'utf8'),
   openSync: p => ({ fd: fs.openSync(p, 'w') }),
   closeSync: f => fs.closeSync(f.fd),
-  writeSync: (fd, data) => fs.writeSync(fd, data),
+  writeSync: (fd, data) => require('./tailscale-test-support.cjs').nodeWrite(fd, data),
   renameSync: fs.renameSync,
   unlinkSync: fs.unlinkSync,
   mkdirSync: fs.mkdirSync
@@ -28,6 +28,7 @@ const mod = compiled(fs.readFileSync(path.join(R, 'common/Subscriptions.ets'), '
         } }
       };
     }
+    if (name === './AsyncControl') { return require('./tailscale-test-support.cjs').loadAsyncControl(fileIo); }
     throw new Error('Unexpected import ' + name);
   }
 }, 'Subscriptions');

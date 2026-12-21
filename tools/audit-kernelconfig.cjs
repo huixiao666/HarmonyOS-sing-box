@@ -66,23 +66,18 @@ function load() {
   const io = makeIo();
   const util = {
     TextDecoder: { create: (enc, opt) => { const impl = new TextDecoder(enc, opt); return { decodeToString: i => impl.decode(i) }; } },
+    TextEncoder: class { encodeInto(text) { return Buffer.from(String(text), 'utf8'); } },
     generateRandomUUID: () => crypto.randomUUID()
   };
   return compiled(fs.readFileSync(path.join(R, 'common/KernelConfig.ets'), 'utf8'), {
     require: name => {
       if (name === '@kit.CoreFileKit') { return { fileIo: io }; }
-      if (name === '@kit.ArkTS') { return { util, buffer: {} }; }
+      if (name === '@kit.ArkTS') { return { util, buffer: require('./tailscale-test-support.cjs').compatBuffer() }; }
       if (name === '@kit.NetworkKit') { return { http: {} }; }
       if (name === '@kit.AbilityKit') { return {}; }
       if (name === '@kit.LocalizationKit') { return {}; }
       if (name === './VpnState') { return { VPN_DESIRED_FILE: 'vpn-desired.json', UI_BG_FILE: 'ui-bg' }; }
-      if (name === './AsyncControl') {
-        const decoder = { create: (enc, opt) => { const impl = new TextDecoder(enc, opt); return { decodeToString: i => impl.decode(i) }; } };
-        const mod = compiled(fs.readFileSync(path.join(R, 'common/AsyncControl.ets'), 'utf8'), {
-          require: n => n === '@kit.ArkTS' ? { util: { TextDecoder: decoder } } : {}
-        });
-        return { PollGate: mod.PollGate, utf8LogTail: mod.utf8LogTail };
-      }
+      if (name === './AsyncControl') { return require('./tailscale-test-support.cjs').loadAsyncControl(io); }
       throw Error('Unexpected import ' + name);
     }
   }, 'KernelConfig');

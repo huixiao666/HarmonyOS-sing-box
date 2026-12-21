@@ -25,8 +25,10 @@ function asyncControl() {
       return { decodeToString: input => impl.decode(input) };
     }
   };
+  const compatBuffer = require('./tailscale-test-support.cjs').compatBuffer();
   return compiled(fs.readFileSync(path.join(root, 'common/AsyncControl.ets'), 'utf8'), {
-    require: name => name === '@kit.ArkTS' ? { util: { TextDecoder: decoder } } : {}
+    require: name => name === '@kit.ArkTS' ? { util: { TextDecoder: decoder }, buffer: compatBuffer }
+      : (name === '@kit.CoreFileKit' ? { fileIo: {} } : {})
   });
 }
 
@@ -69,7 +71,10 @@ test('trimRuntimeLog keeps whole lines, survives short reads and never empties t
   const shortRead = { on: false };
   const io = Object.assign(fileIo(), {
     statSync: p => fs.statSync(p),
-    openSync: (p, flags) => ({ fd: fs.openSync(p, (flags & 4) ? 'r' : 'r+') }),
+    // r19：共享 fileIo() 的 OpenMode 已改为设备真实位值（READ_ONLY=0 / WRITE_ONLY=1 / CREATE=0o100 / TRUNC=0o1000）。
+    // 旧覆盖按早期模拟常量 `flags & 4` 判断，在真实位值下写打开不再截断，会把旧尾部留在文件里。
+    // 这里按真实语义：只读(0) 用 'r'，其余写打开（trimRuntimeLog 用 WRITE_ONLY|CREATE|TRUNC）用 'w'。
+    openSync: (p, flags) => ({ fd: fs.openSync(p, (flags ?? 0) === 0 ? 'r' : 'w') }),
     readSync: (fd, buffer, options) => {
       const view = buffer instanceof ArrayBuffer ? new Uint8Array(buffer) : buffer;
       const want = Math.min(options?.length ?? view.byteLength, view.byteLength);
@@ -82,7 +87,10 @@ test('trimRuntimeLog keeps whole lines, survives short reads and never empties t
       return fs.writeSync(fd, view, 0, view.byteLength, typeof options?.offset === 'number' ? options.offset : null);
     }
   });
-  const kernel = common('KernelConfig', io);
+  // r19：KernelConfig 现在经 ./AsyncControl 的 writeAllText / writeAllBytesView 写盘；把同一份 io 交给它，
+  // 否则会落到默认桩、与这里的 fd 不匹配。loadAsyncControl 的 util.TextEncoder 返回完整 Uint8Array 字节。
+  io['AsyncControl'] = require('./tailscale-test-support.cjs').loadAsyncControl(io);
+  const kernel = common('KernelConfig', io, { './AsyncControl': io['AsyncControl'] });
   const body = 'first line\n' + 'x'.repeat(300) + '\n中文日志\nlast line\n';
   const original = Buffer.concat([Buffer.from(body, 'utf8'), Buffer.alloc(400, 0x41)]);
 
@@ -267,7 +275,8 @@ test('quality page cancel invalidates the in-flight probe result', async () => {
 
 function vpnStateModule(io) {
   return compiled(fs.readFileSync(path.join(root, 'common/VpnState.ets'), 'utf8'), {
-    require: name => name === '@kit.CoreFileKit' ? { fileIo: io } : {}
+    require: name => name === '@kit.CoreFileKit' ? { fileIo: io }
+      : (name === './AsyncControl' ? require('./tailscale-test-support.cjs').loadAsyncControl(io) : {})
   });
 }
 
@@ -352,11 +361,16 @@ function subscriptions() {
       const raw = Buffer.from(value, encoding || 'utf8');
       const exact = new ArrayBuffer(raw.length);
       new Uint8Array(exact).set(raw);
-      return { buffer: exact };
+      return { buffer: exact, byteOffset: 0, length: raw.length };
     }
   };
+  // Subscriptions 已依赖 ./AsyncControl 的 writeAllText：把这份桩也传给 AsyncControl，别让它拿默认 util。
+  const io = fileIo();
   // overrides 以「模块名」为键（require('@kit.ArkTS')），不是以成员名为键。
-  return common('Subscriptions', fileIo(), { '@kit.ArkTS': { util, buffer } });
+  return common('Subscriptions', io, {
+    '@kit.ArkTS': { util, buffer },
+    './AsyncControl': require('./tailscale-test-support.cjs').loadAsyncControl(io)
+  });
 }
 
 function node(input) {

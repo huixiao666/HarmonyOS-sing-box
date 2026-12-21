@@ -1,6 +1,6 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
-import { utf8LogTail } from './AsyncControl';
+import { utf8LogTail, writeAllText, writeAllBytesView } from './AsyncControl';
 import { resourceManager } from '@kit.LocalizationKit';
 // 迁移时必须留在 filesDir 根目录的主进程状态文件
 import { VPN_DESIRED_FILE, UI_BG_FILE } from './VpnState';
@@ -170,7 +170,8 @@ function ensureDir(path: string): void {
 function writeBytes(path: string, content: Uint8Array): void {
   const file = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
   try {
-    fs.writeSync(file.fd, content.buffer);
+    // 短写保护：规则集只写出一部分会被内核当成坏文件；按实际写入字节推进。
+    writeAllBytesView(file.fd, content);
   } finally {
     fs.closeSync(file);
   }
@@ -230,14 +231,16 @@ function atomicReplace(path: string, writeData: (fd: number) => void): void {
 
 function writeBytesAtomic(path: string, content: Uint8Array): void {
   atomicReplace(path, (fd: number): void => {
-    fs.writeSync(fd, content.buffer);
+    // 只写本视图的有效字节范围：直接传 content.buffer 会在视图不是整块缓冲时写入多余字节。
+    writeAllBytesView(fd, content);
   });
 }
 
 function writeText(path: string, text: string): void {
-  // 配置写完立刻会被扩展进程读走，TRUNC 覆盖期间读到半截会让内核启动失败
+  // 配置写完立刻会被扩展进程读走，TRUNC 覆盖期间读到半截会让内核启动失败；
+  // 短写时 writeAllText 会继续写余量，最终字节数与 UTF-8 编码长度一致才返回。
   atomicReplace(path, (fd: number): void => {
-    fs.writeSync(fd, text);
+    writeAllText(fd, text);
   });
 }
 
@@ -503,7 +506,9 @@ function normalizedMemoryLimit(raw: Object | undefined): string | number | undef
     return undefined;
   }
   if (typeof raw === 'number') {
-    return raw as number;
+    // 负数 / 非有限值同样会让内核解析失败；0 保持原样（交给内核语义），只剔除明确非法的值
+    const n: number = raw as number;
+    return Number.isFinite(n) && n >= 0 ? n : undefined;
   }
   if (typeof raw !== 'string') {
     // 对象/数组等非法类型：剔除
@@ -543,15 +548,15 @@ function normalizedMemoryLimit(raw: Object | undefined): string | number | undef
  *
  * 没有 debug 段时直接返回，不凭空造一个出来。
  */
-function applyMemoryTuning(expObj: Record<string, Object>): void {
+function applyMemoryTuning(expObj: Record<string, Object>): Record<string, Object> {
   const dbgRaw: Object | undefined = expObj['debug'];
   if (dbgRaw === undefined || dbgRaw === null || Array.isArray(dbgRaw)) {
     // 没有 debug 段，或畸形（数组）：无需处理。数组是非法结构，交给内核自己拒。
-    return;
+    return expObj;
   }
   const src: Record<string, Object> = dbgRaw as Record<string, Object>;
   if (src['memory_limit'] === undefined || src['memory_limit'] === null) {
-    return;
+    return expObj;
   }
   // ArkTS 没有 delete，重建一份：逐键复制，memory_limit 单独处理
   const dbg: Record<string, Object> = {};
@@ -571,7 +576,20 @@ function applyMemoryTuning(expObj: Record<string, Object>): void {
   // 不留一个空对象（内核认空对象，但没必要留垃圾）
   if (Object.keys(dbg).length > 0) {
     expObj['debug'] = dbg;
+    return expObj;
   }
+  // 旧实现这里什么都不做：expObj 上仍挂着原始 debug.memory_limit，非法值原样写回，
+  // 规范化等于白做（仅当 debug 里只有 memory_limit 一个键且它非法时触发）。
+  // ArkTS 没有 delete，重建一份不含 debug 的 experimental 对象返回给调用方。
+  const cleaned: Record<string, Object> = {};
+  const expKeys: string[] = Object.keys(expObj);
+  for (let i = 0; i < expKeys.length; i++) {
+    const k: string = expKeys[i];
+    if (k !== 'debug') {
+      cleaned[k] = expObj[k];
+    }
+  }
+  return cleaned;
 }
 
 /**
@@ -600,8 +618,7 @@ function normalizeLocalConfig(text: string, filesDir: string): string {
     cacheObj['path'] = filesDir + '/cache.db';
     expObj['cache_file'] = cacheObj;
     // 修 memory_limit 的非法单位：写错会让内核拒绝整份配置并启动失败
-    applyMemoryTuning(expObj);
-    obj['experimental'] = expObj;
+    obj['experimental'] = applyMemoryTuning(expObj);
     return JSON.stringify(obj, null, 2);
   } catch (e) {
     return text;
@@ -665,7 +682,7 @@ export function trimRuntimeLog(path: string, maxBytes: number, keepBytes: number
     }
     const wf = fs.openSync(path, fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
     try {
-      fs.writeSync(wf.fd, text);
+      writeAllText(wf.fd, text);
     } finally {
       fs.closeSync(wf);
     }
@@ -992,8 +1009,7 @@ export function buildVpnConfigFromActive(filesDir: string, mgr: resourceManager.
   cacheObj['path'] = filesDir + '/cache.db';
   expObj['cache_file'] = cacheObj;
   // 与本地模式一致：修 memory_limit 的非法单位（写错会让内核整体拒绝启动）
-  applyMemoryTuning(expObj);
-  baseObj['experimental'] = expObj;
+  baseObj['experimental'] = applyMemoryTuning(expObj);
   // 注意：上面所有改动都在 baseObj 上完成，这里统一序列化一次；
   // 不能在改 clash_api 之前就序列化，否则那些改动不会落盘。
   const finalText: string = JSON.stringify(baseObj, null, 2);

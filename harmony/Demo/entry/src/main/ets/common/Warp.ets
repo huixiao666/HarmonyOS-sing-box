@@ -214,6 +214,11 @@ function isValidIpv6(addr: string): boolean {
   }
   if (first >= 0) {
     const left: string = addr.substring(0, first);
+    // 内嵌 IPv4 只能出现在地址最右端：`1.2.3.4::1` 旧实现被算成 2+1<8 组而接受，
+    // 生成出内核拒绝的非法地址。:: 左侧出现点分十进制一律非法。
+    if (left.indexOf('.') >= 0) {
+      return false;
+    }
     const right: string = addr.substring(first + 2);
     const leftGroups: number = ipv6PartGroups(left);
     const rightGroups: number = ipv6PartGroups(right);
@@ -314,9 +319,14 @@ export function buildWarpMasqueConfig(poll: WarpPoll, filesDir: string): string 
   text += '      "peer_public_key": "' + jsonString(peerKey) + '",\n';
   text += '      "http_version": 3,\n';
   text += '      "disable_version_fallback": true,\n';
-  // 移动网上的 PMTUD 经常卡住，显式关掉并固定初始包大小
+  // 移动网上的 PMTUD 经常卡住，显式关掉。关闭 PMTUD 后 quic 包上限不会自动增长，
+  // 必须从第一包起就容得下「满 MTU 的隧道内 IP 包 + QUIC DATAGRAM 封装开销」
+  // （内核 warpmasque/endpoint.go 的 datagramOverhead = 46）。旧实现手写 initial_packet_size=1200
+  // 与隧道 MTU 相等，没有给封装留空间：满包被 quic-go 以 DatagramTooLarge 拒发，
+  // IPv6 无 ICMP 反馈（下限 1280）直接静默丢包。这里取 1200 + 46 = 1246。
+  const datagramOverhead: number = 46;
   text += '      "disable_path_mtu_discovery": true,\n';
-  text += '      "initial_packet_size": 1200,\n';
+  text += '      "initial_packet_size": ' + (mtu + datagramOverhead).toString() + ',\n';
   text += '      "server": "' + jsonString(parts.host) + '",\n';
   text += '      "server_port": ' + parts.port + ',\n';
   // 备用端点：当前端点连不上时自动轮换（sing-box 端已支持 fallback_servers）；

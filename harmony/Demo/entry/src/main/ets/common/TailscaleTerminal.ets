@@ -1,4 +1,5 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { writeAllText } from './AsyncControl';
 
 export interface TerminalTheme { name: string; background: string; foreground: string; }
 export const TERMINAL_THEMES: TerminalTheme[] = [
@@ -76,7 +77,10 @@ export function sanitizeTerminalPreferences(input: Object | null | undefined): T
   const fontSize: Object | undefined = obj['fontSize'];
   if (typeof fontSize === 'number') {
     const n: number = fontSize as number;
-    if (Number.isFinite(n) && n >= 8 && n <= 48) {
+    // 上限与 terminalRenderOptions 的字号校验（8–32，见文件末尾）保持一致：
+    // 旧实现这里允许到 48，一旦偏好里存了 33–48，加载被接受、设置页显示该字号，
+    // 但之后任何保存/应用主题都会在渲染校验处抛「字号范围为 8–32」，界面卡死在这一项上。
+    if (Number.isFinite(n) && n >= 8 && n <= 32) {
       result.fontSize = n;
     }
   }
@@ -155,7 +159,14 @@ export function saveTerminalPreferences(directory: string, preferences: Terminal
   const tmp: string = path + '.tmp.' + Date.now().toString() + '.' + terminalWriteSeq.toString();
   const file: fs.File = fs.openSync(tmp, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE);
   let writeErr: Error | null = null;
-  try { fs.writeSync(file.fd, JSON.stringify(preferences)); } catch (e) { writeErr = e as Error; } finally { fs.closeSync(file); }
+  try {
+    // 短写保护：终端偏好被截断后 rename 成功会覆盖掉原设置，下次读回全部默认值。
+    writeAllText(file.fd, JSON.stringify(preferences));
+  } catch (e) {
+    writeErr = e as Error;
+  } finally {
+    fs.closeSync(file);
+  }
   if (writeErr !== null) {
     // 写失败（如磁盘满）：清掉半截临时文件，旧设置保持原样
     try { fs.unlinkSync(tmp); } catch (e2) { /* 临时文件可能尚未创建 */ }

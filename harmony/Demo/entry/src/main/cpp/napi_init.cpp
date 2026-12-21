@@ -84,19 +84,56 @@ extern "C" int ohos_capture_physical_net(char* outName, int outLen)
             return 0;
         }
     }
+    // 回退：枚举没找到可用的物理口时再看系统默认网。但 VPN 开启后 GetDefaultNet 返回的正是
+    // VPN 的句柄（vpn-tun）；把它缓存成「绑定的出站网络」会让内核出站被绑回 tun → 自环/超时。
+    // 旧实现不校验就写入并返回 0（名为 default#），5 秒一次的定时器日志也看不出失败。
+    // 现在只接受确实是物理网（有接口名、不是隧道、承载类型不含 VPN）的候选。
     NetConn_NetHandle network{};
     rc = OH_NetConn_GetDefaultNet(&network);
-    if (rc == 0) {
-        {
-            std::lock_guard<std::mutex> guard(g_networkMutex);
-            g_defaultNet = network;
-            g_hasDefaultNet = true;
-        }
+    if (rc != 0) {
         if (outName != nullptr && outLen > 0) {
-            snprintf(outName, outLen, "default#%d", network.netId);
+            snprintf(outName, outLen, "error#%d", rc);
+        }
+        return rc;
+    }
+    NetConn_ConnectionProperties fbProps = {};
+    if (OH_NetConn_GetConnectionProperties(&network, &fbProps) != 0) {
+        if (outName != nullptr && outLen > 0) {
+            snprintf(outName, outLen, "rejected#%d:no-props", network.netId);
+        }
+        return -1;
+    }
+    const char* fbName = fbProps.ifaceName;
+    bool physical = fbName != nullptr && fbName[0] != 0 &&
+        strstr(fbName, "vpn") == nullptr && strncmp(fbName, "tun", 3) != 0 &&
+        strncmp(fbName, "tailscale", 9) != 0;
+    if (physical) {
+        NetConn_NetCapabilities fbCaps = {};
+        if (OH_NetConn_GetNetCapabilities(&network, &fbCaps) == 0) {
+            const int n = std::min(fbCaps.bearerTypesSize, NETCONN_MAX_BEARER_TYPE_SIZE);
+            for (int i = 0; i < n; i++) {
+                if (fbCaps.bearerTypes[i] == NETCONN_BEARER_VPN) {
+                    physical = false;
+                }
+            }
         }
     }
-    return rc;
+    if (!physical) {
+        // 保留上一次有效的物理句柄（若曾抓到过）；没有就返回失败，由调用方保持现状。
+        if (outName != nullptr && outLen > 0) {
+            snprintf(outName, outLen, "rejected#%d:%s", network.netId, fbName != nullptr ? fbName : "?");
+        }
+        return -1;
+    }
+    {
+        std::lock_guard<std::mutex> guard(g_networkMutex);
+        g_defaultNet = network;
+        g_hasDefaultNet = true;
+    }
+    if (outName != nullptr && outLen > 0) {
+        snprintf(outName, outLen, "default#%d:%s", network.netId, fbName);
+    }
+    return 0;
 }
 extern "C" char* SBStart(char* configJSON);
 extern "C" char* SBStop();

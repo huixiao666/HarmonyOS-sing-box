@@ -17,6 +17,7 @@ function temp(p) { return fs.mkdtempSync(path.join(os.tmpdir(), p)); }
 function vpnState(io) {
   return compiled(read('ets/common/VpnState.ets'), { require: name => {
     if (name === '@kit.CoreFileKit') return { fileIo: io };
+    if (name === './AsyncControl') return require('./tailscale-test-support.cjs').loadAsyncControl(io);
     throw new Error('Unexpected import ' + name);
   } });
 }

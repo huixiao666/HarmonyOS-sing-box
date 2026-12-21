@@ -74,7 +74,10 @@ export struct TailscaleTools {
   @State peerID: string = '';
   @State choosingExit: boolean = false;
   @State showDetails: boolean = false;
-  private qrDialog: CustomDialogController = new CustomDialogController({ builder: TailscaleAuthQR({ authURL: this.endpoint()?.AuthURL ?? '' }), autoCancel: true, customStyle: true });
+  // 注意：CustomDialogController 的 builder 参数不支持动态更新（见 SDK custom_dialog_controller.d.ts）。
+  // 旧实现把 authURL 固化在字段初始化里，而字段初始化时 endpoints 还是空 → 二维码永远编码空串。
+  // 因此这里只放一个占位 controller，真正打开前由 showAuthQR() 用“当前”AuthURL 重建。
+  private qrDialog: CustomDialogController = new CustomDialogController({ builder: TailscaleAuthQR({ authURL: '' }), autoCancel: true, customStyle: true });
   @State search: string = '';
   @State busy: boolean = false;
   private generation: number = 0;
@@ -82,6 +85,16 @@ export struct TailscaleTools {
   private polling: boolean = false;
   private revision: number = 0;
   private disposed: boolean = false;
+  /** 当前 ping 任务所属端点标签：停止时用它而不是实时 selectedTag，避免期间切端点导致 cancel 被拒 */
+  private pingTag: string = '';
+  /** ping-start 在途标记：防双击创建两个持续 ping 任务、第一个失去引用无法取消 */
+  private pingStarting: boolean = false;
+  /** SSH 建连在途标记：防双击创建两个会话 */
+  private sshStarting: boolean = false;
+  /** 正在被关闭（取消+移除中）的会话 ID：防重复点击 */
+  private closingSessions: string[] = [];
+  /** 每个发送批次当前在途（file-create 已返回、尚未 commit 完成）的 jobID：取消批次时能取消到 UI 快照尚未包含的文件 */
+  private activeSendJobs: Map<string, string> = new Map();
 
   aboutToAppear(): void {
     this.disposed = false;
@@ -99,6 +112,7 @@ export struct TailscaleTools {
   }
   private serviceChanged(): void {
     this.stopPing(); this.pageMode = ''; this.peerID = '';
+    this.pingTag = '';
     this.revision++;
     this.client = new TailscaleClient(this.targetDirectory());
     this.endpoints = [];
@@ -227,6 +241,17 @@ export struct TailscaleTools {
     const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
     ctx.startAbility({ action: 'ohos.want.action.viewData', uri: url }).catch(() => { toast('无法打开认证页面'); });
   }
+  /**
+   * 打开登录二维码。
+   * CustomDialogController 的 builder 参数在构造时求值、之后不随状态更新，所以必须
+   * 在打开前用“当前” AuthURL 重新构造 controller；否则二维码会编码字段初始化时的空串。
+   */
+  private showAuthQR(): void {
+    const url: string = this.endpoint()?.AuthURL ?? '';
+    if (url.length === 0) { toast('当前没有登录链接，请先触发登录'); return; }
+    this.qrDialog = new CustomDialogController({ builder: TailscaleAuthQR({ authURL: url }), autoCancel: true, customStyle: true });
+    this.qrDialog.open();
+  }
   private back(): void {
     if (this.pageMode === 'settings') { this.pageMode = 'terminals'; }
     else if (this.pageMode) {
@@ -263,16 +288,37 @@ export struct TailscaleTools {
   private request(): TailscaleRequest { const request: TailscaleRequest = new TailscaleRequest(); request.Tag = this.selectedTag; return request; }
   private ping(): TailscaleJob | undefined { return this.jobs.find((job: TailscaleJob) => job.ID === this.pingJobID); }
   private async startPing(): Promise<void> {
+    // 在途保护：旧实现无标记，连点两次会创建两个持续 ping 任务，后返回的覆盖 pingJobID，另一个失去引用永远取消不掉。
+    if (this.pingStarting || this.disposed || !this.peerID) { return; }
+    const peerID: string = this.peerID;
+    const tag: string = this.selectedTag;
+    const revision: number = this.revision;
+    this.pingStarting = true;
     try {
-      const request: TailscaleRequest = this.request(); request.StableID = this.peerID;
-      const result = await this.client.call('ping-start', request); this.pingJobID = result.Job!.ID;
+      const request: TailscaleRequest = new TailscaleRequest(); request.Tag = tag; request.StableID = peerID;
+      const result = await this.client.call('ping-start', request);
+      const jobID: string = result.Job !== undefined && result.Job !== null ? result.Job.ID : '';
+      // 在途期间用户已返回/销毁/切换对端或端点：这个刚创建的 ping 任务不再属于界面，立刻收掉，别让它在服务端永久运行。
+      if (jobID.length > 0 && (this.disposed || this.peerID !== peerID || this.selectedTag !== tag || revision !== this.revision)) {
+        const cancel: TailscaleRequest = new TailscaleRequest(); cancel.Tag = tag; cancel.JobID = jobID;
+        this.client.call('job-cancel', cancel).then(() => {
+          this.client.call('job-dismiss', cancel).catch(() => {});
+        }).catch(() => {});
+        return;
+      }
+      if (jobID.length === 0) { return; }
+      this.pingJobID = jobID;
+      this.pingTag = tag;
       await this.refresh();
-    } catch (e) { toast((e as Error).message); }
+    } catch (e) { toast((e as Error).message); } finally { this.pingStarting = false; }
   }
   private stopPing(): void {
     if (!this.pingJobID) { return; }
-    const request: TailscaleRequest = this.request(); request.JobID = this.pingJobID;
+    const request: TailscaleRequest = new TailscaleRequest();
+    request.Tag = this.pingTag.length > 0 ? this.pingTag : this.selectedTag;
+    request.JobID = this.pingJobID;
     this.pingJobID = '';
+    this.pingTag = '';
     this.client.call('job-cancel', request).then(() => { this.client.call('job-dismiss', request).catch(() => {}); }).catch(() => {});
   }
   private pingPoints(): Array<[number, number]> {
@@ -332,7 +378,19 @@ export struct TailscaleTools {
   }
   private async cancelGroup(group: SendGroup): Promise<void> {
     this.cancelledGroups = this.cancelledGroups.concat([group.ID]);
+    // 取消所有可见的未完成任务（沿用原逻辑，失败仅 toast 不阻断其余）。
     for (const job of group.Files) { if (!job.Done) { await this.jobAction(job, 'job-cancel'); } }
+    // 关键补充：UI 的 jobs 快照每 1.5s 才刷新，正在上传的后续文件 job 可能尚未出现在 group.Files 里；
+    // 只取消快照中的任务会让它在 file-commit 后照常发出。按登记的在途 jobID 再补一次 cancel。
+    const activeID: string = this.activeSendJobs.get(group.ID) ?? '';
+    if (activeID.length > 0 && !group.Files.some((job: TailscaleJob) => job.ID === activeID)) {
+      const tag: string = group.Files.length > 0 ? group.Files[0].Tag : this.selectedTag;
+      const cancel: TailscaleRequest = new TailscaleRequest(); cancel.Tag = tag; cancel.JobID = activeID;
+      try {
+        await this.client.call('job-cancel', cancel);
+        this.client.call('job-dismiss', cancel).catch(() => {});
+      } catch (_e) { /* 已结束/已取消：忽略 */ }
+    }
   }
   private sshTargets(endpoint: Endpoint): void {
     this.selectedTag = endpoint.Tag;
@@ -344,9 +402,16 @@ export struct TailscaleTools {
   }
   private sessions(): TailscaleJob[] { return this.jobs.filter((job: TailscaleJob) => job.Kind === 'ssh'); }
   private canSSH(peer: Peer): boolean { return peer.Online && peer.StableID !== this.endpoint()?.Self?.StableID && (peer.SSHHostKeys ?? []).length > 0 && (peer.TailscaleIPs ?? []).length > 0; }
-  private async jobAction(job: TailscaleJob, action: string): Promise<void> {
+  private async jobAction(job: TailscaleJob, action: string): Promise<boolean> {
     const request: TailscaleRequest = new TailscaleRequest(); request.Tag = job.Tag; request.JobID = job.ID;
-    try { await this.client.call(action, request); await this.refresh(); } catch (e) { toast((e as Error).message); }
+    try {
+      await this.client.call(action, request);
+      await this.refresh();
+      return true;
+    } catch (e) {
+      toast((e as Error).message);
+      return false;
+    }
   }
   private async selectFiles(): Promise<void> {
     try {
@@ -366,10 +431,23 @@ export struct TailscaleTools {
     const client: TailscaleClient = this.contextClient(context);
     const revision: number = this.revision;
     try {
-      for (const uri of uris) { if (this.revision !== revision || this.cancelledGroups.includes(group)) { break; } await TailscaleFiles.send(client, tag, peerID, uri, group); }
+      for (const uri of uris) {
+        if (this.revision !== revision || this.cancelledGroups.includes(group)) { break; }
+        // 登记当前在途 job：用户点「停止此批发送」时即使 jobs 快照还没刷新到它，也能按 jobID 取消。
+        await TailscaleFiles.send(client, tag, peerID, uri, group, (jobID: string): void => {
+          this.activeSendJobs.set(group, jobID);
+          // 取消可能恰好发生在 file-create 在途窗口：此时 cancelGroup 还查不到 jobID，这里回调时补判。
+          if (this.cancelledGroups.includes(group)) {
+            const cancel: TailscaleRequest = new TailscaleRequest(); cancel.Tag = tag; cancel.JobID = jobID;
+            this.client.call('job-cancel', cancel).then(() => { this.client.call('job-dismiss', cancel).catch(() => {}); }).catch(() => {});
+          }
+        });
+        if (this.cancelledGroups.includes(group) || this.revision !== revision) { break; }
+      }
       this.pendingURIs = [];
       await this.refresh();
     } catch (e) { this.transferError = (e as Error).message; }
+    finally { this.activeSendJobs.delete(group); }
   }
   private async fileAction(file: TaildropFile, action: string, context: EndpointContext): Promise<void> {
     if (!this.isCurrent(context)) { return; }
@@ -415,20 +493,63 @@ export struct TailscaleTools {
     if (remembered?.quick) { this.connectSSH(); } else { this.pageMode = 'ssh-options'; }
   }
   private async connectSSH(): Promise<void> {
-    const request: TailscaleRequest = this.request(); request.StableID = this.peerID; request.Username = this.username.trim() || 'root'; request.TerminalType = this.terminalType.trim() || 'xterm-256color';
+    // 冻结本次连接的目标与参数：await 期间用户可能切回列表/换了端点，旧实现用实时的 this.peerID/request()
+    // 写「记住选项」，会把 A 的用户名/终端类型记到 B 名下；且 saveTerminalPreferences 失败会跳过后续 UI 更新，
+    // 服务端会话已建但界面停在选项页，用户重试就会多开一个 SSH 会话。
+    if (this.sshStarting || this.disposed || !this.peerID) { return; }
+    const peerID: string = this.peerID;
+    const tag: string = this.selectedTag;
+    const revision: number = this.revision;
+    const user: string = this.username.trim() || 'root';
+    const termType: string = this.terminalType.trim() || 'xterm-256color';
+    const remember: boolean = this.rememberOptions;
+    this.sshStarting = true;
+    let job: TailscaleJob | undefined = undefined;
     try {
+      const request: TailscaleRequest = new TailscaleRequest();
+      request.Tag = tag; request.StableID = peerID; request.Username = user; request.TerminalType = termType;
       const result = await this.client.call('ssh-start', request);
+      job = result.Job !== undefined && result.Job !== null ? result.Job : undefined;
+    } catch (e) {
+      this.sshStarting = false;
+      toast((e as Error).message);
+      return;
+    }
+    this.sshStarting = false;
+    if (job === undefined) { return; }
+    if (this.disposed || revision !== this.revision) {
+      // 已销毁或界面上下文已换代：刚创建的服务端会话无人接管，立即取消并移除，避免孤儿 shell。
+      const cancel: TailscaleRequest = new TailscaleRequest(); cancel.Tag = tag; cancel.JobID = job.ID;
+      this.client.call('job-cancel', cancel).then(() => { this.client.call('job-dismiss', cancel).catch(() => {}); }).catch(() => {});
+      return;
+    }
+    // 先进入终端视图，再保存偏好：保存失败只提示，不影响已建立的会话。
+    this.activeSessionID = job.ID;
+    this.pageMode = 'terminals';
+    this.jobs = this.jobs.concat([job]);
+    try {
       const preferences: TerminalPreferences = loadTerminalPreferences(this.directory);
-      preferences.remembered = preferences.remembered.filter((option: SSHRememberedOptions) => option.id !== this.optionsID(this.peerID));
-      preferences.remembered.push({ id: this.optionsID(this.peerID), username: request.Username, terminalType: request.TerminalType, quick: this.rememberOptions });
+      const id: string = 'local|' + tag + '|' + peerID;
+      preferences.remembered = preferences.remembered.filter((option: SSHRememberedOptions) => option.id !== id);
+      preferences.remembered.push({ id: id, username: user, terminalType: termType, quick: remember });
       saveTerminalPreferences(this.directory, preferences);
-      this.activeSessionID = result.Job!.ID; this.pageMode = 'terminals'; this.jobs = this.jobs.concat([result.Job!]);
-    } catch (e) { toast((e as Error).message); }
+    } catch (e) {
+      toast('会话已建立，但保存连接选项失败：' + (e as Error).message);
+    }
   }
   private async closeSession(job: TailscaleJob): Promise<void> {
-    if (!job.Done) { await this.jobAction(job, 'job-cancel'); }
-    await this.jobAction(job, 'job-dismiss');
-    this.activeSessionID = this.sessions().find((session: TailscaleJob) => session.ID !== job.ID)?.ID ?? '';
+    if (this.closingSessions.includes(job.ID)) { return; }
+    this.closingSessions = this.closingSessions.concat([job.ID]);
+    try {
+      // 旧实现把取消/移除失败都吞在 jobAction 里，仍继续下一步并切换当前会话选择：
+      // 原 SSH 会话其实还活着，界面却切走/隐藏，用户以为已关闭。现在任一步失败即中止。
+      if (!job.Done && !await this.jobAction(job, 'job-cancel')) { return; }
+      if (!await this.jobAction(job, 'job-dismiss')) { return; }
+      this.activeSessionID = this.sessions().find((session: TailscaleJob) => session.ID !== job.ID)?.ID ?? '';
+    } finally {
+      const at: number = this.closingSessions.indexOf(job.ID);
+      if (at >= 0) { this.closingSessions.splice(at, 1); }
+    }
   }
   private bytes(value: number): string { if (value < 1024) { return value.toString() + ' B'; } return value >= 1048576 ? (value / 1048576).toFixed(1) + ' MiB' : (value / 1024).toFixed(1) + ' KiB'; }
   @Builder
@@ -504,7 +625,7 @@ export struct TailscaleTools {
         this.separator()
         this.actionRow('打开登录页面', $r('app.media.ic_ts_login'), () => { this.openAuth(); })
         this.separator()
-        this.actionRow('显示登录二维码', $r('app.media.ic_ts_qr'), () => { this.qrDialog.open(); })
+        this.actionRow('显示登录二维码', $r('app.media.ic_ts_qr'), () => { this.showAuthQR(); })
       }
       if (endpoint.SupportsReauthenticate && endpoint.BackendState === 'NeedsLogin' && !endpoint.AuthURL && !endpoint.KeyAuth) {
         this.separator()
@@ -701,7 +822,7 @@ export struct TailscaleTools {
                     Circle().width(8).height(8).fill(peer.Online ? '#30c759' : '#898b91')
                     Column({ space: 4 }) {
                       Text(tailscalePeerName(peer)).fontSize(15).fontColor($r('app.color.text'))
-                      Text(peer.TailscaleIPs[0] || '').fontSize(12).fontColor($r('app.color.text_dim'))
+                      Text((peer.TailscaleIPs ?? [])[0] ?? '').fontSize(12).fontColor($r('app.color.text_dim'))
                     }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                     if (peer.StableID === this.endpoint()?.ExitNode?.StableID) { Text('✓').fontSize(15).fontColor($r('app.color.accent')) }
                   }.height(64).padding({ left: 16, right: 16 }).width('100%').enabled(!this.busy).onClick(() => { this.action('exit', peer.StableID); })

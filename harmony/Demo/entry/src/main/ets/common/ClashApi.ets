@@ -95,74 +95,14 @@ export class ClashApi {
     return parseProxies(raw);
   }
 
-  /** 兼容旧实现 */
+  /**
+   * 兼容旧实现的别名，行为与 snapshot() 完全一致。
+   * 旧副本是 parseProxies 之前的重复解析器：`type:null` 上 .toString() 抛 TypeError、
+   * `all:[null]` 同样抛、`proxies:"ab"` 被当成对象造出幽灵节点并标记 connected=true。
+   * 这里不再维护第二套解析逻辑，直接委托。
+   */
   async snapshotLegacy(): Promise<KernelSnapshot> {
-    const raw = await this.requestText('/proxies', http.RequestMethod.GET, '');
-    // 这段 JSON 来自内核 HTTP 响应：内核崩了/回了错误页时可以是任意文本。
-    // 旧实现直接 JSON.parse + as Record，坏响应会抛 SyntaxError 冒到调用方；
-    // 顶层是数组/null 时 `parsed['proxies']` 还会抛 TypeError。
-    // 这里与 snapshot()/parseProxies() 对齐：解析失败一律返回空快照。
-    const empty: KernelSnapshot = {
-      proxies: [], groups: [], nodes: [], connected: false, message: 'proxies 解析失败'
-    };
-    let root: Object;
-    try {
-      root = JSON.parse(raw) as Object;
-    } catch (e) {
-      return empty;
-    }
-    if (root === null || root === undefined || Array.isArray(root)) {
-      return empty;
-    }
-    const parsed: Record<string, Object> = root as Record<string, Object>;
-    const proxiesRaw: Object | undefined = parsed['proxies'];
-    if (proxiesRaw === undefined || proxiesRaw === null || Array.isArray(proxiesRaw)) {
-      return empty;
-    }
-    const proxiesMap: Record<string, Object> = proxiesRaw as Record<string, Object>;
-    const names: string[] = Object.keys(proxiesMap);
-    const all: ProxyEntry[] = [];
-    for (let i = 0; i < names.length; i++) {
-      const name: string = names[i];
-      const itemRaw: Object = proxiesMap[name];
-      // 单个条目也可能是 null/数组（内核半初始化时见过）：跳过而不是整份失败
-      if (itemRaw === null || itemRaw === undefined || Array.isArray(itemRaw)) {
-        continue;
-      }
-      const item: Record<string, Object> = itemRaw as Record<string, Object>;
-      const type: string = item['type'] === undefined ? '' : item['type'].toString();
-      const now: string = item['now'] === undefined ? '' : item['now'].toString();
-      let options: string[] = [];
-      if (item['all'] !== undefined && item['all'] !== null && Array.isArray(item['all'])) {
-        const arr: Object[] = item['all'] as Object[];
-        for (let j = 0; j < arr.length; j++) {
-          options.push(arr[j].toString());
-        }
-      }
-      let delay: number = 0;
-      if (item['history'] !== undefined && item['history'] !== null && Array.isArray(item['history'])) {
-        const hist: Object[] = item['history'] as Object[];
-        if (hist.length > 0) {
-          const lastRaw: Object = hist[hist.length - 1];
-          if (lastRaw !== null && lastRaw !== undefined && !Array.isArray(lastRaw)) {
-            const last: Record<string, Object> = lastRaw as Record<string, Object>;
-            if (last['delay'] !== undefined) {
-              delay = Number(last['delay']);
-            }
-          }
-        }
-      }
-      all.push({ name: name, type: type, now: now, all: options, delay: delay });
-    }
-    const groups: ProxyEntry[] = all.filter((p: ProxyEntry) => p.all.length > 0);
-    const nodes: ProxyEntry[] = all.filter((p: ProxyEntry) => p.all.length === 0);
-    return {
-      proxies: all,
-      groups: groups,
-      nodes: nodes,
-      connected: true,
-      message: '已连接 · ' + all.length + ' 个代理'
-    };
+    return this.snapshot();
   }
 
   async select(group: string, target: string): Promise<void> {

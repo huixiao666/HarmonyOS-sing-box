@@ -195,14 +195,16 @@ foreach ($path in $Hap) {
             $bytes = [IO.File]::ReadAllBytes($so.FullName)
             $ascii = [Text.Encoding]::GetEncoding('latin1').GetString($bytes)
             $kernel = if ($ascii.Contains('reF1nd')) { 'ref1nd' } else { 'official' }
-            $m = [regex]::Match($ascii, '1\.15\.0-alpha\.\d+(?:-reF1nd[\.\d]*)')
+            # 1.1.0 起内核为 1.15.0-beta.N（alpha.N 为历史版本）：两种预发布标签都要识别，
+            # 否则自检把 beta 包显示成 unknown + official(?)，-ExpectKernel ref1nd/dual 也永远对不上。
+            $m = [regex]::Match($ascii, '1\.15\.0-(?:alpha|beta)\.\d+(?:-reF1nd[\.\d]*)?')
             if ($m.Success) { $version = $m.Value }
             # 双内核包：除 libentry.so 外还带 libkernel_official.so
             $soSecond = Get-ChildItem $tmp -Recurse -Filter 'libkernel_official.so' -ErrorAction SilentlyContinue |
                 Select-Object -First 1
             if ($soSecond) {
                 $ascii2 = [Text.Encoding]::GetEncoding('latin1').GetString([IO.File]::ReadAllBytes($soSecond.FullName))
-                $m2 = [regex]::Match($ascii2, '1\.15\.0-alpha\.\d+')
+                $m2 = [regex]::Match($ascii2, '1\.15\.0-(?:alpha|beta)\.\d+(?:-reF1nd[\.\d]*)?')
                 $kernel = 'dual'
                 $version = $version + ' + ' + ($(if ($m2.Success) { $m2.Value } else { 'official' }))
                 Write-Host ("  [OK]   双内核包: {0} + 官方({1}), 两个 .so 共 {2:N1} MB" -f

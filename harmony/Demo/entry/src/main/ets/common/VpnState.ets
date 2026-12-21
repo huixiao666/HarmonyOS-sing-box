@@ -1,4 +1,5 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { writeAllText } from './AsyncControl';
 
 /**
  * VPN 扩展 <-> 界面进程之间的状态通道。
@@ -51,7 +52,8 @@ export function writeTextAtomic(path: string, text: string): void {
   const file = fs.openSync(tmp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
   let writeErr: Error | null = null;
   try {
-    fs.writeSync(file.fd, text);
+    // 短写保护：心跳/期望状态/配置若只写出一部分，rename 后读侧会拿到截断 JSON。
+    writeAllText(file.fd, text);
   } catch (e) {
     writeErr = e as Error;
   } finally {

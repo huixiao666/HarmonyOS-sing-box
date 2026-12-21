@@ -97,13 +97,21 @@ export struct TailscaleTerminalView {
       }
       if (state.Output) {
         pending = pending.then(async (): Promise<void> => {
-          if (this.alive && this.active && epoch === this.epoch) {
+          // 写入目标始终是本会话自己的 WebView：隐藏（active=false）只是被 switched away，Web 仍存活。
+          // 旧实现要求 this.active，若 runJavaScript 执行期间用户切到别的会话（activeChanged 使 epoch 变化），
+          // 数据已成功喂进 xterm 却提前返回、outputOffset 未推进；切回后同一段 Offset 再次 feed → 终端输出重复。
+          // 这里只在销毁（alive=false）时放弃，隐藏不阻断本会话的偏移推进。
+          if (this.alive) {
             await this.controller.runJavaScript('window.feed(' + JSON.stringify(state.Output) + ')');
           }
         });
       }
       await pending;
-      if (!this.alive || !this.active || epoch !== this.epoch) { return; }
+      // 数据已经喂进本实例自己的 xterm（隐藏 ≠ 销毁），必须把 outputOffset 推进到 OutputEnd；
+      // 若因 !active/epoch 变化在此返回，切回时 resumePolling 会以同一 Offset 重新拉取并再次 feed → 重复输出。
+      // 并发安全：polling 标志保证隐藏期间不会另起一轮；恢复后的新轮次会等本轮 polling=false 才发出，
+      // 读到的是这里已推进的偏移。只有实例销毁（alive=false）才放弃提交。
+      if (!this.alive) { return; }
       if (state.OutputEnd < this.outputOffset || state.OutputEnd < state.OutputStart) { throw new Error('终端输出偏移无效'); }
       if (state.OutputStart > this.outputOffset) {
         // Gap: a later tail was already drawn; do not replay its overlapping bytes.
@@ -135,10 +143,15 @@ export struct TailscaleTerminalView {
     ctx.startAbility({ action: 'ohos.want.action.viewData', uri: url }).catch(() => { toast('无法打开链接'); });
   }
   private async copy(): Promise<void> {
-    const result: string = await this.controller.runJavaScript('window.copySelection()');
-    let text: string = result;
-    try { text = JSON.parse(result) as string; } catch (_) {}
-    await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text));
+    // 复制是 onClick 直接调用的 async：runJavaScript/pasteboard 都可能 reject，
+    // 不捕获会变成未处理的 Promise 拒绝（页面无提示、日志里一条 unhandled rejection）。
+    try {
+      const result: string = await this.controller.runJavaScript('window.copySelection()');
+      let text: string = result;
+      try { text = JSON.parse(result) as string; } catch (_) {}
+      await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text));
+      toast('已复制');
+    } catch (e) { toast('复制失败：' + (e as Error).message); }
   }
   private async paste(): Promise<void> {
     try {

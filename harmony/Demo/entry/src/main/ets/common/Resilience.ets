@@ -1,5 +1,6 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { writeAllText } from './AsyncControl';
 
 /**
  * 后台自愈 / 保活 的公共基础设施。
@@ -57,7 +58,9 @@ function writeAtomic(path: string, text: string): boolean {
     const f = fs.openSync(tmp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
     let writeErr: Error | null = null;
     try {
-      fs.writeSync(f.fd, text);
+      // 短写保护：预算文件只剩半截时 readList 会当成空预算 → 重连限额失效。
+      // writeAllText 循环写满全部 UTF-8 字节，写不动时抛错，由下方统一返回 false。
+      writeAllText(f.fd, text);
     } catch (e) {
       writeErr = e as Error;
     } finally {
@@ -225,7 +228,7 @@ export function appendResilienceLog(dir: string, file: string, text: string): vo
     const line: string = '[' + new Date().toISOString() + '] ' + text + '\n';
     const f = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.APPEND);
     try {
-      fs.writeSync(f.fd, line);
+      writeAllText(f.fd, line);
     } finally {
       fs.closeSync(f);
     }

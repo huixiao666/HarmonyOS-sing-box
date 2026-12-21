@@ -69,12 +69,14 @@ export class TailscaleFiles {
     const replaced: boolean = n !== original;
     // ".." / "." / 空：拼进路径会逃出目录
     if (n === '' || n === '.' || n === '..') {
-      n = 'taildrop-' + Date.now().toString();
+      return 'taildrop-' + Date.now().toString();
     }
     // 旧实现按 UTF-16 长度 200 截断：100 个汉字只有 100 个字符，却是 300 字节，超过
     // 文件系统 NAME_MAX(255) 直接 ENAMETOOLONG；且截断/替换后不同原名会得到同一个文件名。
-    // 现在按 UTF-8 字节截到 ≤200，截断或替换过的名字追加原名短哈希，扩展名尽量保留。
-    if (TailscaleFiles.utf8Bytes(n) > 200) {
+    // 现在按 UTF-8 字节截到 ≤200，截断或替换过的名字都追加原名短哈希，扩展名尽量保留。
+    // 旧分支在「替换后恰好接近 200 字节」时发现 suffixed 超限就退回不带哈希的 n，
+    // 与字面同名的合法文件撞名；统一按预算截断正文后加哈希，任何分支都不会丢哈希。
+    if (TailscaleFiles.utf8Bytes(n) > 200 || replaced) {
       const dot: number = n.lastIndexOf('.');
       let ext: string = '';
       if (dot > 0 && n.length - dot <= 16 && TailscaleFiles.utf8Bytes(n.substring(dot)) <= 16) {
@@ -82,7 +84,7 @@ export class TailscaleFiles {
       }
       const suffix: string = '~' + TailscaleFiles.shortHash(original);
       const budget: number = 200 - TailscaleFiles.utf8Bytes(ext) - TailscaleFiles.utf8Bytes(suffix);
-      const body: string = n.substring(0, n.length - ext.length);
+      const body: string = ext.length > 0 ? n.substring(0, n.length - ext.length) : n;
       let kept: string = '';
       let used: number = 0;
       for (let i = 0; i < body.length; i++) {
@@ -106,21 +108,19 @@ export class TailscaleFiles {
         i += step - 1;
       }
       n = kept + suffix + ext;
-    } else if (replaced) {
-      // 替换过字符也加哈希：'a/b' 替换成 'a_b' 会与真的叫 'a_b' 的文件撞名
-      const dot: number = n.lastIndexOf('.');
-      const ext: string = dot > 0 && n.length - dot <= 16 ? n.substring(dot) : '';
-      const body: string = n.substring(0, n.length - ext.length);
-      const suffixed: string = body + '~' + TailscaleFiles.shortHash(original) + ext;
-      if (TailscaleFiles.utf8Bytes(suffixed) <= 200) {
-        n = suffixed;
-      }
     }
     return n;
   }
-  static async send(client: TailscaleClient, tag: string, peerID: string, uri: string, groupID: string): Promise<string> {
+  /**
+   * 发送一个文件。onCreated 在 file-create 返回后立即以服务端 jobID 回调：
+   * 调用方（TailscaleTools）据此登记「正在发送的 job」，即使用户的 job 列表快照还没刷新到它，
+   * 点「停止此批发送」时也能把它取消，而不是让它在上传提交后仍被送达。
+   */
+  static async send(client: TailscaleClient, tag: string, peerID: string, uri: string, groupID: string,
+    onCreated?: (jobID: string) => void): Promise<string> {
     const file: fs.File = fs.openSync(uri, fs.OpenMode.READ_ONLY);
     let jobID: string = '';
+    let failed: boolean = false;
     try {
       const request: TailscaleRequest = new TailscaleRequest();
       request.Tag = tag; request.StableID = peerID; request.GroupID = groupID || TailscaleFiles.newJobID();
@@ -128,6 +128,9 @@ export class TailscaleFiles {
       request.Size = fs.statSync(file.fd).size;
       const created = await client.call('file-create', request);
       jobID = created.Job!.ID;
+      if (onCreated !== undefined) {
+        onCreated(jobID);
+      }
       let offset: number = 0;
       const codec: util.Base64Helper = new util.Base64Helper();
       while (offset < request.Size) {
@@ -145,9 +148,16 @@ export class TailscaleFiles {
       await client.call('file-commit', commit);
       return jobID;
     } catch (error) {
+      failed = true;
       TailscaleFiles.cancelJob(client, tag, jobID);
       throw new Error((error as Error).message);
-    } finally { fs.closeSync(file); }
+    } finally {
+      // 关闭源文件失败不能掩盖真正的发送错误：finally 里抛出的异常会覆盖 catch 尚未传播的原始错误。
+      // 只有发送本身成功、唯独 close 失败时，才把关闭错误上抛。
+      let closeError: Error | null = null;
+      try { fs.closeSync(file); } catch (e) { closeError = e as Error; }
+      if (closeError !== null && !failed) { throw closeError; }
+    }
   }
   static async download(client: TailscaleClient, tag: string, name: string, destination: string): Promise<void> {
     // 请求名保持对端原名（内核按它找文件），落盘路径由调用方用 safeName 拼
@@ -181,7 +191,8 @@ export class TailscaleFiles {
           const chunk: ArrayBuffer = new ArrayBuffer(data.length - chunkOffset);
           new Uint8Array(chunk).set(data.subarray(chunkOffset));
           const n: number = fs.writeSync(target.fd, chunk);
-          if (n === 0) { throw new Error('无法写入目标文件'); }
+          // 返回 0 或负数都说明没有进展：继续循环会死循环，直接按写入失败处理并清理半截文件。
+          if (n <= 0) { throw new Error('无法写入目标文件'); }
           chunkOffset += n;
           written += n;
         }
@@ -197,7 +208,14 @@ export class TailscaleFiles {
       failed = true;
       throw new Error((error as Error).message);
     } finally {
-      if (target) { fs.closeSync(target); }
+      // 顺序与异常安全：closeSync 在磁盘满/介质错误时可能再抛，旧写法会让它直接冲出 finally，
+      // 跳过下面的半截文件删除和 file-close —— 留下损坏缓存文件，并让服务端 download job 泄漏到上限 8。
+      // 现在先捕获 close 错误：无论如何都执行 unlink 与 file-close；close 错误只在成功路径上抛，
+      // 失败路径保留原始错误。
+      let closeError: Error | null = null;
+      if (target) {
+        try { fs.closeSync(target); } catch (closeErr) { closeError = closeErr as Error; }
+      }
       if (failed && target) {
         try {
           fs.unlinkSync(destination);
@@ -207,6 +225,9 @@ export class TailscaleFiles {
       }
       const close: TailscaleRequest = new TailscaleRequest(); close.Tag = tag; close.JobID = jobID;
       client.call('file-close', close).catch((_error: Object) => {});
+      if (closeError !== null && !failed) {
+        throw closeError as Error;
+      }
     }
   }
   static async save(context: common.UIAbilityContext, client: TailscaleClient, tag: string, name: string): Promise<void> {

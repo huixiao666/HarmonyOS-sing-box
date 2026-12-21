@@ -19,7 +19,7 @@
 
 | 安装包 | 内核 | 订阅 |
 | --- | --- | --- |
-| `HarmonyOS-sing-box-1.1.3-unsigned.hap`（未签名，需重签后安装；2026-12-21 内核更新版，152,354,045 B；1.1.2 的旧包仍保留在旧 Release） | 官方 `1.15.0-beta.4` + [reF1nd](https://github.com/reF1nd/sing-box) `1.15.0-beta.2-reF1nd` 双内核 | ✅（reF1nd 模式支持 providers） |
+| `HarmonyOS-sing-box-1.1.3-unsigned.hap`（未签名，需重签后安装；2026-12-21 内核更新版，152,354,205 B；1.1.2 的旧包仍保留在旧 Release） | 官方 `1.15.0-beta.4` + [reF1nd](https://github.com/reF1nd/sing-box) `1.15.0-beta.2-reF1nd` 双内核 | ✅（reF1nd 模式支持 providers） |
 
 最新版本：<https://github.com/huixiao666/HarmonyOS-sing-box/releases/latest>
 
@@ -161,7 +161,7 @@ Release 里的 `singbox-1.0.0-release.hap` 是**发布证书**签名，profile �
   （`OpenInterface` 多一个参数、reF1nd 多了 `CreateAutoRedirectListener`），用 `ref1nd` 构建标签切换。
 
 以上补丁已在 2026-12-21 复刻到 beta.4 / beta.2-reF1nd 源码树，详见 `docs/WHATS-NEW-1.1.3.md` 的“内核更新（2026-12-21）”一节，
-另外还有 sing-tun `UDPEgressPool` nil 守卫、wireguard-go 关闭 GSO/PKTINFO、WARP-MASQUE 端点 `warp-masque`。
+另外还有 sing-tun `tun_linux_flags.go` 的 `TUNGETIFF` 放行、`UDPEgressPool` nil 守卫、wireguard-go `listenNet` bind 次序修正与关闭 GSO/PKTINFO、WARP-MASQUE 端点 `warp-masque`。
 
 换上游/换分支只要给脚本指定仓库（示例；`-SkipHap` 只编库）：
 

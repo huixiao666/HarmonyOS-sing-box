@@ -10,8 +10,9 @@
 
 | 附件 | 说明 |
 | --- | --- |
-| `HarmonyOS-sing-box-1.1.3-unsigned.hap` | 未签名安装包（**152,354,045 字节**，release 构建，含更新后的双内核）。真机安装前需用 DevEco Studio 自动签名或 AGC 证书重签；直接 `hdc install` 会被系统拒绝（`9568320 no signature file`） |
+| `HarmonyOS-sing-box-1.1.3-unsigned.hap` | 未签名安装包（**152,354,205 字节**，release 构建，含更新后的双内核及补丁）。真机安装前需用 DevEco Studio 自动签名或 AGC 证书重签；直接 `hdc install` 会被系统拒绝（`9568320 no signature file`） |
 | `HarmonyOS-sing-box-1.1.3-unsigned.hap.sha256` | 上面 HAP 的 SHA-256（`<大写HEX> *<文件名>`） |
+| `HarmonyOS-sing-box-1.1.3-signed.hap`（仅本地归档，见 `E:\1\dist`） | 本机 DevEco 调试证书签名的 release 包（153,581,341 字节，仅对本机设备有效），已安装到测试机 |
 | `sing-box-1.1.3-core-libs.zip` | 两个内核静态库 `libsbbridge.a`（reF1nd）与 `libsbbridge_official.a`（官方），放到 `harmony/Demo/entry/libs/arm64-v8a/` 后即可本地构建 |
 | `libsbbridge.h` / `libsbbridge_official.h` | 对应的 cgo 头文件（`SBStart/SBStop/SBStats/SBWarp…/SBTailscaleRemoteStart` 等 C 接口声明） |
 
@@ -63,7 +64,7 @@
 ## 构建信息
 
 - 源码：`harmony/Demo`（ArkTS + C++ N-API），release 构建 `BUILD SUCCESSFUL`，`module.json` 为 `debug=false / buildMode=release`
-- 内核（2026-12-21 更新）：reF1nd `1.15.0-beta.2-reF1nd`（`libsbbridge.a` 216,119,298 B）+ 官方 `1.15.0-beta.4`（`libsbbridge_official.a` 206,375,130 B），均带 `with_tailscale`、`with_openvpn`、WARP-MASQUE 端点（`warp-masque`）及鸿蒙补丁（tun fd 透传、禁用 netlink 监视器、gVisor IsSocketFD fstat 放行、sing-tun UDPEgressPool nil 守卫、wireguard-go 关闭 GSO/PKTINFO）
+- 内核（2026-12-21 更新，含 TUNGETIFF / wireguard bind 次序修正）：reF1nd `1.15.0-beta.2-reF1nd`（`libsbbridge.a` 216,119,466 B）+ 官方 `1.15.0-beta.4`（`libsbbridge_official.a` 206,375,298 B），均带 `with_tailscale`、`with_openvpn`、WARP-MASQUE 端点（`warp-masque`）及鸿蒙补丁（tun fd 透传、禁用 netlink 监视器、gVisor IsSocketFD fstat 放行、sing-tun UDPEgressPool nil 守卫、wireguard-go 关闭 GSO/PKTINFO）
 - 工程根新增 `hvigorw.bat` 转发脚本，便于在非默认盘安装 DevEco Studio 时用命令行构建（遵循 `DEVECO_HOME` / `DEVECO_SDK_HOME`）
 
 ## 校验

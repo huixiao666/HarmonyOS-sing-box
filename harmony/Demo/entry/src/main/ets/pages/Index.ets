@@ -2123,7 +2123,7 @@ struct Index {
           this.Hairline()
           this.ToolRowAction($r('app.media.ic_swap_a'), 'STUN 测试', 5)
           this.Hairline()
-          this.ToolRowAction($r('app.media.ic_bolt_a'), 'WARP 一键出站', 7, this.warpToolHint())
+          this.WarpToolRow()
         }
         .backgroundColor(CARD)
         .borderRadius(20)
@@ -2153,25 +2153,41 @@ struct Index {
     .scrollBar(BarState.Off)
   }
 
-  /** 工具栏上的 WARP 状态提示：一眼看出当前跑的是哪种传输、是否在运行 */
-  private warpToolHint(): string {
-    const active: string = this.activeConfig;
-    const isMasque: boolean = active.indexOf('MASQUE') >= 0;
-    const isWarp: boolean = isMasque || active.indexOf('WARP') >= 0;
-    if (!isWarp) {
-      return '';
-    }
-    const transport: string = isMasque ? 'MASQUE 443' : 'WireGuard';
-    if (this.vpnOn) {
-      if (isMasque && !this.warpTunnelOk) {
-        return '未连通（可能 UDP 限速）';
+  /**
+   * 工具栏上的 WARP 状态行：一眼看出当前跑的是哪种传输、是否在运行。
+   * 注意提示文字里的 @State 必须在 UI 表达式里直接读取（不能经 warpToolHint() 方法传参）：
+   * 旧写法把 this.warpToolHint() 的结果当参数传给 ToolRowAction，ArkUI 编译期收集不到
+   * 方法内部的 running/vpnOn/starting 依赖，在工具页内启动或停止服务后提示不会实时刷新，
+   * 要切走再切回来才变。本机代理模式运行态只体现在 localProxyOnly && running，旧逻辑同样漏判。
+   */
+  @Builder
+  WarpToolRow() {
+    Row({ space: 14 }) {
+      this.Icon($r('app.media.ic_bolt_a'), 19, 1)
+      Text('WARP 一键出站').fontSize(16).fontColor(TEXT)
+      if (this.activeConfig.indexOf('MASQUE') >= 0 || this.activeConfig.indexOf('WARP') >= 0) {
+        if (this.vpnOn || (this.localProxyOnly && this.running)) {
+          Text(this.activeConfig.indexOf('MASQUE') >= 0
+            ? (this.warpTunnelOk ? 'MASQUE 443 运行中' : '未连通（可能 UDP 限速）')
+            : 'WireGuard 运行中')
+            .fontSize(11).fontColor(TEXT_DIM).margin({ left: 8 })
+        } else if (this.starting) {
+          Text(this.activeConfig.indexOf('MASQUE') >= 0 ? 'MASQUE 443 启动中' : 'WireGuard 启动中')
+            .fontSize(11).fontColor(TEXT_DIM).margin({ left: 8 })
+        } else {
+          Text(this.activeConfig.indexOf('MASQUE') >= 0 ? 'MASQUE 443 已停止' : 'WireGuard 已停止')
+            .fontSize(11).fontColor(TEXT_DIM).margin({ left: 8 })
+        }
       }
-      return transport + ' 运行中';
+      Blank()
+      this.Icon($r('app.media.ic_chevron'), 15, 0.35)
     }
-    if (this.starting) {
-      return transport + ' 启动中';
-    }
-    return transport + ' 已停止';
+    .width('100%')
+    .height(56)
+    .padding({ left: 16, right: 16 })
+    .onClick(() => {
+      this.openWarp();
+    })
   }
 
   @Builder
@@ -5451,7 +5467,36 @@ struct Index {
         return;
       }
       this.warpTunnelTimer = -1;
-      if (!this.vpnOn) {
+      const localActive: boolean = this.localProxyOnly && this.running;
+      if (!this.vpnOn && !localActive) {
+        return;
+      }
+      if (this.localProxyOnly) {
+        // 本机代理模式：主进程就是内核宿主，直接走 mixed-in(127.0.0.1:7890) 发一次真实请求。
+        // 不能照搬 VPN 分支读扩展落盘的 proxies.json/traffic.json（本机模式不写这两份快照），
+        // 也不能用 api.testDelay('warp')：sing-box Clash API 的 /proxies/{name} 只查 outbounds，
+        // 不查 endpoints，WARP 是 endpoint，会必然 404 误判失败。
+        const t0: number = Date.now();
+        this.proxyFetch('https://www.gstatic.com/generate_204', 10000).then((len: number) => {
+          if (gen !== this.warpTunnelGen || !this.localProxyOnly || !this.running) {
+            return;
+          }
+          if (len >= 0) {
+            this.warpTunnelOk = true;
+            toast('MASQUE 已连通，耗时 ' + (Date.now() - t0) + ' ms');
+            return;
+          }
+          this.warpTunnelOk = false;
+          this.warpError = 'MASQUE 25 秒内未能通过本机代理连通：当前网络可能对 UDP/QUIC 限速，可切回普通节点';
+          toast('MASQUE 暂未连通，可切回普通节点');
+        }).catch((e: Object) => {
+          if (gen !== this.warpTunnelGen || !this.localProxyOnly || !this.running) {
+            return;
+          }
+          this.warpTunnelOk = false;
+          this.warpError = 'MASQUE 本机代理连通性检测失败：' + (e as Error).message;
+          toast('MASQUE 暂未连通，可切回普通节点');
+        });
         return;
       }
       // VPN 模式下内核跑在扩展进程，主进程连不上 127.0.0.1:9090：
@@ -5550,6 +5595,25 @@ struct Index {
     return true;
   }
 
+  /**
+   * 按当前服务模式启动刚生成的 WARP MASQUE 配置。
+   * 旧实现无论「服务模式」是否为本机代理都直接 startVpn()：
+   * 本机代理会在毫无提示的情况下被切成 VPN（状态栏出现 VPN、Tailscale/代理端口让路），
+   * 而界面服务模式仍显示本机代理，前后矛盾。MASQUE 配置自带 mixed 入站，两种模式都能跑，
+   * 这里按用户选择分流；本机代理由 startLocalKernel 的异步状态机负责启动完成。
+   */
+  private startWarpMasqueService(): void {
+    if (this.disposed) {
+      return;
+    }
+    if (this.localProxyOnly) {
+      this.startLocalKernel();
+    } else {
+      this.startVpn();
+    }
+    this.watchMasqueTunnel();
+  }
+
   /** MASQUE 身份拿到后：写配置、设为激活、启动 */
   private finishWarpMasque(poll: WarpPoll): boolean {
     // 自检成功：复位 25 秒自检结果，等待下一次自检
@@ -5643,15 +5707,10 @@ struct Index {
       }
       this.warpDeferTimer = setTimeout(() => {
         this.warpDeferTimer = -1;
-        if (this.disposed) {
-          return;
-        }
-        this.startVpn();
-        this.watchMasqueTunnel();
+        this.startWarpMasqueService();
       }, 1500);
     } else {
-      this.startVpn();
-      this.watchMasqueTunnel();
+      this.startWarpMasqueService();
     }
     return true;
   }

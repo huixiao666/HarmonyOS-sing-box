@@ -501,6 +501,15 @@ struct Index {
   private vpnRestartAt: number = 0;
   private vpnRestarting: boolean = false;
   private resumePending: boolean = false;
+  /**
+   * 连续重连达到上限后的冷却截止时间（第 32 轮）。
+   * 旧实现到上限直接把 vpnOn 置 false「已暂停自动重连」：后台 tick 不再判活，
+   * 真机实测后台连续启动多个应用时 :vpn 扩展 2 分钟被 LowMemoryKill 4 次，
+   * 前 3 次都自动拉起了，第 4 次撞上限后 VPN 就一直关着（切回 App 也不恢复）。
+   * 现在改为冷却期（60s→120s→300s 退避）：期间保持 vpnOn=true 继续后台判活，到期后自动再试。
+   */
+  private vpnCooldownUntil: number = 0;
+  private vpnCooldownStep: number = 0;
   /** 自动重连 / 自动恢复的延迟定时器句柄；页面销毁时必须清，否则会在无 UI 上下文再拉起 VPN */
   private vpnRestartTimer: number = -1;
   private vpnResumeTimer: number = -1;
@@ -540,6 +549,8 @@ struct Index {
   private selfHealSeen: number = 0;
   /** 后台巡检节拍：每 60 次 tick（约 30 秒）落一次自愈链路日志 */
   private bgWatchSeq: number = 0;
+  /** 后台恢复节拍（第 32 轮）：vpnOn=false 但用户仍期望 VPN 时每 30 次 tick（约 15 秒）尝试一次恢复 */
+  private bgRecoverSeq: number = 0;
   /** 看门狗当前是否已注册（避免每次前后台切换都 stopWork+startWork） */
   private watchdogOn: boolean = false;
   /** 已看到但尚未确认（尚未回到 RUNNING）的自愈增量：等真正确认成功再计入与清预算 */
@@ -646,12 +657,26 @@ struct Index {
       }
       // 不能再用缓存的 this.uiBg 当门禁：后台期间读到 true 后，回前台时没有别处复位它，
       // 轮询会被永久卡死。是否后台交给 tick() 每次从 ui-bg 标记重新判断。
-      // renderGate 暂停 = 页面已隐藏（onPageHide）：此时只在 VPN 开着时调用 tick()，
-      // 由 tick() 的后台分支只做心跳判活（见 tick 内的 !renderGate.active 分支），不做任何界面刷新。
-      if (this.renderGate.active || this.vpnOn) {
+      // renderGate 暂停 = 页面已隐藏（onPageHide）：此时只在「VPN 开着」或「用户仍期望 VPN 开着」时调用 tick()，
+      // 由 tick() 的后台分支做心跳判活 / 低频恢复（见 tick 内的 !renderGate.active 分支），不做任何界面刷新。
+      // 第 32 轮：判据从 `this.vpnOn` 扩成 vpnDesiredOrOn() —— 后台重启落空或冷却期间 vpnOn 可能是 false，
+      // 旧门禁会让 500ms 定时器空转、不再进 tick()，后台看护从此断掉（直到切回 App）。
+      if (this.renderGate.active || this.vpnDesiredOrOn()) {
         this.tick();
       }
     }, 500);
+  }
+
+  /** 后台 tick 门禁：VPN 开着 / 正在启动 / 用户仍期望 VPN 开着（vpn-desired.json=true）三者任一成立 */
+  private vpnDesiredOrOn(): boolean {
+    if (this.vpnOn || this.vpnStarting || this.starting) {
+      return true;
+    }
+    try {
+      return isVpnDesired(this.filesRoot());
+    } catch (e) {
+      return false;
+    }
   }
 
   onPageShow(): void {
@@ -659,6 +684,29 @@ struct Index {
     // 所以必须先把渲染门恢复，否则回到前台后一直停在后台分支、界面不刷新。
     this.renderGate.resume();
     this.resumeUiPolls();
+    this.onPageShowVpnKick();
+  }
+
+  /**
+   * 回到前台时把 VPN 恢复链路踢一下（第 32 轮）：
+   *   - 正在冷却（后台连续被系统回收扩展后的退避）：立刻结束冷却，下一拍 tick 立即重试；
+   *   - vpnOn=false 但用户仍期望 VPN 开着（旧版放弃重连后残留 / 后台重启落空）：立刻走 restoreVpnState。
+   * 旧实现 onPageShow 只恢复渲染门，这个态下即使切回 App 也不会自动拉起，只能手动点「启动」。
+   */
+  private onPageShowVpnKick(): void {
+    if (this.disposed) {
+      return;
+    }
+    if (this.vpnCooldownUntil > 0) {
+      this.vpnCooldownUntil = 0;
+      this.vpnLostCount = 0;
+      this.logWatchdog('page show: clear restart cooldown, retry vpn now');
+      return;
+    }
+    if (!this.vpnOn && !this.running && !this.starting && !this.resumePending && isVpnDesired(this.filesRoot())) {
+      this.logWatchdog('page show: vpn desired but off, restore vpn');
+      this.restoreVpnState();
+    }
   }
 
   /**
@@ -685,6 +733,7 @@ struct Index {
     this.renderGate.pause();
     // 进入后台后尽快（≤30 秒）落第一条 bg watch alive，事后可确认后台看门狗真的在跑
     this.bgWatchSeq = 0;
+    this.bgRecoverSeq = 0;
     this.logWatchdog('page hidden: bg watchdog armed (timerAlive=' + (this.timerId >= 0) +
       ', vpnOn=' + this.vpnOn + ')');
   }
@@ -9930,6 +9979,10 @@ struct Index {
       // 用户手动启动：取消可能还在排队的「自动恢复」，并重置重连预算
       this.resumePending = false;
       this.clearVpnRestartBudget();
+      // 手动启动清掉冷却退避与连试计数，避免刚点启动还要先等冷却
+      this.vpnCooldownUntil = 0;
+      this.vpnCooldownStep = 0;
+      this.vpnRestartCount = 0;
     }
     this.vpnStartedAt = Date.now();
     this.vpnLostCount = 0;
@@ -9997,6 +10050,7 @@ struct Index {
         this.starting = false;
         this.statusText = '启动中…';
         this.serviceMsg = '已启动，内核在 VPN 扩展进程内运行';
+        this.logWatchdog('vpn extension start accepted (auto=' + auto + ')');
         // 记住「用户想要 VPN 开着」：进程被杀 / 手机重启后再打开 App 能自动恢复
         writeVpnDesired(this.filesRoot(), true);
         // 同步注册看门狗：即使界面进程随后被系统回收，隧道也有人看护
@@ -10016,6 +10070,7 @@ struct Index {
         this.vpnOn = false;
         this.running = false;
         this.starting = false;
+        this.logWatchdog('vpn extension start failed (auto=' + auto + '): ' + JSON.stringify(e));
         if (auto && fallback) {
           this.fallbackToLocalProxy('VPN 启动失败');
         } else {
@@ -10395,6 +10450,9 @@ struct Index {
       // 否则 10 分钟窗口内花满 5 次后，即使已经稳定很久，下次故障仍会被预算拒绝。
       if (now - this.vpnStartedAt > 120000) {
         this.vpnRestartCount = 0;
+        // 稳定运行 2 分钟：上一轮的冷却退避清零，下次真故障从最短冷却重新开始
+        this.vpnCooldownStep = 0;
+        this.vpnCooldownUntil = 0;
         if (!this.uiBudgetResetDone) {
           this.uiBudgetResetDone = true;
           resetRestartBudget(this.filesRoot(), 'ui');
@@ -10491,6 +10549,10 @@ struct Index {
       return;
     }
     const now: number = Date.now();
+    // 冷却期（连续重连到上限后的退避）：保持 vpnOn=true，到期后由 syncVpnState 再次进入本函数重试
+    if (now < this.vpnCooldownUntil) {
+      return;
+    }
     if (now - this.vpnRestartAt < 15000) {
       return;
     }
@@ -10504,15 +10566,21 @@ struct Index {
       return;
     }
     if (this.vpnRestartCount >= 3 || !this.vpnRestartAllowed()) {
-      this.vpnOn = false;
-      this.running = false;
+      // 第 32 轮：不再「暂停自动重连」永久放弃（旧实现把 vpnOn 置 false → 后台 tick 不再判活，
+      // VPN 一直关着，只有用户切回/重开 App 才恢复）。真机实测：后台连续启动多个应用时
+      // :vpn 扩展 2 分钟被系统 LowMemoryKill 4 次，前 3 次都自动拉起，第 4 次撞上限后永久放弃。
+      // 改为冷却退避（60s→120s→300s）：期间 vpnOn 保持 true，后台 tick 继续 syncVpnState 判活，
+      // 冷却到期自动再试；是否放行仍受连试上限与持久化预算（10 分钟 5 次）约束。
+      this.vpnCooldownStep = this.vpnCooldownStep < 3 ? this.vpnCooldownStep + 1 : 3;
+      const cooldownMs: number = this.vpnCooldownStep === 1 ? 60000 : (this.vpnCooldownStep === 2 ? 120000 : 300000);
+      this.vpnCooldownUntil = now + cooldownMs;
+      this.vpnLostCount = 0;
       this.starting = false;
-      // running 也必须复位：否则界面仍认为服务在跑（隐藏配置卡/禁用启动按钮），
-      // 而且 tick 会继续每 ~1.5 秒打一次本地 9090 的死请求。
-      this.running = false;
-      this.statusText = '连接中断';
-      this.serviceMsg = 'VPN 扩展反复退出，已暂停自动重连，请手动重新开启';
-      // 保留 desired=true：下次打开 App 时还会再尝试恢复；同时尽量收掉可能残留的空壳 VPN
+      // 新一轮连试计数清零：冷却到期后允许再试（持久化预算仍照常扣减）
+      this.vpnRestartCount = 0;
+      this.statusText = '连接中断，' + Math.round(cooldownMs / 1000) + ' 秒后自动重试…';
+      this.serviceMsg = 'VPN 扩展被系统反复回收（多为后台内存压力），稍后自动重试';
+      // 尽量收掉可能残留的空壳 VPN（扩展已死时 stop 静默失败，可忽略）
       try {
         vpnExtension.stopVpnExtensionAbility(this.vpnWant()).catch((e: Object) => {
           // ignore
@@ -10520,15 +10588,18 @@ struct Index {
       } catch (e) {
         // ignore
       }
-      toast('VPN 反复断开，已暂停自动重连');
-      // 界面侧放弃后，看门狗仍然按自己的预算尝试（更慢、更省电），
-      // 这样用户不需要重新打开 App 也可能自愈；日志里能看出是谁拉起的。
-      this.logWatchdog('ui gave up restart, watchdog keeps guarding');
+      if (this.renderGate.active) {
+        // 只在页面可见时提示；后台被系统回收属内存压力下的常态，不打扰用户
+        toast('VPN 被系统回收，稍后自动重试');
+      }
+      this.logWatchdog('ui restart cooldown ' + cooldownMs + 'ms (step=' + this.vpnCooldownStep +
+        '), keep background watching, will retry');
       this.syncWatchdog(true);
       return;
     }
     this.vpnRestartCount++;
     this.vpnRestartAt = now;
+    this.logWatchdog('vpn lost: restart extension (count=' + this.vpnRestartCount + ', lostCount=' + this.vpnLostCount + ')');
     this.vpnRestarting = true;
     this.vpnLostCount = 0;
     this.starting = true;
@@ -10667,11 +10738,21 @@ struct Index {
       // 而扩展心跳是 2 秒一次、判死窗口只有 12 秒，边界上很容易错过一次判死。
       // 现在后台仍然每次 tick 都判活（纯文件读，开销可忽略），只是不再刷新界面。
       if (this.vpnOn) {
+        this.bgRecoverSeq = 0;
         this.syncVpnState();
         // 后台长期运行时每 30 秒把自愈链路状态落一次盘，方便事后排障
         this.bgWatchSeq = (this.bgWatchSeq + 1) % 60;
         if (this.bgWatchSeq === 0) {
           this.logWatchdog('bg watch alive, vpnOn=' + this.vpnOn + ' selfHeals=' + this.selfHealSeen);
+        }
+      } else if (!this.starting && !this.vpnStarting && !this.resumePending && isVpnDesired(this.filesRoot())) {
+        // 第 32 轮：vpnOn=false 但用户仍期望 VPN 开着（后台重启被拒 / restore 落空 / 冷却残留态）：
+        // 每 30 拍（约 15 秒）尝试一次 restoreVpnState（仍受 10 分钟 5 次的持久化预算约束），
+        // 不再像旧实现那样只能等用户切回 App 才恢复。
+        this.bgRecoverSeq = (this.bgRecoverSeq + 1) % 30;
+        if (this.bgRecoverSeq === 0) {
+          this.logWatchdog('bg watch: vpn desired but off, try restore');
+          this.restoreVpnState();
         }
       }
       return;

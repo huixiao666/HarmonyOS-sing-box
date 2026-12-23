@@ -42,13 +42,13 @@ function methodBody(src, signature) {
 }
 
 // ---------------- 版本号 ----------------
-check('V27-1 版本号提升到 1.1.14 / 1000026（三处同步）', () => ({
-  appCode: /versionCode:\s*1000026\b/.test(appJson),
-  appName: /versionName:\s*"1\.1\.16"/.test(appJson),
-  profileCode: /versionCode:\s*1000026\b/.test(profile),
-  profileName: /versionName:\s*'1\.1\.16'/.test(profile),
-  signedCode: /versionCode:\s*1000026\b/.test(signedBak),
-  signedName: /versionName:\s*'1\.1\.16'/.test(signedBak)
+check('V27-1 版本号提升到 1.1.14 / 1000027（三处同步）', () => ({
+  appCode: /versionCode:\s*1000027\b/.test(appJson),
+  appName: /versionName:\s*"1\.1\.17"/.test(appJson),
+  profileCode: /versionCode:\s*1000027\b/.test(profile),
+  profileName: /versionName:\s*'1\.1\.17'/.test(profile),
+  signedCode: /versionCode:\s*1000027\b/.test(signedBak),
+  signedName: /versionName:\s*'1\.1\.17'/.test(signedBak)
 }), { appCode: true, appName: true, profileCode: true, profileName: true, signedCode: true, signedName: true });
 
 // ---------------- F27-1 内存详情实时刷新 ----------------

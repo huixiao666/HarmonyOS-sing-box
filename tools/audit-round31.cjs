@@ -60,13 +60,13 @@ function methodBody(src, signature) {
   }
 
   // ---------------- 版本号 ----------------
-  check('V31-1 版本号提升到 1.1.16 / 1000026（三处同步）', () => ({
-    appCode: /versionCode:\s*1000026\b/.test(appJson),
-    appName: /versionName:\s*"1\.1\.16"/.test(appJson),
-    profileCode: /versionCode:\s*1000026\b/.test(profile),
-    profileName: /versionName:\s*'1\.1\.16'/.test(profile),
-    signedCode: /versionCode:\s*1000026\b/.test(signedBak),
-    signedName: /versionName:\s*'1\.1\.16'/.test(signedBak)
+  check('V31-1 版本号提升到 1.1.17 / 1000027（三处同步）', () => ({
+    appCode: /versionCode:\s*1000027\b/.test(appJson),
+    appName: /versionName:\s*"1\.1\.17"/.test(appJson),
+    profileCode: /versionCode:\s*1000027\b/.test(profile),
+    profileName: /versionName:\s*'1\.1\.17'/.test(profile),
+    signedCode: /versionCode:\s*1000027\b/.test(signedBak),
+    signedName: /versionName:\s*'1\.1\.17'/.test(signedBak)
   }), { appCode: true, appName: true, profileCode: true, profileName: true, signedCode: true, signedName: true });
 
   // ---------------- F31-1 看门狗链式快速任务 ----------------
@@ -291,7 +291,7 @@ function methodBody(src, signature) {
       showResumeBeforePoll: showBody.indexOf('this.renderGate.resume();') >= 0 &&
         showBody.indexOf('this.resumeUiPolls();') >= 0 &&
         showBody.indexOf('this.renderGate.resume();') < showBody.indexOf('this.resumeUiPolls();'),
-      cbAllowsBgTick: cb.indexOf('this.renderGate.active || this.vpnOn') >= 0,
+      cbAllowsBgTick: cb.indexOf('this.renderGate.active || this.vpnDesiredOrOn()') >= 0,
       cbCallsTick: cb.indexOf('this.tick();') >= 0
     };
   }, {
@@ -311,6 +311,7 @@ function methodBody(src, signature) {
     let gatePauses = 0;
     let gateResumes = 0;
     let resumeCalls = 0;
+    let kickCalls = 0;
     const logs = [];
     const p = Object.assign(new Page(), {
       disposed: false,
@@ -322,6 +323,8 @@ function methodBody(src, signature) {
       renderGate: { pause() { gatePauses++; }, resume() { gateResumes++; } },
       logWatchdog(t) { logs.push(t); },
       resumeUiPolls() { resumeCalls++; },
+      // 第 32 轮起 onPageShow 末尾还会踢一次 VPN 恢复链路（F32-2，见 audit-round32.cjs）
+      onPageShowVpnKick() { kickCalls++; },
       clearTimeout(id) { cleared.push(id); return 1; }
     });
     p.onPageHide();
@@ -331,7 +334,7 @@ function methodBody(src, signature) {
       bgWatchSeq: p.bgWatchSeq, log: logs[0]
     };
     p.onPageShow();
-    const afterShow = { gateResumes, resumeCalls, timerId: p.timerId };
+    const afterShow = { gateResumes, resumeCalls, timerId: p.timerId, kickCalls };
     // 全局 clearTimeout 不存在于该编译桩：若 enterPageHidden 依赖全局 clearTimeout 会抛错 → threw
     return { afterHide, afterShow };
   }, {
@@ -339,7 +342,7 @@ function methodBody(src, signature) {
       gatePauses: 1, gateResumes: 0, timerId: 3, netCheckTimer: -1, netCheckTimer2: -1, bgWatchSeq: 0,
       log: 'page hidden: bg watchdog armed (timerAlive=true, vpnOn=true)'
     },
-    afterShow: { gateResumes: 1, resumeCalls: 1, timerId: 3 }
+    afterShow: { gateResumes: 1, resumeCalls: 1, timerId: 3, kickCalls: 1 }
   });
 
   check('F31-4c 后台自愈链路上的 toast 加保护：页面隐藏时 showToast 抛错不打断看门狗/重连', () => {

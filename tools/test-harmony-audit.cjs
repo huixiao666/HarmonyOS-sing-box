@@ -271,6 +271,42 @@ test('quality page cancel invalidates the in-flight probe result', async () => {
   assert.equal(probes, 1, 'no extra probe starts after cancel');
 });
 
+test('quality page cancel + immediate restart isolates the new run from the stale warm-up', async () => {
+  const warmups = [];
+  let probes = 0;
+  const view = Object.assign(
+    new (compiled('export class View { ' + methods('pages/Index', ['runQualityPage', 'cancelQualityTest']) + ' }').View)(),
+    {
+      qRunning: false, qSerial: true, qResult: '', qUrl: 'https://fixture.example/', qHttp3: false, qMax: 30,
+      proxyFetch: () => {
+        probes++;
+        if (probes <= 2) {
+          return new Promise(resolve => { warmups.push(() => resolve(204)); });
+        }
+        return Promise.resolve(204);
+      }
+    }
+  );
+  const first = view.runQualityPage();
+  await new Promise(setImmediate);
+  assert.equal(probes, 1);
+  view.cancelQualityTest();
+  assert.equal(view.qRunning, false);
+  const second = view.runQualityPage();
+  await new Promise(setImmediate);
+  assert.deepEqual([view.qRunning, probes], [true, 2], 'new run starts its own warm-up');
+  warmups.shift()();
+  await new Promise(setImmediate);
+  assert.equal(view.qRunning, true, 'stale run must not clear the new run flag');
+  assert.equal(view.qResult, '测试中…', 'stale run must not overwrite the new result');
+  warmups.shift()();
+  await Promise.all([first, second]);
+  assert.equal(probes, 14, '2 warm-ups + 12 serial probes');
+  assert.equal(view.qRunning, false);
+  assert.ok(view.qResult.includes('第 12 次：'), 'new run completes all 12 probes');
+  assert.ok(!view.qResult.includes('已取消测试'), 'cancel message stays out of the new run');
+});
+
 // ---------------- 第二轮：状态/配置解析与文件分类 ----------------
 
 function vpnStateModule(io) {

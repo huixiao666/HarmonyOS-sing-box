@@ -323,6 +323,8 @@ struct Index {
   @State qMax: number = 30;
   @State qResult: string = '';
   @State qRunning: boolean = false;
+  /** 网络质量测试世代号：取消后立刻重开时，旧一轮的 warm-up/探针/收尾不得影响新一轮 */
+  private qRunSeq: number = 0;
   @State stunServer: string = 'stun.voipgate.com:3478';
   @State stunText: string = '';
   @State stunRunning: boolean = false;
@@ -2899,19 +2901,54 @@ struct Index {
     .clickEffect({ level: ClickEffectLevel.LIGHT })
   }
 
+  /**
+   * 动态值行：kind 对应的 @State 必须在这个 @Builder 的 UI 表达式里直接读取。
+   * 把 this.updateSource / this.statusText 等当参数传给 @Builder 是「按值捕获」，
+   * 状态变化后 ArkUI 不会重建这一行（真机实测点「更新来源」后页面仍显示旧值）。
+   */
   @Builder
-  SubActionValue(label: string, value: string, action: string) {
+  LiveValueRow(label: string, kind: string, action: string) {
     Row({ space: 8 }) {
       Text(label).fontSize(15).fontColor(TEXT)
       Blank()
-      Text(value).fontSize(13).fontColor(TEXT_DIM)
-      this.Icon($r('app.media.ic_chevron'), 14, 0.35)
+      if (kind === 'appVersion') {
+        Text(this.appVersion.length > 0 ? this.appVersion : '—').fontSize(13).fontColor(TEXT_DIM)
+      } else if (kind === 'cache') {
+        Text(this.cacheText).fontSize(13).fontColor(TEXT_DIM)
+      } else if (kind === 'updateSource') {
+        Text(this.updateSource).fontSize(13).fontColor(TEXT_DIM)
+      } else if (kind === 'updateChannel') {
+        Text(this.updateChannel).fontSize(13).fontColor(TEXT_DIM)
+      } else if (kind === 'ghToken') {
+        Text(this.ghToken.length > 0 ? '已设置' : '未设置').fontSize(13).fontColor(TEXT_DIM)
+      } else if (kind === 'kernel') {
+        Text(this.activeKernel === 'official' ? '官方（仅配置文件）' : 'reF1nd（支持订阅）').fontSize(13).fontColor(TEXT_DIM)
+      } else if (kind === 'coreVersion') {
+        Text(this.coreVersion).fontSize(13).fontColor(TEXT_DIM)
+      } else if (kind === 'dataSize') {
+        Text(this.dataText).fontSize(13).fontColor(TEXT_DIM)
+      } else if (kind === 'logSize') {
+        Text(this.logSizeText).fontSize(13).fontColor(TEXT_DIM)
+      } else if (kind === 'serviceMode') {
+        Text(this.localProxyOnly ? '本机代理' : 'VPN').fontSize(13).fontColor(TEXT_DIM)
+      } else if (kind === 'serviceStatus') {
+        Text(this.statusText).fontSize(13).fontColor(TEXT_DIM)
+      } else if (kind === 'vpnState') {
+        Text(this.vpnOn ? '已启用' : '未启用').fontSize(13).fontColor(TEXT_DIM)
+      } else if (kind === 'nodeDelay') {
+        Text(this.delayLabel(this.currentNodeDelay())).fontSize(13).fontColor(TEXT_DIM)
+      }
+      if (action.length > 0) {
+        this.Icon($r('app.media.ic_chevron'), 14, 0.35)
+      }
     }
     .width('100%')
-    .height(56)
+    .height(action.length > 0 ? 56 : 54)
     .padding({ left: 14, right: 14 })
     .onClick(() => {
-      this.handleAction(action);
+      if (action.length > 0) {
+        this.handleAction(action);
+      }
     })
     .clickEffect({ level: ClickEffectLevel.LIGHT })
   }
@@ -2931,7 +2968,7 @@ struct Index {
     try {
       promptAction.showDialog({
         title: '选择内核',
-        message: '当前：' + current + '\n切换后需重启 App 生效',
+        message: '当前：' + current + '\n切换后立即生效，两套内核的配置与订阅目录相互隔离',
         buttons: [
           {
             text: '官方（仅配置文件）',
@@ -2977,6 +3014,22 @@ struct Index {
       this.layoutReady = false;
       this.ensureLayout();
       this.loadUiSettings();
+      // 切换内核 = 切换到另一个配置/订阅目录：这些目录作用域的缓存必须整体重载，
+      // 否则配置卡片、订阅账本、用量、节点名、面板都会继续显示旧内核的数据，
+      // 甚至把旧目录的订阅删除/更新写进新目录。
+      this.refreshConfigs();
+      this.subs = loadSubscriptions(this.ctxDir());
+      this.subUsage = [];
+      this.subUsageLoaded = false;
+      this.subUsageSeq++;
+      this.subAutoTried = [];
+      this.activeBeforeSub = '';
+      this.loadNodeServers();
+      this.loadDash();
+      this.kernelLogLevel = getKernelLogLevel(this.ctxDir());
+      this.qRunSeq = (this.qRunSeq ?? 0) + 1;
+      this.qRunning = false;
+      this.qResult = '';
       try {
         const v: string = this.kb().sbVersion();
         if (v.length > 0 && v !== 'unknown') {
@@ -2986,12 +3039,14 @@ struct Index {
         // 忽略
       }
       toast(next === 'official'
-        ? '已切换到官方内核，重启 App 后生效'
-        : '已切换到 reF1nd 内核，重启 App 后生效');
+        ? '已切换到官方内核'
+        : '已切换到 reF1nd 内核');
       // 子页是「打开时构建」的，强制重建一次让标签/版本立刻刷新
       this.subPage = '';
       setTimeout(() => {
-        this.subPage = 'core';
+        if (!this.disposed) {
+          this.subPage = 'core';
+        }
       }, 60);
     } catch (e) {
       toast('切换失败：' + (e as Error).message);
@@ -3150,10 +3205,39 @@ struct Index {
     this.saveUiSettings();
   }
 
+  /** 把持久化设置恢复为默认值：用于首次加载 / 切换内核 / 恢复出厂，避免沿用另一内核目录的残留值 */
+  private resetUiSettingsDefaults(): void {
+    this.localProxyOnly = false;
+    this.notifications = true;
+    this.notifySpeed = true;
+    this.deprecatedWarn = false;
+    this.allowBypass = true;
+    this.memLimit = false;
+    this.powerReport = false;
+    this.updateSource = '应用市场';
+    this.updateChannel = 'Beta';
+    this.ghToken = '';
+    this.autoCheckUpdate = false;
+    this.autoRedirect = false;
+    this.perAppProxy = false;
+    this.hideVpn = false;
+    this.renameIfaces = false;
+    this.chatTheme = 'system';
+    this.remoteServers = [];
+    this.activeConfig = 'config.json';
+    this.configName = 'config.json';
+  }
+
   private loadUiSettings(): void {
+    // 先回到默认值：当前内核目录没有/损坏 ui-settings.json 时，不能把上一个内核的偏好继续留在内存里
+    this.resetUiSettingsDefaults();
     try {
       const text: string = fs.readTextSync(this.ctxDir() + '/ui-settings.json');
-      const o: Record<string, Object> = JSON.parse(text) as Record<string, Object>;
+      const parsedRoot: Object = JSON.parse(text) as Object;
+      if (parsedRoot === null || parsedRoot === undefined || typeof parsedRoot !== 'object' || Array.isArray(parsedRoot)) {
+        throw new Error('ui-settings 顶层不是对象');
+      }
+      const o: Record<string, Object> = parsedRoot as Record<string, Object>;
       this.localProxyOnly = o['localProxyOnly'] === true;
       if (o['notifications'] !== undefined) {
         this.notifications = o['notifications'] === true;
@@ -3212,7 +3296,27 @@ struct Index {
       }
       if (o['remoteJson'] !== undefined) {
         try {
-          this.remoteServers = JSON.parse(o['remoteJson'].toString()) as RemoteServer[];
+          const remoteRaw: Object = JSON.parse(o['remoteJson'].toString()) as Object;
+          const clean: RemoteServer[] = [];
+          if (Array.isArray(remoteRaw)) {
+            const arr: Object[] = remoteRaw as Object[];
+            for (let i = 0; i < arr.length; i++) {
+              const it: Object = arr[i];
+              if (it === null || it === undefined || typeof it !== 'object' || Array.isArray(it)) {
+                continue;
+              }
+              const rec: Record<string, Object> = it as Record<string, Object>;
+              const rName: string = (rec['name'] ?? '').toString().trim();
+              const rAddress: string = (rec['address'] ?? '').toString().trim();
+              const rTokenObj: Object | undefined = rec['token'];
+              const rToken: string = rTokenObj === undefined || rTokenObj === null ? '' : rTokenObj.toString();
+              if (rAddress.length === 0) {
+                continue;
+              }
+              clean.push({ name: rName.length > 0 ? rName : rAddress, address: rAddress, token: rToken });
+            }
+          }
+          this.remoteServers = clean;
         } catch (e) {
           this.remoteServers = [];
         }
@@ -3232,8 +3336,16 @@ struct Index {
       }
       if (!ok) {
         // 旧实现探测「订阅.json」并把它设为激活配置：该文件从未作为配置存在，
-        // 现代订阅账本是 subscriptions.json（也不是配置）。兜底统一用 config.json。
-        this.activeConfig = 'config.json';
+        // 现代订阅账本是 subscriptions.json（也不是配置）。优先用真实存在的 config.json，否则用首项。
+        const configs: string[] = this.listConfigs();
+        if (configs.includes('config.json')) {
+          this.activeConfig = 'config.json';
+        } else if (configs.length > 0) {
+          this.activeConfig = configs[0];
+        } else {
+          this.activeConfig = 'config.json';
+        }
+        this.configName = this.activeConfig;
       }
     } catch (e) {
       // 忽略
@@ -3892,25 +4004,20 @@ struct Index {
     this.clearLog();
     // 内存里的设置也必须回到默认值：否则下一次 saveUiSettings 会把刚删掉的
     // ui-settings.json（含 token / 远程服务器 / 主题 / 开关）整份写回，等于没恢复出厂。
-    this.notifications = true;
-    this.notifySpeed = true;
-    this.deprecatedWarn = false;
-    this.allowBypass = true;
-    this.memLimit = false;
-    this.powerReport = false;
-    this.updateSource = '应用市场';
-    this.updateChannel = 'Beta';
-    this.ghToken = '';
-    this.autoCheckUpdate = false;
-    this.autoRedirect = false;
-    this.perAppProxy = false;
-    this.hideVpn = false;
-    this.renameIfaces = false;
-    this.chatTheme = 'system';
-    this.remoteServers = [];
+    // 统一复用 resetUiSettingsDefaults：旧实现手写清单漏了 localProxyOnly，会继续以本机代理模式落盘。
+    this.resetUiSettingsDefaults();
+    this.activeBeforeSub = '';
+    this.kernelLogLevel = getKernelLogLevel(dir);
+    this.subs = [];
+    this.subUsage = [];
+    this.subUsageLoaded = false;
+    this.subUsageSeq++;
     this.subAutoTried = [];
     this.subAutoCheckAt = 0;
     this.modeChangedAt = 0;
+    this.qRunSeq = (this.qRunSeq ?? 0) + 1;
+    this.qRunning = false;
+    this.qResult = '';
     this.syncWatchdog(false);
     this.refreshConfigs();
     this.loadNodeServers();
@@ -4411,11 +4518,11 @@ struct Index {
     Scroll() {
       Column({ space: 14 }) {
         Column({ space: 0 }) {
-          this.SubValueRow('应用版本', this.appVersion.length > 0 ? this.appVersion : '—')
+          this.LiveValueRow('应用版本', 'appVersion', '')
           this.Hairline()
           this.SubValueRow('语言', '跟随系统')
           this.Hairline()
-          this.SubValueRow('缓存大小', this.cacheText)
+          this.LiveValueRow('缓存大小', 'cache', '')
           this.Hairline()
           this.SubActionRow('清除缓存', 'clearCache')
           this.Hairline()
@@ -4455,11 +4562,11 @@ struct Index {
 
         Text('更新设置').fontSize(13).fontColor(TEXT_DIM).width('100%')
         Column({ space: 0 }) {
-          this.SubActionValue('更新来源', this.updateSource, 'source')
+          this.LiveValueRow('更新来源', 'updateSource', 'source')
           this.Hairline()
-          this.SubActionValue('更新通道', this.updateChannel, 'channel')
+          this.LiveValueRow('更新通道', 'updateChannel', 'channel')
           this.Hairline()
-          this.SubActionValue('GitHub Token', this.ghToken.length > 0 ? '已设置' : '未设置', 'token')
+          this.LiveValueRow('GitHub Token', 'ghToken', 'token')
           this.Hairline()
           this.SubToggle('自动检查更新', '', 'autocheck')
           this.Hairline()
@@ -4491,13 +4598,13 @@ struct Index {
     Scroll() {
       Column({ space: 14 }) {
         Column({ space: 0 }) {
-          this.SubActionValue('内核', this.activeKernel === 'official' ? '官方（仅配置文件）' : 'reF1nd（支持订阅）', 'kernel')
+          this.LiveValueRow('内核', 'kernel', 'kernel')
           this.Hairline()
-          this.SubValueRow('核心版本', this.coreVersion)
+          this.LiveValueRow('核心版本', 'coreVersion', '')
           this.Hairline()
-          this.SubValueRow('数据大小', this.dataText)
+          this.LiveValueRow('数据大小', 'dataSize', '')
           this.Hairline()
-          this.SubValueRow('日志大小', this.logSizeText)
+          this.LiveValueRow('日志大小', 'logSize', '')
         }
         .width('100%')
         .backgroundColor(CARD)
@@ -4538,13 +4645,13 @@ struct Index {
     Scroll() {
       Column({ space: 14 }) {
         Column({ space: 0 }) {
-          this.SubActionValue('服务模式', this.localProxyOnly ? '本机代理' : 'VPN', 'serviceMode')
+          this.LiveValueRow('服务模式', 'serviceMode', 'serviceMode')
           this.Hairline()
-          this.SubValueRow('服务状态', this.statusText)
+          this.LiveValueRow('服务状态', 'serviceStatus', '')
           this.Hairline()
-          this.SubValueRow('VPN', this.vpnOn ? '已启用' : '未启用')
+          this.LiveValueRow('VPN', 'vpnState', '')
           this.Hairline()
-          this.SubValueRow('节点延迟', this.delayLabel(this.currentNodeDelay()))
+          this.LiveValueRow('节点延迟', 'nodeDelay', '')
         }
         .width('100%')
         .backgroundColor(CARD)
@@ -4740,6 +4847,10 @@ struct Index {
     if (this.qRunning) {
       return;
     }
+    // 每轮一个序号：取消后马上重开时，旧轮可能在 warm-up/probe 的 await 中；
+    // 它恢复后必须发现序号已变并安静退出，不能并发写结果、更不能把新一轮的 qRunning 清掉。
+    const seq: number = (this.qRunSeq ?? 0) + 1;
+    this.qRunSeq = seq;
     this.qRunning = true;
     const serial: boolean = this.qSerial;
     this.qResult = '测试中…';
@@ -4755,16 +4866,18 @@ struct Index {
     const samples: number[] = [];
     try {
       await this.proxyFetch(url, 10000, direct);
+      if (this.qRunSeq !== seq) { return; }
       // warm-up 之后再开始计时：旧实现在 warm-up 之前就算 deadline，
       // 实际可跑「qMax + 最多 10s」，「最大运行时间」不准。
       deadline = Date.now() + this.qMax * 1000;
       let round: number = 0;
       while (Date.now() < deadline && round < 12) {
         round++;
-        if (!this.qRunning) { break; }
+        if (this.qRunSeq !== seq) { return; }
         if (serial) {
           const t0: number = Date.now();
           const n: number = await this.proxyFetch(url, 8000, direct);
+          if (this.qRunSeq !== seq) { return; }
           const dt: number = Date.now() - t0;
           if (n >= 0) {
             samples.push(dt);
@@ -4779,6 +4892,7 @@ struct Index {
             tasks.push(this.proxyFetch(url, 8000, direct));
           }
           const res: number[] = await Promise.all(tasks);
+          if (this.qRunSeq !== seq) { return; }
           const dt: number = Date.now() - t0;
           let ok: number = 0;
           for (let i = 0; i < res.length; i++) {
@@ -4793,9 +4907,10 @@ struct Index {
             lines.push('第 ' + round + ' 轮（3 并发）：失败');
           }
         }
-        if (!this.qRunning) { return; }
+        if (this.qRunSeq !== seq) { return; }
         this.qResult = lines.join('\n');
       }
+      if (this.qRunSeq !== seq) { return; }
       if (samples.length > 0) {
         let min: number = samples[0];
         let max: number = samples[0];
@@ -4812,11 +4927,11 @@ struct Index {
       } else {
         lines.push('全部失败，请检查 URL 或代理状态');
       }
-      if (this.qRunning) { this.qResult = lines.join('\n'); }
+      if (this.qRunSeq === seq) { this.qResult = lines.join('\n'); }
     } catch (e) {
-      if (this.qRunning) { this.qResult = '测试失败：' + (e as Error).message; }
+      if (this.qRunSeq === seq) { this.qResult = '测试失败：' + (e as Error).message; }
     } finally {
-      this.qRunning = false;
+      if (this.qRunSeq === seq) { this.qRunning = false; }
     }
   }
 
@@ -8048,10 +8163,9 @@ struct Index {
 
   private openConfigList(): void {
     this.refreshConfigs();
-    // 配置卡片要区分「本地 / 远程（更新时间 / 刷新）」：确保订阅账本已加载
-    if (this.subs.length === 0) {
-      this.subs = loadSubscriptions(this.ctxDir());
-    }
+    // 配置卡片要区分「本地 / 远程（更新时间 / 刷新）」：始终从当前内核目录重新加载订阅账本，
+    // 避免切换内核后 subs 非空被当成已加载，把上一个内核目录的订阅信息带进来。
+    this.subs = loadSubscriptions(this.ctxDir());
     this.showConfigList = true;
   }
 
@@ -8146,6 +8260,8 @@ struct Index {
     const name: string = this.pendingDelete;
     this.pendingDelete = '';
     const directory: string = this.ctxDir();
+    const wasActive: boolean = this.activeConfig === name;
+    const back: string = this.activeBeforeSub;
     // 订阅账本里若有 item.config === name，rebuildSubscriptionConfigs 会把文件重新生成，
     // 所以先提交新账本再清理文件；账本提交失败时保留原文件，避免账本指向已删除配置。
     const removed: SubItem[] = [];
@@ -8168,6 +8284,15 @@ struct Index {
       const cleanupErr: string = cleanupSubscriptionFiles(directory, removed, kept);
       this.subUsage = [];
       this.refreshConfigs();
+      // 与 removeSubscription 保持一致：删掉当前激活订阅时优先回到切订阅之前的配置，
+      // 不能停在列表第一项（真机实测会退到 WARP MASQUE，内核状态与界面不一致）。
+      if (wasActive && back.length > 0 && back !== name && this.configs.includes(back)) {
+        this.activeConfig = back;
+        this.configName = back;
+      }
+      if (wasActive) {
+        this.activeBeforeSub = '';
+      }
       // 删的是当前激活订阅配置时必须持久化新的 activeConfig。
       this.saveUiSettings();
       this.loadSubUsage();
@@ -8341,6 +8466,8 @@ struct Index {
     this.newConfigType = 'local';
     this.newConfigUrl = '';
     this.newConfigInterval = '24h';
+    // 远程新建表单不暴露订阅模式，不能继承上次「添加订阅」残留的 full 模式
+    this.subMode = 'nodes';
     this.createError = '';
     this.subError = '';
     this.showCreateDialog = true;
@@ -9851,8 +9978,7 @@ struct Index {
         this.running = false;
         this.starting = false;
         if (auto && fallback) {
-          toast('VPN 启动失败，改用本机代理');
-          this.startLocalKernel();
+          this.fallbackToLocalProxy('VPN 启动失败');
         } else {
           this.statusText = '启动失败';
           this.serviceMsg = '启动失败：' + JSON.stringify(e);
@@ -9864,13 +9990,20 @@ struct Index {
       this.running = false;
       this.starting = false;
       if (auto && fallback) {
-        toast('VPN 启动异常，改用本机代理');
-        this.startLocalKernel();
+        this.fallbackToLocalProxy('VPN 启动异常');
       } else {
         this.statusText = '启动失败';
         this.serviceMsg = '异常：' + (e as Error).message;
       }
     }
+  }
+
+  /** VPN 启动失败自动回退本机代理：必须同步持久化服务模式，否则实际跑本机内核但界面/WARP 仍按 VPN 判断 */
+  private fallbackToLocalProxy(reason: string): void {
+    this.localProxyOnly = true;
+    this.saveUiSettings();
+    toast(reason + '，已切换为本机代理');
+    this.startLocalKernel();
   }
 
   private stopVpn(failed: boolean = false): void {
@@ -9894,8 +10027,9 @@ struct Index {
     try {
       const want: Want = this.vpnWant();
       vpnExtension.stopVpnExtensionAbility(want).then(() => {
-        if (session !== this.vpnSession) {
-          // 停止期间用户又点了启动：这次停止回调已过期，不能把新会话清成未启动
+        // 停止期间用户又点了启动/切到本机代理/WARP 自检重启：这次停止回调已过期，
+        // 不能把新会话清成未启动（startLocalKernel 只递增 kernelSession，不会改 vpnSession）。
+        if (session !== this.vpnSession || this.running || this.starting || this.vpnStarting || this.vpnOn) {
           return;
         }
         this.running = false;
@@ -9905,7 +10039,7 @@ struct Index {
           this.serviceMsg = '已停止';
         }
       }).catch((e: Object) => {
-        if (session !== this.vpnSession) {
+        if (session !== this.vpnSession || this.running || this.starting || this.vpnStarting || this.vpnOn) {
           return;
         }
         this.serviceMsg = '停止失败：' + JSON.stringify(e);
@@ -11417,6 +11551,8 @@ struct Index {
 
   private cancelQualityTest(): void {
     // 只结束这一轮测试：qSerial 是用户的配置项，取消测试不该顺手把它改掉。
+    // 递增世代号让仍在等待 warm-up/探针的旧一轮作废；立即重开时新一轮拿更新的序号。
+    this.qRunSeq = (this.qRunSeq ?? 0) + 1;
     this.qRunning = false;
     this.qResult = '已取消测试';
   }

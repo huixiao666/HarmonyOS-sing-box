@@ -41,15 +41,14 @@ function methodBody(src, signature) {
   return src.slice(start);
 }
 
-// ---------------- 版本号 ----------------
-check('V25-1 版本号提升到 1.1.9 / 1000019（三处同步）', () => ({
-  appCode: /versionCode:\s*1000019\b/.test(appJson),
-  appName: /versionName:\s*"1\.1\.9"/.test(appJson),
-  profileCode: /versionCode:\s*1000019\b/.test(profile),
-  profileName: /versionName:\s*'1\.1\.9'/.test(profile),
-  signedCode: /versionCode:\s*1000019\b/.test(signedBak),
-  signedName: /versionName:\s*'1\.1\.9'/.test(signedBak)
-}), { appCode: true, appName: true, profileCode: true, profileName: true, signedCode: true, signedName: true });
+// 版本号会随轮次继续推进；本项只校验三处同步一致，具体版本号由当轮 audit-roundNN 固定。
+const versionNameOf = (s) => (s.match(/versionName:\s*["']([^"']+)["']/) || [])[1];
+const versionCodeOf = (s) => (s.match(/versionCode:\s*(\d+)/) || [])[1];
+check('V25-1 三处版本号同步一致（1.1.9 起保持同步推进）', () => {
+  const names = [versionNameOf(appJson), versionNameOf(profile), versionNameOf(signedBak)];
+  const codes = [versionCodeOf(appJson), versionCodeOf(profile), versionCodeOf(signedBak)];
+  return { sameName: names.every(v => v === names[0] && !!v), sameCode: codes.every(v => v === codes[0] && !!v) };
+}, { sameName: true, sameCode: true });
 
 // ---------------- WARP MASQUE 尊重服务模式 ----------------
 const startSvc = methodBody(idx, 'private startWarpMasqueService(): void');
@@ -158,7 +157,7 @@ check('F25-3 运行中禁止切换服务模式（保持既有守卫）', () => {
   const blockAt = idx.indexOf("action === 'serviceMode'");
   const block = idx.slice(blockAt, idx.indexOf("action ===", blockAt + 20));
   return {
-    hasModePrompt: block.indexOf("this.SubActionValue('服务模式'") >= 0 || idx.indexOf("this.SubActionValue('服务模式'") >= 0,
+    hasModePrompt: block.indexOf("this.LiveValueRow('服务模式'") >= 0 || idx.indexOf("this.LiveValueRow('服务模式'") >= 0,
     guardInServiceMode: block.indexOf('请先停止服务再切换模式') >= 0,
     localBranchGuard: block.indexOf('localProxyOnly') >= 0
   };

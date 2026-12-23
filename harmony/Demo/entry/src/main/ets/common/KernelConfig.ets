@@ -62,6 +62,9 @@ export function validateKernelConfig(text: string): string {
   if (Array.isArray(parsed)) {
     return '配置顶层必须是 JSON 对象（当前是数组）';
   }
+  if (typeof parsed !== 'object') {
+    return '配置顶层必须是 JSON 对象（当前是数字/字符串/布尔）';
+  }
   const cfg: Record<string, Object> = parsed as Record<string, Object>;
   const inboundsRaw: Object | undefined = cfg['inbounds'];
   if (inboundsRaw !== undefined && inboundsRaw !== null) {
@@ -69,12 +72,13 @@ export function validateKernelConfig(text: string): string {
       const arr: Object[] = inboundsRaw as Object[];
       for (let i = 0; i < arr.length; i++) {
         const item: Object = arr[i];
-        if (item === null || item === undefined || Array.isArray(item)) {
+        if (item === null || item === undefined || Array.isArray(item) || typeof item !== 'object') {
           return 'inbounds[' + i.toString() + '] 必须是对象';
         }
         const rec: Record<string, Object> = item as Record<string, Object>;
         const ty: Object | undefined = rec['type'];
-        if (ty === undefined || ty === null || ty.toString().length === 0) {
+        // 内核要求 type 是 string：数字/对象/布尔 toString() 后非空，旧校验放行、启动 decode 失败。
+        if (ty === undefined || ty === null || typeof ty !== 'string' || (ty as string).trim().length === 0) {
           return 'inbounds[' + i.toString() + '] 缺少 type';
         }
       }
@@ -83,11 +87,21 @@ export function validateKernelConfig(text: string): string {
     }
   }
   const outboundsRaw: Object | undefined = cfg['outbounds'];
-  if (outboundsRaw !== undefined && outboundsRaw !== null && !Array.isArray(outboundsRaw)) {
-    return 'outbounds 必须是数组';
+  if (outboundsRaw !== undefined && outboundsRaw !== null) {
+    if (!Array.isArray(outboundsRaw)) {
+      return 'outbounds 必须是数组';
+    }
+    const outArr: Object[] = outboundsRaw as Object[];
+    for (let i = 0; i < outArr.length; i++) {
+      const item: Object = outArr[i];
+      if (item === null || item === undefined || Array.isArray(item) || typeof item !== 'object') {
+        return 'outbounds[' + i.toString() + '] 必须是对象';
+      }
+    }
   }
   const expRaw: Object | undefined = cfg['experimental'];
-  if (expRaw !== undefined && expRaw !== null && Array.isArray(expRaw)) {
+  if (expRaw !== undefined && expRaw !== null &&
+    (Array.isArray(expRaw) || typeof expRaw !== 'object')) {
     return 'experimental 必须是对象';
   }
   return '';
@@ -139,18 +153,6 @@ export function vpnClashApiBase(filesDir: string): string {
     if (/^127\.0\.0\.1:[0-9]+$/.test(controller)) { return 'http://' + controller; }
   } catch (e) { /* No derived VPN config yet. */ }
   return 'http://127.0.0.1:9090';
-}
-
-interface LogOptions {
-  level?: string;
-  timestamp?: boolean;
-  output?: string;
-  disabled?: boolean;
-}
-
-interface ConfigShape {
-  // sing-box 的 Log 是 *LogOptions，JSON 里 "log": null 是合法写法
-  log?: LogOptions | null;
 }
 
 function exists(path: string): boolean {
@@ -413,17 +415,25 @@ export function setKernelLogLevel(filesDir: string, level: string): void {
  */
 export function withKernelLog(text: string, filesDir: string): string {
   try {
-    const obj: ConfigShape = JSON.parse(text) as ConfigShape;
-    // "log": null 是 sing-box 的合法写法（Log 是 *LogOptions）。
-    // 旧实现只判 undefined → 拿到 null 后给 logOpt.level 赋值抛 TypeError，
-    // 被 catch 吞掉返回原始文本 → kernel.log 输出/disabled 设置全部失效。
-    const rawLog: LogOptions | null | undefined = obj.log;
-    const logOpt: LogOptions = rawLog === undefined || rawLog === null ? {} : rawLog;
-    logOpt.level = getKernelLogLevel(filesDir);
-    logOpt.output = filesDir + '/' + KERNEL_LOG_NAME;
+    const parsed: Object = JSON.parse(text) as Object;
+    const obj: Record<string, Object> | undefined = configRecord(parsed);
+    if (obj === undefined) {
+      // 顶层不是 JSON 对象：原样返回，由 validateKernelConfig / 内核报错，别在这里二次破坏文本。
+      return text;
+    }
+    // "log": null 是 sing-box 的合法写法（Log 是 *LogOptions）；但 "log":"warn" / 数字 / 数组
+    // 既无法写入 level/output（旧实现赋值抛 TypeError 被 catch 吞掉 → 日志落盘全部失效），
+    // 原样留给内核又会 decode 失败（cannot unmarshal string into LogOptions）。
+    // 只有真正的 JSON 对象才保留其 timestamp 等既有字段，其余非法形态一律换成空对象。
+    let logOpt: Record<string, Object> | undefined = configRecord(obj['log']);
+    if (logOpt === undefined) {
+      logOpt = {};
+    }
+    logOpt['level'] = getKernelLogLevel(filesDir);
+    logOpt['output'] = filesDir + '/' + KERNEL_LOG_NAME;
     // 外部导入的配置常带 "disabled": true；界面日志页与排障都依赖 kernel.log，统一打开
-    logOpt.disabled = false;
-    obj.log = logOpt;
+    logOpt['disabled'] = false;
+    obj['log'] = logOpt;
     return JSON.stringify(obj, null, 2);
   } catch (e) {
     return text;
@@ -811,31 +821,33 @@ export function proxyOnlyConfig(text: string): string {
   let config: Record<string, Object>;
   try {
     const parsed: Object = JSON.parse(text) as Object;
-    // 结构非法（数组/null/数字…）时不能硬转，否则下面的 ['inbounds'] 会抛 TypeError，
+    // 结构非法（数组/null/数字/字符串…）时不能硬转，否则下面的 ['inbounds'] 或属性赋值会抛 TypeError，
     // 用户只看到「启动异常」且没有任何线索。这里退化成空对象，后面按「无入站」补默认 mixed。
-    config = (parsed === null || parsed === undefined || Array.isArray(parsed))
+    config = (parsed === null || parsed === undefined || Array.isArray(parsed) || typeof parsed !== 'object')
       ? {} as Record<string, Object> : parsed as Record<string, Object>;
   } catch (e) {
     config = {} as Record<string, Object>;
   }
   const inboundsRaw: Object | undefined = config['inbounds'];
-  const inbounds: Record<string, Object>[] =
+  const inbounds: Object[] =
     (inboundsRaw !== undefined && inboundsRaw !== null && Array.isArray(inboundsRaw))
-      ? inboundsRaw as Record<string, Object>[] : [];
-  config['inbounds'] = inbounds.filter((inbound: Record<string, Object>) =>
-    inbound !== null && inbound !== undefined && inbound['type'] !== 'tun');
+      ? inboundsRaw as Object[] : [];
+  // 入站数组里混入的原始值（1 / "x" / 数组）不是合法入站：旧过滤只判 null 与 type，
+  // 原始值会原样进入配置让内核 decode 失败。
+  config['inbounds'] = inbounds.filter((inbound: Object) => {
+    if (inbound === null || inbound === undefined || Array.isArray(inbound) || typeof inbound !== 'object') {
+      return false;
+    }
+    return (inbound as Record<string, Object>)['type'] !== 'tun';
+  });
   if ((config['inbounds'] as Object[]).length === 0) {
     const fallback: Record<string, Object> = JSON.parse('{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":7890}') as Record<string, Object>;
     config['inbounds'] = [fallback];
   }
   const expRaw: Object | undefined = config['experimental'];
-  const exp: Record<string, Object> =
-    (expRaw !== undefined && expRaw !== null && !Array.isArray(expRaw))
-      ? expRaw as Record<string, Object> : {} as Record<string, Object>;
+  const exp: Record<string, Object> = configRecord(expRaw) ?? {} as Record<string, Object>;
   const apiRaw: Object | undefined = exp['clash_api'];
-  const api: Record<string, Object> =
-    (apiRaw !== undefined && apiRaw !== null && !Array.isArray(apiRaw))
-      ? apiRaw as Record<string, Object> : {} as Record<string, Object>;
+  const api: Record<string, Object> = configRecord(apiRaw) ?? {} as Record<string, Object>;
   api['external_controller'] = vpnClashController(JSON.stringify(config));
   exp['clash_api'] = api; config['experimental'] = exp;
   return JSON.stringify(config);

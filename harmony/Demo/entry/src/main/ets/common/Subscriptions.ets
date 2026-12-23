@@ -1341,10 +1341,79 @@ const KERNEL_NODE_TYPES: string[] = ['vless', 'vmess', 'trojan', 'shadowsocks', 
 const KERNEL_TRANSPORT_TYPES: string[] = ['ws', 'grpc', 'http', 'httpupgrade', 'quic'];
 
 /**
+ * 把 JSON 里「声称是布尔」的值规整成真正的 boolean：内核 decode 遇到
+ * `"enabled":"true"` / `1` / `"yes"` 会报 json: cannot unmarshal ... into Go value of type bool
+ * 并拒绝**整份**配置（实测 1.15.0-alpha.12：tls.enabled:"true" 直接 FATAL）。
+ * 无法识别的值退回 fallback（默认 false，即该特性关闭）。
+ */
+function jsonBoolValue(value: Object | undefined, fallback: boolean): boolean {
+  if (typeof value === 'boolean') {
+    return value as boolean;
+  }
+  if (typeof value === 'number') {
+    const n: number = value as number;
+    if (n === 1) {
+      return true;
+    }
+    if (n === 0) {
+      return false;
+    }
+    return fallback;
+  }
+  if (typeof value === 'string') {
+    const s: string = (value as string).trim().toLowerCase();
+    if (s === 'true' || s === '1') {
+      return true;
+    }
+    if (s === 'false' || s === '0') {
+      return false;
+    }
+    return fallback;
+  }
+  return fallback;
+}
+
+/** 字段存在时（含 null）写回规整后的 boolean；字段缺失保持缺失（内核零值即 false）。 */
+function normalizeJsonBoolField(obj: Record<string, Object>, key: string, fallback: boolean): void {
+  if (obj[key] === undefined) {
+    return;
+  }
+  obj[key] = jsonBoolValue(obj[key], fallback);
+}
+
+/**
  * 清理机场 sing-box JSON 里带回来的出站节点：只修正会让内核拒绝**整份**配置的字段，
  * 正常值一律原样保留。返回 false 表示节点无法安全修正，调用方跳过该节点。
  */
 function sanitizeJsonNode(o: Record<string, Object>, type: string): boolean {
+  // shadowsocks：method 必须在 sing-shadowsocks2 白名单内且密码合法，否则内核
+  // initialize outbound 直接 FATAL（unknown method: rc4 / missing password）。
+  // 链接订阅走 normalizeSsMethod/isValidSsPassword，JSON 订阅此前漏了同一道闸。
+  if (type === 'shadowsocks') {
+    const methodRaw: Object | undefined = o['method'];
+    const passwordRaw: Object | undefined = o['password'];
+    if (typeof methodRaw !== 'string' || typeof passwordRaw !== 'string') {
+      return false;
+    }
+    const method: string = normalizeSsMethod(methodRaw as string);
+    if (method.length === 0) {
+      return false;
+    }
+    if (!isValidSsPassword(method, passwordRaw as string)) {
+      return false;
+    }
+    o['method'] = method;
+  }
+  // multiplex 必须是对象（或 null/缺失）；字符串/数字/数组会让整份 decode 失败。
+  // 对象内 enabled 也必须是 bool。
+  const muxRaw: Object | undefined = o['multiplex'];
+  if (muxRaw !== undefined && muxRaw !== null) {
+    const mux: Record<string, Object> | undefined = jsonObject(muxRaw);
+    if (mux === undefined) {
+      return false;
+    }
+    normalizeJsonBoolField(mux, 'enabled', false);
+  }
   const rawServer: Object | undefined = o['server'];
   if (rawServer !== undefined && rawServer !== null) {
     if (typeof rawServer !== 'string') {
@@ -1390,15 +1459,67 @@ function sanitizeJsonNode(o: Record<string, Object>, type: string): boolean {
         tr['type'] = t;
         if (t === 'quic') {
           const tlsChk: Record<string, Object> | undefined = jsonObject(o['tls']);
-          if (tlsChk === undefined || tlsChk['enabled'] !== true) {
+          // 这里也按容错后的布尔值判断：tls.enabled 写 "true"/1 的节点后面会被规整为 true，
+          // 若这里只认 === true 会把本来可用的 quic 节点误丢。
+          if (tlsChk === undefined || !jsonBoolValue(tlsChk['enabled'], false)) {
             return false;
           }
         }
       }
     }
     const pathRaw: Object | undefined = tr['path'];
-    if (pathRaw !== undefined && pathRaw !== null && typeof pathRaw === 'string') {
-      tr['path'] = sanitizeTransportPath(pathRaw as string);
+    if (pathRaw !== undefined && pathRaw !== null) {
+      if (typeof pathRaw === 'string') {
+        tr['path'] = sanitizeTransportPath(pathRaw as string);
+      } else if (typeof pathRaw === 'number' || typeof pathRaw === 'boolean') {
+        // 少数订阅把 path 写成数字；内核要求 string，转成字符串再按百分号规则清理。
+        tr['path'] = sanitizeTransportPath(pathRaw.toString());
+      } else {
+        // 对象/数组无法安全转成 ws path，丢掉该节点而不是让整份 decode 失败。
+        return false;
+      }
+    }
+    const headersRaw: Object | undefined = tr['headers'];
+    if (headersRaw !== undefined && headersRaw !== null) {
+      const headersObj: Record<string, Object> | undefined = jsonObject(headersRaw);
+      if (headersObj === undefined) {
+        return false;
+      }
+      // badoption.HTTPHeader 只接受「对象 + 标量值（自动转 string）」：
+      // headers:{"Host":123} 实测 decode 失败；headers:["Host"] 不是对象也失败。
+      const cleanHeaders: Record<string, Object> = {};
+      const headerKeys: string[] = Object.keys(headersObj);
+      for (let i = 0; i < headerKeys.length; i++) {
+        const hv: Object | undefined = headersObj[headerKeys[i]];
+        if (typeof hv === 'string' || typeof hv === 'number' || typeof hv === 'boolean') {
+          cleanHeaders[headerKeys[i]] = hv.toString();
+        }
+      }
+      tr['headers'] = cleanHeaders;
+    }
+    const hostRaw: Object | undefined = tr['host'];
+    if (hostRaw !== undefined && hostRaw !== null) {
+      if (Array.isArray(hostRaw)) {
+        // badoption.Listable[string]：数组里混入非字符串 -> decode 失败，过滤掉。
+        const cleanHosts: string[] = [];
+        const hostArr: Object[] = hostRaw as Object[];
+        for (let i = 0; i < hostArr.length; i++) {
+          if (typeof hostArr[i] === 'string') {
+            cleanHosts.push(hostArr[i] as string);
+          }
+        }
+        tr['host'] = cleanHosts;
+      } else if (typeof hostRaw !== 'string') {
+        return false;
+      }
+    }
+    const sniRaw: Object | undefined = tr['service_name'];
+    if (sniRaw !== undefined && sniRaw !== null) {
+      if (typeof sniRaw === 'number' || typeof sniRaw === 'boolean') {
+        tr['service_name'] = sniRaw.toString();
+      } else if (typeof sniRaw !== 'string') {
+        return false;
+      }
     }
   }
   const tlsRaw: Object | undefined = o['tls'];
@@ -1409,6 +1530,31 @@ function sanitizeJsonNode(o: Record<string, Object>, type: string): boolean {
   if (tls === undefined) {
     return false;
   }
+  // 类型纠偏：这三个字段内核要求 bool，字符串/数字/非法值会拒绝整份配置。
+  normalizeJsonBoolField(tls, 'enabled', false);
+  normalizeJsonBoolField(tls, 'insecure', false);
+  normalizeJsonBoolField(tls, 'disable_sni', false);
+  const serverNameRaw: Object | undefined = tls['server_name'];
+  if (serverNameRaw !== undefined && serverNameRaw !== null && typeof serverNameRaw !== 'string') {
+    return false;
+  }
+  // alpn 必须是 string 或 string 数组；数组里混数字（实测 alpn:[123]）会 decode 失败。
+  // 非法项过滤后为空则写空数组（内核接受）；非数组非字符串（对象/布尔/数字）丢节点。
+  const alpnRaw: Object | undefined = tls['alpn'];
+  if (alpnRaw !== undefined && alpnRaw !== null) {
+    if (Array.isArray(alpnRaw)) {
+      const cleanAlpn: string[] = [];
+      const alpnArr: Object[] = alpnRaw as Object[];
+      for (let i = 0; i < alpnArr.length; i++) {
+        if (typeof alpnArr[i] === 'string' && (alpnArr[i] as string).trim().length > 0) {
+          cleanAlpn.push((alpnArr[i] as string).trim());
+        }
+      }
+      tls['alpn'] = cleanAlpn;
+    } else if (typeof alpnRaw !== 'string') {
+      return false;
+    }
+  }
   // uTLS 指纹：非法值写成 'chrome'（内核默认指纹），否则报 unknown uTLS fingerprint 拒绝整份配置。
   const utlsRaw: Object | undefined = tls['utls'];
   let utls: Record<string, Object> | undefined = jsonObject(utlsRaw);
@@ -1417,6 +1563,7 @@ function sanitizeJsonNode(o: Record<string, Object>, type: string): boolean {
     tls['utls'] = utls;
   }
   if (utls !== undefined) {
+    normalizeJsonBoolField(utls, 'enabled', false);
     const fpRaw: Object | undefined = utls['fingerprint'];
     if (fpRaw !== undefined && fpRaw !== null) {
       const fp: string = typeof fpRaw === 'string' ? normalizeUtlsFingerprint(fpRaw as string) : '';
@@ -1430,6 +1577,9 @@ function sanitizeJsonNode(o: Record<string, Object>, type: string): boolean {
     reality = {};
     reality['enabled'] = false;
     tls['reality'] = reality;
+  }
+  if (reality !== undefined) {
+    normalizeJsonBoolField(reality, 'enabled', false);
   }
   if (reality !== undefined && reality['enabled'] === true) {
     const pbk: string = normalizeRealityPublicKey((reality['public_key'] ?? '').toString());
@@ -1485,7 +1635,7 @@ export function parseNodeLinks(raw: string): Record<string, Object>[] {
           const item: Object = list[i];
           // 元素必须是对象：outbounds:[null] / [1] / ["x"] 在 ArkTS 里 `as` 不报错，
           // 但随后取 ['type'] 会抛 TypeError，把整条订阅更新打成「未知错误」。
-          if (item === null || item === undefined || Array.isArray(item)) {
+          if (item === null || item === undefined || Array.isArray(item) || typeof item !== 'object') {
             continue;
           }
           const o: Record<string, Object> = item as Record<string, Object>;

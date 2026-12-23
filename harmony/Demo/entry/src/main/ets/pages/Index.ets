@@ -8173,7 +8173,14 @@ struct Index {
     this.ovpnUrl = '';
     this.ovpnUser = '';
     this.ovpnPass = '';
-    toast('已导入 ' + name.replace('.json', '') + '：' + res.summary.server + ':' + res.summary.port + ' ' + res.summary.network);
+    let okMsg: string = '已导入 ' + name.replace('.json', '') + '：' + res.summary.server + ':' + res.summary.port + ' ' + res.summary.network;
+    if (res.warnings.length > 0) {
+      // 转换时被忽略的指令/算法（如不支持的 cipher、comp-lzo）此前只存进返回值没人展示，
+      // 用户不知道配置被降级；在成功提示里带出前两条告警（其余以条数概括）。
+      const shown: string = res.warnings.slice(0, 2).join('；');
+      okMsg += '（提示：' + shown + (res.warnings.length > 2 ? ' 等共 ' + res.warnings.length.toString() + ' 条' : '') + '）';
+    }
+    toast(okMsg);
   }
 
   private async ovpnDownloadAndImport(): Promise<void> {
@@ -8370,6 +8377,24 @@ struct Index {
             entry.name === item.name && entry.config === item.config && entry.url === item.url);
           if (!still || providerFilePath(this.ctxDir(), still) !== path) {
             continue;
+          }
+          // 下载成功 ≠ 内容是订阅：HTTP 200 的纯文本错误页（如 "error: invalid token"）不是 HTML，
+          // downloadSubscription 不会拦。旧实现直接写 provider 文件，reF1nd 内核 local provider
+          // 解析失败会让整份配置启动/重载失败。与「添加/更新订阅」同口径，落盘前先校验内容形态。
+          if (still.mode === 'full') {
+            const fullText: string = completeSubscriptionConfig(dl.content, true);
+            if (fullText === '') {
+              throw new Error('完整配置订阅需要包含端点或出站的 sing-box JSON；内容已变为节点订阅，请明确切换订阅模式');
+            }
+          } else if (this.isOfficialKernel()) {
+            if (parseNodeLinks(dl.content).length === 0) {
+              throw new Error('官方内核只支持可解析的节点订阅；完整 sing-box JSON 请选择完整配置模式');
+            }
+          } else {
+            const parsedNodes: Record<string, Object>[] = parseNodeLinks(dl.content);
+            if (parsedNodes.length === 0 && !looksLikeProviderNodes(dl.content)) {
+              throw new Error('订阅内容中没有可解析的节点（请检查链接或订阅格式）');
+            }
           }
           writeProviderFile(this.ctxDir(), still, dl.content);
           this.markSubUpdated(still);

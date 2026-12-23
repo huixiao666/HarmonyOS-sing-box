@@ -229,6 +229,102 @@ function normProto(v: string): string {
   return s;
 }
 
+// sing-openvpn options_validation.go（validateDataChannelNames / validateDataCipherName）的精确白名单：
+// 只要字段非空，就必须是这里的规范名；别名、小写、拼错的算法会让 NewClient 直接报错，
+// 整条 openvpn endpoint 无法创建 → 整份配置启动失败。
+const OVPN_AUTH_DIGESTS: string[] = ['SHA1', 'SHA224', 'SHA256', 'SHA384', 'SHA512', 'RIPEMD160', 'MD5', 'NONE'];
+const OVPN_FIXED_CIPHERS: string[] = ['BF-CBC', 'DES-CBC', 'DES-EDE-CBC', 'DES-EDE3-CBC', 'CAST5-CBC',
+  'AES-128-CBC', 'AES-192-CBC', 'AES-256-CBC', 'ARIA-128-CBC', 'ARIA-192-CBC', 'ARIA-256-CBC',
+  'CAMELLIA-128-CBC', 'CAMELLIA-192-CBC', 'CAMELLIA-256-CBC', 'SEED-CBC', 'SM4-CBC',
+  'AES-128-GCM', 'AES-192-GCM', 'AES-256-GCM', 'CHACHA20-POLY1305', 'NONE'];
+// tlsStreamCipherSpec 接受「staticCipherKeySize 支持的 CBC 算法名 + -CFB/-OFB」；其余写法一律报
+// "must use a canonical OpenVPN cipher name"。
+const OVPN_STREAM_CIPHER_BASES: string[] = ['BF', 'DES', 'DES-EDE', 'DES-EDE3', 'CAST5',
+  'AES-128', 'AES-192', 'AES-256', 'ARIA-128', 'ARIA-192', 'ARIA-256',
+  'CAMELLIA-128', 'CAMELLIA-192', 'CAMELLIA-256', 'SEED', 'SM4', 'NONE'];
+
+function stripOvpnQuotes(raw: string): string {
+  const s: string = raw.trim();
+  if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+    return s.substring(1, s.length - 1).trim();
+  }
+  return s;
+}
+
+/** 规整 OpenVPN auth 摘要名；不在内核白名单返回 ''（调用方不写该字段，由内核用默认 SHA1）。 */
+function normalizeOvpnAuth(raw: string): string {
+  const upper: string = stripOvpnQuotes(raw).toUpperCase();
+  if (upper === '') {
+    return '';
+  }
+  const compact: string = upper.split('-').join('');
+  if (OVPN_AUTH_DIGESTS.indexOf(upper) >= 0) {
+    return upper;
+  }
+  if (OVPN_AUTH_DIGESTS.indexOf(compact) >= 0) {
+    return compact;
+  }
+  return '';
+}
+
+/** 规整 OpenVPN 数据通道 cipher 名；不在白名单返回 ''。 */
+function normalizeOvpnCipher(raw: string): string {
+  const upper: string = stripOvpnQuotes(raw).toUpperCase();
+  if (upper === '') {
+    return '';
+  }
+  if (OVPN_FIXED_CIPHERS.indexOf(upper) >= 0) {
+    return upper;
+  }
+  if (upper.endsWith('-CFB') || upper.endsWith('-OFB')) {
+    const base: string = upper.substring(0, upper.length - 4);
+    if (OVPN_STREAM_CIPHER_BASES.indexOf(base) >= 0) {
+      return upper;
+    }
+  }
+  return '';
+}
+
+/**
+ * 按 OpenVPN 选项语法切词：支持单/双引号包住带空格的参数，并忽略行内 `#` / `;` 注释。
+ * 旧实现用 split(/\s+/)：`verify-x509-name "My VPN" subject` 会被拆成 `"My` / `VPN"`，
+ * `remote host 1194 udp # 备注` 会把 `#` 当成 proto。
+ */
+function splitOvpnDirective(line: string): string[] {
+  const out: string[] = [];
+  let cur: string = '';
+  let quote: string = '';
+  let started: boolean = false;
+  for (let i = 0; i < line.length; i++) {
+    const c: string = line.charAt(i);
+    if (quote !== '') {
+      if (c === quote) {
+        quote = '';
+      } else {
+        cur += c;
+      }
+    } else if (c === '"' || c === "'") {
+      quote = c;
+      started = true;
+    } else if (c === ' ' || c === '\t') {
+      if (started) {
+        out.push(cur);
+        cur = '';
+        started = false;
+      }
+    } else if ((c === '#' || c === ';') && !started) {
+      break;
+    } else {
+      cur += c;
+      started = true;
+    }
+  }
+  if (started) {
+    out.push(cur);
+  }
+  return out;
+}
+
 /**
  * 把 .ovpn 文本转成 sing-box 配置 JSON 文本。
  * username/password 为空时不加认证（VPN Gate 除外：调用方应传 vpn/vpn）。
@@ -275,13 +371,17 @@ export function convertOvpnToSingBoxConfig(ovpnText: string, username: string, p
   let fallback: string = '';
   let auth: string = '';
   let verifyName: string = '';
+  let verifyNameType: string = '';
   let remoteCertTls: string = '';
   let tlsAuthDir: string = '';
   let remoteRandom: boolean = false;
   const warnings: string[] = [];
 
   for (let i = 0; i < directives.length; i++) {
-    const tok: string[] = directives[i].split(/\s+/);
+    const tok: string[] = splitOvpnDirective(directives[i]);
+    if (tok.length === 0) {
+      continue;
+    }
     const key: string = tok[0].toLowerCase();
     if (key === 'proto' && tok.length > 1) {
       proto = normProto(tok[1]);
@@ -307,11 +407,31 @@ export function convertOvpnToSingBoxConfig(ovpnText: string, username: string, p
     } else if (key === 'remote-cert-tls' && tok.length > 1) {
       remoteCertTls = tok[1];
     } else if (key === 'verify-x509-name' && tok.length > 1) {
-      verifyName = tok[1].replace(/^"|"$/g, '').replace(/^'|'$/g, '');
+      verifyName = stripOvpnQuotes(tok[1]);
+      // verify-x509-name <name> [subject|name|name-prefix]：第二参数决定比对证书的哪个字段，
+      // 缺省 name。sing-box 支持 tls.server_name_type；旧实现忽略该参数，
+      // `verify-x509-name xxx subject` 会按 CN/SAN 去找 subject DN 字符串，握手必然失败。
+      if (tok.length > 2) {
+        const nt: string = stripOvpnQuotes(tok[2]).toLowerCase();
+        if (nt === 'subject' || nt === 'name' || nt === 'name-prefix') {
+          verifyNameType = nt;
+        }
+      }
     } else if (key === 'remote-random') {
       remoteRandom = true;
     } else if (key === 'tls-auth' && tok.length > 2) {
-      tlsAuthDir = tok[2] === '1' ? 'client' : (tok[2] === '0' ? 'server' : '');
+      const dir: string = stripOvpnQuotes(tok[2]);
+      tlsAuthDir = dir === '1' ? 'client' : (dir === '0' ? 'server' : '');
+    } else if (key === 'key-direction' && tok.length > 1) {
+      // VPN Gate 等标准 .ovpn：密钥在 <tls-auth>…</tls-auth> 内嵌块里，方向由独立的
+      // `key-direction 1` 指令给出。旧实现只认 `tls-auth <file> <dir>` 的行内方向，
+      // 生成的 control_wrap 缺 direction → sing-openvpn 按双向密钥处理 → 与服务器单向密钥不一致，握手失败。
+      const dirKey: string = stripOvpnQuotes(tok[1]);
+      if (dirKey === '1') {
+        tlsAuthDir = 'client';
+      } else if (dirKey === '0') {
+        tlsAuthDir = 'server';
+      }
     } else if (key === 'comp-lzo' || key === 'compress') {
       warnings.push('已忽略压缩指令（' + key + '）');
     }
@@ -332,6 +452,9 @@ export function convertOvpnToSingBoxConfig(ovpnText: string, username: string, p
   const tls: Record<string, Object> = {};
   if (verifyName !== '') {
     tls['server_name'] = verifyName;
+    if (verifyNameType !== '') {
+      tls['server_name_type'] = verifyNameType;
+    }
   }
   if (blocks['ca'] !== undefined && blocks['ca'] !== '') {
     tls['certificate'] = [blocks['ca']];
@@ -359,11 +482,42 @@ export function convertOvpnToSingBoxConfig(ovpnText: string, username: string, p
     tls['control_wrap'] = cw;
   }
 
-  if (dataCiphers.length === 0 && cipher !== '') {
-    dataCiphers = [cipher];
+  // OpenVPN 配置里的算法名大小写/连字符写法五花八门（sha256、SHA-256、aes-256-gcm），
+  // 而 sing-openvpn 的 validateDataChannelNames 要求严格规范名，否则 NewClient 报
+  // "must use a canonical OpenVPN cipher/digest name" 拒绝整条 endpoint。
+  const cleanAuth: string = normalizeOvpnAuth(auth);
+  if (auth.trim() !== '' && cleanAuth === '') {
+    warnings.push('已忽略不支持的 auth 摘要：' + auth.trim());
   }
-  if (fallback === '' && cipher !== '') {
-    fallback = cipher;
+  const cleanCipher: string = normalizeOvpnCipher(cipher);
+  if (cipher.trim() !== '' && cleanCipher === '') {
+    warnings.push('已忽略不支持的 cipher：' + cipher.trim());
+  }
+  const cleanDataCiphers: string[] = [];
+  for (let i = 0; i < dataCiphers.length; i++) {
+    const rawItem: string = dataCiphers[i].trim();
+    if (rawItem === '') {
+      continue;
+    }
+    const norm: string = normalizeOvpnCipher(rawItem);
+    if (norm === '') {
+      const msg: string = '已忽略不支持的 data-ciphers 项：' + rawItem;
+      if (warnings.indexOf(msg) < 0) {
+        warnings.push(msg);
+      }
+    } else if (cleanDataCiphers.indexOf(norm) < 0) {
+      cleanDataCiphers.push(norm);
+    }
+  }
+  let cleanFallback: string = normalizeOvpnCipher(fallback);
+  if (fallback.trim() !== '' && cleanFallback === '') {
+    warnings.push('已忽略不支持的 data-ciphers-fallback：' + fallback.trim());
+  }
+  if (cleanDataCiphers.length === 0 && cleanCipher !== '') {
+    cleanDataCiphers.push(cleanCipher);
+  }
+  if (cleanFallback === '' && cleanCipher !== '') {
+    cleanFallback = cleanCipher;
   }
 
   const ep: Record<string, Object> = {
@@ -373,14 +527,14 @@ export function convertOvpnToSingBoxConfig(ovpnText: string, username: string, p
     'servers': servers,
     'tls': tls
   };
-  if (auth !== '') {
-    ep['auth'] = auth;
+  if (cleanAuth !== '') {
+    ep['auth'] = cleanAuth;
   }
-  if (dataCiphers.length > 0) {
-    ep['data_ciphers'] = dataCiphers;
+  if (cleanDataCiphers.length > 0) {
+    ep['data_ciphers'] = cleanDataCiphers;
   }
-  if (fallback !== '') {
-    ep['data_ciphers_fallback'] = fallback;
+  if (cleanFallback !== '') {
+    ep['data_ciphers_fallback'] = cleanFallback;
   }
   if (remoteRandom) {
     ep['remote_random'] = true;

@@ -131,7 +131,8 @@ check('JSON 出站类型白名单：ssr/wireguard/naive/dns/pass/loadbalance/unk
   ]).map(n => n.tag), ['ok1']);
 check('JSON 合法节点类型 vmess/hysteria2/tuic/anytls/ss/socks/http/shadowtls/snell/ssh 保留',
   () => jsonNodes(['vmess', 'hysteria2', 'tuic', 'anytls', 'shadowsocks', 'socks', 'http', 'shadowtls', 'snell', 'ssh']
-    .map((t, i) => ({ type: t, tag: 'n' + i, server: 'a.example.com', server_port: 443 }))).length, 10);
+    .map((t, i) => Object.assign({ type: t, tag: 'n' + i, server: 'a.example.com', server_port: 443 },
+      t === 'shadowsocks' ? { method: 'aes-256-gcm', password: 'pw' } : {}))).length, 10);
 check('JSON transport type 非法（kcp/xhttp）→ 跳过节点', () => jsonNodes([
   { type: 'vless', tag: 'a', server: 'a.example.com', server_port: 443, transport: { type: 'kcp' } },
   { type: 'vless', tag: 'b', server: 'a.example.com', server_port: 443, transport: { type: 'xhttp' } },

@@ -55,13 +55,13 @@ function methodBody(src, signature) {
   }
 
   // ---------------- 版本号 ----------------
-  check('V32-1 版本号提升到 1.1.17 / 1000027（三处同步）', () => ({
-    appCode: /versionCode:\s*1000027\b/.test(appJson),
-    appName: /versionName:\s*"1\.1\.17"/.test(appJson),
-    profileCode: /versionCode:\s*1000027\b/.test(profile),
-    profileName: /versionName:\s*'1\.1\.17'/.test(profile),
-    signedCode: /versionCode:\s*1000027\b/.test(signedBak),
-    signedName: /versionName:\s*'1\.1\.17'/.test(signedBak)
+  check('V32-1 版本号提升到 1.1.20 / 1000030（三处同步）', () => ({
+    appCode: /versionCode:\s*1000030\b/.test(appJson),
+    appName: /versionName:\s*"1\.1\.20"/.test(appJson),
+    profileCode: /versionCode:\s*1000030\b/.test(profile),
+    profileName: /versionName:\s*'1\.1\.20'/.test(profile),
+    signedCode: /versionCode:\s*1000030\b/.test(signedBak),
+    signedName: /versionName:\s*'1\.1\.20'/.test(signedBak)
   }), { appCode: true, appName: true, profileCode: true, profileName: true, signedCode: true, signedName: true });
 
   // ---------------- F32-1 冷却退避代替永久放弃 ----------------
@@ -74,9 +74,13 @@ function methodBody(src, signature) {
   const startVpnBody = methodBody(index, '  private startVpn(auto: boolean = false, fallback: boolean = true): void {');
   const hiddenBody = methodBody(index, '  private enterPageHidden(): void {');
 
-  check('F32-1a handleVpnLost 不再永久放弃：冷却字段 + 60s→120s→300s 退避 + 可观测日志', () => {
-    const capBlock = lostBody.slice(lostBody.indexOf('if (this.vpnRestartCount >= 3 || !this.vpnRestartAllowed()) {'),
-      lostBody.indexOf('this.vpnRestartCount++;'));
+  check('F32-1a handleVpnLost 不再永久放弃：冷却字段 + 15s→30s→60s 退避 + 可观测日志', () => {
+    // 第 33 轮补充修复后冷却分支入口多了探测重试短路（!probeRetry && ...），定位到同一条 if 的分支体
+    const capStart = (() => {
+      const withProbe = lostBody.indexOf('if (!probeRetry && (this.vpnRestartCount >= 3 || !this.vpnRestartAllowed())) {');
+      return withProbe >= 0 ? withProbe : lostBody.indexOf('if (this.vpnRestartCount >= 3 || !this.vpnRestartAllowed()) {');
+    })();
+    const capBlock = lostBody.slice(capStart, lostBody.indexOf('this.vpnRestartCount++;'));
     return {
       cooldownFields: /private vpnCooldownUntil:\s*number\s*=\s*0;/.test(index) &&
         /private vpnCooldownStep:\s*number\s*=\s*0;/.test(index),
@@ -84,7 +88,7 @@ function methodBody(src, signature) {
       capNoVpnOff: capBlock.indexOf('this.vpnOn = false') < 0,
       capNoGiveUpText: capBlock.indexOf('已暂停自动重连') < 0 && capBlock.indexOf('ui gave up restart') < 0,
       capSteps: capBlock.indexOf('this.vpnCooldownStep < 3 ? this.vpnCooldownStep + 1 : 3') >= 0 &&
-        capBlock.indexOf('60000') >= 0 && capBlock.indexOf('120000') >= 0 && capBlock.indexOf('300000') >= 0,
+        capBlock.indexOf('15000') >= 0 && capBlock.indexOf('30000') >= 0 && capBlock.indexOf('60000') >= 0,
       capKeepsWatching: capBlock.indexOf('this.vpnOn = false') < 0 && capBlock.indexOf('vpnCooldownUntil = now + cooldownMs') >= 0,
       capLogs: capBlock.indexOf("'ui restart cooldown '") >= 0,
       capToastForegroundOnly: capBlock.indexOf('if (this.renderGate.active)') >= 0,
@@ -102,7 +106,7 @@ function methodBody(src, signature) {
     startLogs: true, phaseResetsCooldown: true, manualResetsCooldown: true
   });
 
-  await checkAsync('F32-1b 冷却状态机：到上限→保持 vpnOn=true 进冷却 60s；冷却期内静默；到期后按预算再次重连', async () => {
+  await checkAsync('F32-1b 冷却状态机：到上限→保持 vpnOn=true 进冷却 15s；冷却期内静默；到期后按预算再次重连', async () => {
     const logs = [];
     const toasts = [];
     const timers = [];
@@ -132,7 +136,7 @@ function methodBody(src, signature) {
     const inCooldown = {
       vpnOn: p.vpnOn, step: p.vpnCooldownStep, count: p.vpnRestartCount, lostCount: p.vpnLostCount,
       starting: p.starting, statusText: p.statusText, serviceMsg: p.serviceMsg,
-      cooldownIn60s: p.vpnCooldownUntil - Date.now() > 58000 && p.vpnCooldownUntil - Date.now() <= 60000,
+      cooldownIn60s: p.vpnCooldownUntil - Date.now() > 13500 && p.vpnCooldownUntil - Date.now() <= 15000,
       log: logs[0], toasts: toasts.length, stops: stops.length
     };
     // 冷却期内再次触发：静默返回，不再重复扣预算 / 改状态
@@ -155,9 +159,9 @@ function methodBody(src, signature) {
     return { inCooldown, duringCooldownNoop, afterCooldown, afterTimer };
   }, {
     inCooldown: {
-      vpnOn: true, step: 1, count: 0, lostCount: 0, starting: false, statusText: '连接中断，60 秒后自动重试…',
+      vpnOn: true, step: 1, count: 0, lostCount: 0, starting: false, statusText: '连接中断，15 秒后自动重试…',
       serviceMsg: 'VPN 扩展被系统反复回收（多为后台内存压力），稍后自动重试',
-      cooldownIn60s: true, log: 'ui restart cooldown 60000ms (step=1), keep background watching, will retry',
+      cooldownIn60s: true, log: 'ui restart cooldown 15000ms (step=1), keep background watching, will retry',
       toasts: 0, stops: 1
     },
     duringCooldownNoop: true,
@@ -168,7 +172,7 @@ function methodBody(src, signature) {
     afterTimer: { restarting: false, vpnOn: false, starting: false, starts: '[{"a":true,"f":false}]' }
   });
 
-  await checkAsync('F32-1c 冷却退避分级与预算耗尽：step 1→2→3→3（60s/120s/300s/300s）；预算不允许也只进冷却不重连', async () => {
+  await checkAsync('F32-1c 冷却退避分级与预算耗尽：step 1→2→3→3（15s/30s/60s/60s）；预算不允许也只进冷却不重连', async () => {
     const logs = [];
     const timers = [];
     const { Page } = compiled('export class Page {\n' + lostBody + '\n}', {
@@ -217,14 +221,14 @@ function methodBody(src, signature) {
     };
   }, {
     steps: [
-      { step: 1, text: '连接中断，60 秒后自动重试…' },
-      { step: 2, text: '连接中断，120 秒后自动重试…' },
-      { step: 3, text: '连接中断，300 秒后自动重试…' },
-      { step: 3, text: '连接中断，300 秒后自动重试…' }
+      { step: 1, text: '连接中断，15 秒后自动重试…' },
+      { step: 2, text: '连接中断，30 秒后自动重试…' },
+      { step: 3, text: '连接中断，60 秒后自动重试…' },
+      { step: 3, text: '连接中断，60 秒后自动重试…' }
     ],
     budgetExhausted: {
       step: 1, vpnOn: true, restarting: false, timers: 0,
-      log: 'ui restart cooldown 60000ms (step=1), keep background watching, will retry'
+      log: 'ui restart cooldown 15000ms (step=1), keep background watching, will retry'
     }
   });
 

@@ -205,7 +205,8 @@ export default class WatchdogExtension extends WorkSchedulerExtensionAbility {
       } catch (e) {
         // 没有旧任务或校验失败，均可忽略
       }
-      workScheduler.startWork(buildChainWorkInfo(dir, bundle, Date.now() + intervalMs));
+      // earliestStartTime 是相对当前请求时刻的延迟毫秒数（不是绝对时间戳，见 WatchdogWork.buildChainWorkInfo）
+      workScheduler.startWork(buildChainWorkInfo(dir, bundle, intervalMs));
       watchdogLog(dir, 'watchdog chain scheduled, category=' + category + ' next=' + intervalMs + 'ms');
     } catch (e) {
       watchdogLog(dir, 'watchdog chain schedule failed: ' + JSON.stringify(e));

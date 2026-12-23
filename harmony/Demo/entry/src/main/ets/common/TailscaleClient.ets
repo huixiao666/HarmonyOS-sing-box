@@ -1,5 +1,6 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
-import nativeProbe from 'libentry.so';
+// 第 33 轮：不再静态 import 'libentry.so'（会把整份 reF1nd 内核静态映射进任何引用本文件的进程，
+// 包括只用官方内核的 :vpn 进程）；改为真正发起 Tailscale 请求时才动态加载。
 
 export interface TailscalePeer {
   StableID: string; HostName: string; DNSName: string; OS: string;
@@ -56,7 +57,10 @@ export class TailscaleClient {
     if (action !== 'status' && this.generation === 0) { await this.call('status'); }
     request.Action = action;
     request.Generation = this.generation;
-    const result: TailscaleSnapshot = JSON.parse(await nativeProbe.tailscaleRequest(this.directory + '/ts.sock', JSON.stringify(request))) as TailscaleSnapshot;
+    // 第 33 轮：懒加载（ArkTS 运行时会缓存模块命名空间，重复调用不会重复 dlopen）
+    const ns: ESObject = await import('libentry.so');
+    const probe: ESObject = ns.default;
+    const result: TailscaleSnapshot = JSON.parse(await probe.tailscaleRequest(this.directory + '/ts.sock', JSON.stringify(request))) as TailscaleSnapshot;
     if (result.Error) { throw new Error(result.Error); }
     const busy: boolean = result.Busy ?? (result.Jobs ?? []).concat(result.Job ? [result.Job] : []).some((job: TailscaleJob) => !job.Done && (job.Kind === 'ssh' || job.Kind === 'send'));
     if (typeof result.Busy === 'boolean' || action === 'status' || busy) {

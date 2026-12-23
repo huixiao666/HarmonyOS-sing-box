@@ -6,6 +6,8 @@ import { common, Want } from '@kit.AbilityKit';
 import { bundleManager } from '@kit.AbilityKit';
 import { BusinessError, zlib } from '@kit.BasicServicesKit';
 import { KeyboardAvoidMode, promptAction } from '@kit.ArkUI';
+// 注：UI 进程仍静态 import 两个内核 .so（本轮懒加载只做在 :vpn 扩展进程 —— 它才是被系统 LowMemoryKill 回收的进程；
+// 且 loadNativeModule 是仅 UI 主线程可用的全局接口，轻量 linter 的 SDK 声明里没有它）。
 import nativeProbe from 'libentry.so';
 import officialProbe from 'libkernel_official.so';
 import { http, vpnExtension, connection, statistics, socket } from '@kit.NetworkKit';
@@ -502,14 +504,23 @@ struct Index {
   private vpnRestarting: boolean = false;
   private resumePending: boolean = false;
   /**
-   * 连续重连达到上限后的冷却截止时间（第 32 轮）。
+   * 连续重连达到上限后的冷却截止时间（第 32 轮，第 34 轮缩短）。
    * 旧实现到上限直接把 vpnOn 置 false「已暂停自动重连」：后台 tick 不再判活，
    * 真机实测后台连续启动多个应用时 :vpn 扩展 2 分钟被 LowMemoryKill 4 次，
    * 前 3 次都自动拉起了，第 4 次撞上限后 VPN 就一直关着（切回 App 也不恢复）。
-   * 现在改为冷却期（60s→120s→300s 退避）：期间保持 vpnOn=true 继续后台判活，到期后自动再试。
+   * 现在改为冷却期退避；第 34 轮把 60s→120s→300s 缩短为 15s→30s→60s：
+   * 风暴测试里 :vpn 重启后几秒就被系统再次回收，旧步进很快升到 300s，
+   * UI 进程常常在冷却到期前先被 LowMemoryKill，VPN 就永久停住（只能切换 App 才拉起）。
+   * 缩短后即使连续被杀，VPN 最长也只停 60s，UI 存活窗口内来得及探测重连。
    */
   private vpnCooldownUntil: number = 0;
   private vpnCooldownStep: number = 0;
+  /**
+   * 第 33 轮补充修复：一次性「探测重连」标记。
+   * 冷却到期（或用户切回前台清掉冷却）后的那一次重试是探测性的：冷却/用户回前台本身就是节流，
+   * 这一次不再被 10 分钟持久化预算拦住；用掉即清，避免陈旧标记让后续故障绕过预算门禁。
+   */
+  private vpnProbePending: boolean = false;
   /** 自动重连 / 自动恢复的延迟定时器句柄；页面销毁时必须清，否则会在无 UI 上下文再拉起 VPN */
   private vpnRestartTimer: number = -1;
   private vpnResumeTimer: number = -1;
@@ -700,7 +711,14 @@ struct Index {
     if (this.vpnCooldownUntil > 0) {
       this.vpnCooldownUntil = 0;
       this.vpnLostCount = 0;
+      // 第 33 轮补充修复：切回前台这次重试是探测性的，不受 10 分钟预算阻拦
+      this.vpnProbePending = true;
       this.logWatchdog('page show: clear restart cooldown, retry vpn now');
+      // vpnOn=true：下一拍 tick → syncVpnState → handleVpnLost 用探测标记重试；
+      // vpnOn=false（恢复路径的冷却）：前台 tick 不会再自动调 restoreVpnState，这里直接走一次恢复。
+      if (!this.vpnOn && !this.running && !this.starting && !this.resumePending && isVpnDesired(this.filesRoot())) {
+        this.restoreVpnState();
+      }
       return;
     }
     if (!this.vpnOn && !this.running && !this.starting && !this.resumePending && isVpnDesired(this.filesRoot())) {
@@ -10166,6 +10184,9 @@ struct Index {
       return;
     }
     const now: number = Date.now();
+    // 第 33 轮补充修复：探测重连标记取一次即消费（陈旧 true 不能让后续恢复绕过预算门禁）
+    let probeRetry: boolean = this.vpnProbePending;
+    this.vpnProbePending = false;
     // 用户已经点过停止（desired=false）但扩展还没处理完时，残留的新鲜心跳不能把 VPN 又采纳回来。
     // 旧实现先采纳新鲜 RUNNING/STARTING、之后才检查 desired，会出现「点过停止、重开页面又连上了」。
     const desired: boolean = isVpnDesired(this.filesRoot());
@@ -10219,10 +10240,30 @@ struct Index {
     //      若只按「12000ms 过期」判断，就永远不会进入恢复分支。
     if (info === null || info.phase === VPN_PHASE_STOPPED || info.phase === VPN_PHASE_FAILED ||
       now - info.ts >= 12000) {
-      if (!this.vpnRestartAllowed()) {
+      // 冷却期（恢复路径的退避）：期间不重复拉起；后台 tick 每 15 秒仍会进本函数，到期自动转探测重试
+      if (this.vpnCooldownUntil > 0 && now < this.vpnCooldownUntil) {
+        const leftSec: number = Math.ceil((this.vpnCooldownUntil - now) / 1000);
         this.starting = false;
-        this.statusText = '连接中断';
-        this.serviceMsg = 'VPN 反复退出，已暂停自动恢复，请手动开启';
+        this.statusText = '连接中断，' + leftSec + ' 秒后自动重试…';
+        return;
+      }
+      if (this.vpnCooldownUntil > 0) {
+        // 冷却到期：放行一次探测重试，不再被 10 分钟预算拦住
+        probeRetry = true;
+        this.vpnCooldownUntil = 0;
+        this.vpnRestartCount = 0;
+      }
+      if (!probeRetry && !this.vpnRestartAllowed()) {
+        // 第 33 轮补充修复：旧实现预算满就永久拒绝（「已暂停自动恢复，请手动开启」），
+        // 真机复现预算满后切回前台/后台看护都被预算挡住，VPN 一直关着。改为冷却退避后探测重试。
+        this.vpnCooldownStep = this.vpnCooldownStep < 3 ? this.vpnCooldownStep + 1 : 3;
+        // 第 34 轮缩短：15s→30s→60s（旧 60s→120s→300s，风暴下 UI 常在冷却期内先被回收）
+        const cooldownMs: number = this.vpnCooldownStep === 1 ? 15000 : (this.vpnCooldownStep === 2 ? 30000 : 60000);
+        this.vpnCooldownUntil = now + cooldownMs;
+        this.starting = false;
+        this.statusText = '连接中断，' + Math.round(cooldownMs / 1000) + ' 秒后自动重试…';
+        this.serviceMsg = 'VPN 反复退出（多为后台内存压力），稍后自动重试';
+        this.logWatchdog('restore cooldown ' + cooldownMs + 'ms (step=' + this.vpnCooldownStep + '), will retry');
         return;
       }
       this.starting = true;
@@ -10565,14 +10606,29 @@ struct Index {
       this.vpnLostCount = 0;
       return;
     }
-    if (this.vpnRestartCount >= 3 || !this.vpnRestartAllowed()) {
+    // 第 33 轮补充修复：冷却到期后的这一次重试是「探测性重连」。
+    // 旧实现冷却到期后仍走 10 分钟 5 次预算门禁：预算满时（后台连开重应用很容易满 5 次）
+    // 到点重试会被预算再次拒绝并把冷却升级，真机复现 VPN 静默关闭 8 分钟以上，
+    // 切回前台清了冷却也会立刻被预算打回冷却。现在：冷却/回前台触发的探测重试放行一次，
+    // 失败后再次掉线仍会按连试上限/预算重新进入更长的冷却（第 34 轮起为 15s→30s→60s），不会无节制重连。
+    const cooldownExpired: boolean = this.vpnCooldownUntil > 0;
+    if (cooldownExpired) {
+      this.vpnCooldownUntil = 0;
+      this.vpnRestartCount = 0;
+    }
+    const probeRetry: boolean = cooldownExpired || this.vpnProbePending;
+    this.vpnProbePending = false;
+    if (!probeRetry && (this.vpnRestartCount >= 3 || !this.vpnRestartAllowed())) {
       // 第 32 轮：不再「暂停自动重连」永久放弃（旧实现把 vpnOn 置 false → 后台 tick 不再判活，
       // VPN 一直关着，只有用户切回/重开 App 才恢复）。真机实测：后台连续启动多个应用时
       // :vpn 扩展 2 分钟被系统 LowMemoryKill 4 次，前 3 次都自动拉起，第 4 次撞上限后永久放弃。
-      // 改为冷却退避（60s→120s→300s）：期间 vpnOn 保持 true，后台 tick 继续 syncVpnState 判活，
+      // 改为冷却退避：期间 vpnOn 保持 true，后台 tick 继续 syncVpnState 判活，
       // 冷却到期自动再试；是否放行仍受连试上限与持久化预算（10 分钟 5 次）约束。
+      // 第 34 轮把 60s→120s→300s 缩短为 15s→30s→60s：风暴试验中 :vpn 往往重启十几秒后
+      // 又被系统回收，旧步进两步就升到 300s；UI 进程若在 300s 冷却期间被系统一并回收，
+      // 就再也没有人能探测重连（实测 14:48:22 进入 300s 冷却、14:51:15 UI 被杀，VPN 停摆）。
       this.vpnCooldownStep = this.vpnCooldownStep < 3 ? this.vpnCooldownStep + 1 : 3;
-      const cooldownMs: number = this.vpnCooldownStep === 1 ? 60000 : (this.vpnCooldownStep === 2 ? 120000 : 300000);
+      const cooldownMs: number = this.vpnCooldownStep === 1 ? 15000 : (this.vpnCooldownStep === 2 ? 30000 : 60000);
       this.vpnCooldownUntil = now + cooldownMs;
       this.vpnLostCount = 0;
       this.starting = false;
@@ -10774,6 +10830,14 @@ struct Index {
     // 每秒对一次扩展心跳：扩展被系统回收 / 内核崩了，这里才能发现并自动重连
     if (this.vpnOn && this.tickCount % 2 === 0) {
       this.syncVpnState();
+    }
+    // 第 33 轮补充修复：页面一直停留在前台时也要能自动恢复。
+    // 旧实现只有 onAppear / onPageShow / 后台 tick 会走 restoreVpnState：前台恢复撞上预算冷却后
+    // 没有任何一拍会再重试，冷却到期 VPN 仍关着（直到用户切走再切回）。每 2 秒调一次，
+    // 冷却期/正在恢复/未期望都会在 restoreVpnState 内部直接返回，不会重复拉起。
+    if (!this.vpnOn && !this.starting && !this.vpnStarting && !this.resumePending &&
+      this.tickCount === 0 && isVpnDesired(this.filesRoot())) {
+      this.restoreVpnState();
     }
     // Clash 模式的真实状态在内核里（cache.db / default_mode 都可能让它不是 rule）：
     // VPN 模式读扩展落盘的 clash-config.json，本地内核直接 GET /configs，以内核为准回填 UI。

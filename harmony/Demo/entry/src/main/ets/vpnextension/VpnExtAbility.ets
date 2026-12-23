@@ -5,9 +5,10 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { hidebug } from '@kit.PerformanceAnalysisKit';
 import { http } from '@kit.NetworkKit';
-import nativeProbe from 'libentry.so';
-import officialProbe from 'libkernel_official.so';
-import { prepareKernelConfig, trimKernelLogs, withKernelLog, VPN_ACTIVE_NAME, getActiveKernel, kernelDir, KERNEL_OFFICIAL, KernelApi, fixLegacyPaths, trimRuntimeLog, trimCacheFile, trimLogsByTable, vpnClashApiBase, clashAuthHeader } from '../common/KernelConfig';
+// 第 33 轮：不再静态 import 两个内核 .so（那样 :vpn 进程启动即同时映射 libentry.so + libkernel_official.so），
+// 改为 onCreate 里按当前内核异步动态加载，见 common/KernelModules.ets。
+import { loadKernelApi } from '../common/KernelModules';
+import { prepareKernelConfig, trimKernelLogs, withKernelLog, VPN_ACTIVE_NAME, getActiveKernel, kernelDir, KERNEL_OFFICIAL, KERNEL_REF1ND, KernelApi, fixLegacyPaths, trimRuntimeLog, trimCacheFile, trimLogsByTable, vpnClashApiBase, clashAuthHeader } from '../common/KernelConfig';
 import { writeVpnState, writeTextAtomic, isUiBackground, cleanupStaleTempFiles,
   VPN_PHASE_STARTING, VPN_PHASE_RUNNING, VPN_PHASE_FAILED, VPN_PHASE_STOPPED } from '../common/VpnState';
 import { consumeRestartBudget, resetRestartBudget, selfHealLog } from '../common/Resilience';
@@ -39,8 +40,13 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private dirPath: string = '';
   private filesPath: string = '';
   private clashApiBase: string = 'http://127.0.0.1:9090';
-  /** 本进程实际使用的内核模块（启动时定死，运行中不允许切内核） */
-  private api: KernelApi = nativeProbe as KernelApi;
+  /** 本进程实际使用的内核模块（启动时定死，运行中不允许切内核）。第 33 轮起由 onCreate 异步加载后赋值 */
+  private api: KernelApi | null = null;
+
+  /** 内核模块加载完成后的非空访问器（调用点都在 onCreate/onKernelModuleReady 之后才可能执行） */
+  private k(): KernelApi {
+    return this.api as KernelApi;
+  }
 
   private phase: string = VPN_PHASE_STARTING;
   private since: number = 0;
@@ -144,14 +150,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       cleanupStaleTempFiles(ctx.filesDir);
       cleanupStaleTempFiles(this.dirPath);
       this.clashApiBase = vpnClashApiBase(this.dirPath);
-      this.api = this.isOfficial() ? (officialProbe as KernelApi) : (nativeProbe as KernelApi);
       this.log('VpnExtAbility onCreate');
-      // 上一次扩展实例可能留了一个还在跑的 Go 内核（同一进程内 ability 重建），
-      // 它持有的 tun fd 已经废了，不清掉会让新会话「显示已连接但没有流量」。
-      if (this.api.sbIsRunning() === 1) {
-        this.log('stale kernel in process, stopping');
-        this.api.sbStop();
-      }
     } catch (e) {
       this.log('init state failed: ' + (e as Error).message);
     }
@@ -163,11 +162,43 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.addTimer(setInterval(() => {
       this.healthCheck();
     }, 2000));
+    // 第 33 轮：内核 NAPI 模块懒加载 —— 只 dlopen 当前选中的那一套内核库（不再静态 import 两个 .so）。
+    // 加载完成前：writeStateNow 写 kernel=0、healthCheck 因 phase 不是 RUNNING 直接返回；
+    // 加载完成（通常几十毫秒）后走 onKernelModuleReady 做原 onCreate 后半段的清旧内核 / 抓网卡 / 建连接。
+    const official: boolean = this.isOfficial();
+    loadKernelApi(official ? KERNEL_OFFICIAL : KERNEL_REF1ND).then((api: KernelApi) => {
+      if (this.destroying) {
+        return;
+      }
+      this.api = api;
+      this.log('kernel module loaded lazily (official=' + official + ')');
+      this.onKernelModuleReady();
+    }).catch((e: Object) => {
+      this.log('kernel module load failed: ' + JSON.stringify(e));
+      this.fail('内核模块加载失败：' + JSON.stringify(e));
+    });
+  }
+
+  /** 第 33 轮：当前内核模块加载完成后的启动流程（原 onCreate 后半段：清理旧内核 → 抓物理网卡 → 建 VPN 连接） */
+  private onKernelModuleReady(): void {
+    if (this.destroying) {
+      return;
+    }
     try {
-      const rc: number = this.api.sbCaptureNet();
+      // 上一次扩展实例可能留了一个还在跑的 Go 内核（同一进程内 ability 重建），
+      // 它持有的 tun fd 已经废了，不清掉会让新会话「显示已连接但没有流量」。
+      if (this.k().sbIsRunning() === 1) {
+        this.log('stale kernel in process, stopping');
+        this.k().sbStop();
+      }
+    } catch (e) {
+      this.log('stale kernel check failed: ' + (e as Error).message);
+    }
+    try {
+      const rc: number = this.k().sbCaptureNet();
       this.log('capture default net rc=' + rc);
       // 优先抓「非 VPN 接口」的物理网络
-      this.log('physical net: ' + this.api.sbRecaptureNet());
+      this.log('physical net: ' + this.k().sbRecaptureNet());
     } catch (e) {
       this.log('capture net failed: ' + (e as Error).message);
     }
@@ -182,7 +213,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private openConnectionAfterStaleStop(attempt: number): void {
     let running: number = 0;
     try {
-      running = this.api.sbIsRunning();
+      running = this.k().sbIsRunning();
     } catch (e) {
       running = 0;
     }
@@ -210,18 +241,21 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.selfHealing = false;
     this.probeInFlight = false;
     this.phase = VPN_PHASE_STOPPED;
-    try {
-      // 先停内核（它会关闭 tun 相关资源），再销毁 VPN 连接
-      this.api.sbStop();
-    } catch (e) {
-      this.log('sbStop on destroy failed: ' + (e as Error).message);
-    }
-    // 停止后补一次裁剪：运行中不裁，退出时把这次会话攒下的日志压回 512 KB。
-    // 用 sbIsRunning() 取真实状态，内核若还没退干净就跳过，不去动它正持有的 inode。
-    try {
-      this.trimRuntimeLogs(this.api.sbIsRunning() === 1);
-    } catch (e2) {
-      this.log('trim logs on destroy failed: ' + (e2 as Error).message);
+    // 第 33 轮：内核模块是懒加载的，onDestroy 可能发生在加载完成前（this.api 仍为 null）→ 跳过内核操作
+    if (this.api !== null) {
+      try {
+        // 先停内核（它会关闭 tun 相关资源），再销毁 VPN 连接
+        this.k().sbStop();
+      } catch (e) {
+        this.log('sbStop on destroy failed: ' + (e as Error).message);
+      }
+      // 停止后补一次裁剪：运行中不裁，退出时把这次会话攒下的日志压回 512 KB。
+      // 用 sbIsRunning() 取真实状态，内核若还没退干净就跳过，不去动它正持有的 inode。
+      try {
+        this.trimRuntimeLogs(this.k().sbIsRunning() === 1);
+      } catch (e2) {
+        this.log('trim logs on destroy failed: ' + (e2 as Error).message);
+      }
     }
     this.writeStateNow();
     const conn: vpnExtension.VpnConnection | null = this.connection;
@@ -426,9 +460,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         trimKernelLogs(this.dirPath);
       }
       this.log('starting kernel with tun fd ' + fd);
-      this.api.sbSetLogDir(this.dirPath);
-      this.log('probe tun: ' + this.api.sbProbeTun(fd));
-      const result: string = this.api.sbStart(configText);
+      this.k().sbSetLogDir(this.dirPath);
+      this.log('probe tun: ' + this.k().sbProbeTun(fd));
+      const result: string = this.k().sbStart(configText);
       this.log('sbStart => ' + (result === '' || result === 'ok' ? 'ok' : result));
       // 原生 SbStart 成功时返回 "ok"（napi_init.cpp: err.empty() ? "ok" : err），
       // 只有空串/"ok" 之外的返回值才是同步错误。只判空串会把成功当失败，
@@ -437,7 +471,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         // sbStart 同步返回错误，说明内核根本没起来（配置非法/端口占用等）。
         // 旧实现只记日志就继续等 20 秒，真实原因会被「内核启动超时」盖掉。
         try {
-          this.api.sbStop();
+          this.k().sbStop();
         } catch (e2) {
           this.log('sbStop after sbStart error failed: ' + (e2 as Error).message);
         }
@@ -469,16 +503,16 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       if (this.destroying || gen !== this.connGen) {
         return;
       }
-      const st: number = this.api.sbState();
+      const st: number = this.k().sbState();
       if (st === 2) {
         this.onKernelRunning();
         return;
       }
       if (st === 3) {
-        const err: string = this.api.sbLastError();
+        const err: string = this.k().sbLastError();
         this.log('kernel start failed (attempt ' + attempt + '): ' + err);
         if (attempt < 2) {
-          this.api.sbStop();
+          this.k().sbStop();
           // 失败后 sing-box 可能已 close 掉 tun fd，fd 号会被日志/原子写复用；
           // 复用同一个 fd 再启动会读错对象。销毁连接、重建拿新 fd，并把 attempt 传下去。
           this.dropConnection(this.connection);
@@ -497,7 +531,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     }
     // 20 秒都没进 running：可能只是卡在初始化，也可能马上就好；统一收掉，避免留下“偷偷在跑”的内核
     try {
-      this.api.sbStop();
+      this.k().sbStop();
     } catch (e) {
       this.log('sbStop on timeout failed: ' + (e as Error).message);
     }
@@ -552,10 +586,13 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     // 走到这里时 VPN 接口通常已经建好、系统默认路由已指向 tun。
     // 只写 failed 不销毁连接的话，界面进程一旦被系统回收，设备会把全部流量
     // 灌进没人读的死 tun（表现为整机断网），tun fd 也要泄漏到下次 onDestroy。
-    try {
-      this.api.sbStop();
-    } catch (e) {
-      this.log('sbStop in fail failed: ' + (e as Error).message);
+    // 第 33 轮：内核模块加载失败时 this.api 仍为 null，不能调 sbStop（跳过，只上报 failed）。
+    if (this.api !== null) {
+      try {
+        this.k().sbStop();
+      } catch (e) {
+        this.log('sbStop in fail failed: ' + (e as Error).message);
+      }
     }
     this.dropConnection(this.connection);
     this.tunFd = -1;
@@ -597,7 +634,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       return;
     }
     try {
-      const st: number = this.api.sbState();
+      const st: number = this.k().sbState();
       if (st !== 2) {
         this.log('kernel lost while running, state=' + st);
         // 复用 fail() 的语义，但先尝试自愈：fd 失效时 selfHeal 会退回 fail()
@@ -753,7 +790,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.appendSelfHealLog('heal round ' + round + ': rebuild vpn connection');
     // 先停掉僵死内核（会关掉旧 tun fd，之后旧 fd 一律作废）
     try {
-      this.api.sbStop();
+      this.k().sbStop();
     } catch (e) {
       this.log('sbStop in heal failed: ' + (e as Error).message);
     }
@@ -832,7 +869,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
 
     this.addTimer(setInterval(() => {
       try {
-        const now: string = this.api.sbRecaptureNet();
+        const now: string = this.k().sbRecaptureNet();
         if (now !== this.lastNet) {
           this.lastNet = now;
           this.log('physical net update: ' + now);
@@ -952,7 +989,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
           // 顺手把扩展进程里的 goroutine 数、真实 RSS 并进 traffic.json
           try {
             if (text.indexOf('"goroutines"') < 0 && text.trimStart().startsWith('{')) {
-              const st: string = this.api.sbStats();
+              const st: string = this.k().sbStats();
               const sobj: Record<string, number> = JSON.parse(st) as Record<string, number>;
               const g: number = sobj['goroutines'] ?? 0;
               if (g > 0) {
@@ -1220,7 +1257,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
    * 界面「文件下单」动作处理：选组/切节点（PUT /proxies/<group>）与切 Clash 模式（PATCH /configs?mode=）。
    *
    * 背景：VPN 模式下内核在扩展进程，主进程连不上 127.0.0.1:9090。
-   * 旧实现 UI 直接调 this.api.select / setMode → 等 5 秒超时 →「切换失败」；
+   * 旧实现 UI 直接调 this.k().select / setMode → 等 5 秒超时 →「切换失败」；
    * 这块功能在 VPN 模式（主模式）下等于完全不能用。仿 delay-req 改成：
    *   主进程写 action-req.json {id, kind:'select'|'mode', group, target, mode}
    *   扩展执行后回写 action-res.json {id, ok, error}
@@ -1471,8 +1508,17 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     if (this.dirPath.length === 0) {
       return;
     }
+    // 第 33 轮：内核模块懒加载完成前 this.api 为 null → kernel 状态写 0，心跳照常写
+    let kernelState: number = 0;
+    if (this.api !== null) {
+      try {
+        kernelState = this.k().sbState();
+      } catch (e) {
+        kernelState = 0;
+      }
+    }
     try {
-      writeVpnState(this.dirPath, this.phase, this.api.sbState(), this.restarts, this.since, this.lastError,
+      writeVpnState(this.dirPath, this.phase, kernelState, this.restarts, this.since, this.lastError,
         this.session, this.selfHeals);
     } catch (e) {
       // 心跳失败不影响 VPN

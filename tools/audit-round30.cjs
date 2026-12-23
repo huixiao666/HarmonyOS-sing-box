@@ -58,13 +58,13 @@ function methodBody(src, signature) {
   }
 
   // ---------------- 版本号 ----------------
-  check('V30-1 版本号提升到 1.1.14 / 1000027（三处同步）', () => ({
-    appCode: /versionCode:\s*1000027\b/.test(appJson),
-    appName: /versionName:\s*"1\.1\.17"/.test(appJson),
-    profileCode: /versionCode:\s*1000027\b/.test(profile),
-    profileName: /versionName:\s*'1\.1\.17'/.test(profile),
-    signedCode: /versionCode:\s*1000027\b/.test(signedBak),
-    signedName: /versionName:\s*'1\.1\.17'/.test(signedBak)
+  check('V30-1 版本号提升到 1.1.14 / 1000030（三处同步）', () => ({
+    appCode: /versionCode:\s*1000030\b/.test(appJson),
+    appName: /versionName:\s*"1\.1\.20"/.test(appJson),
+    profileCode: /versionCode:\s*1000030\b/.test(profile),
+    profileName: /versionName:\s*'1\.1\.20'/.test(profile),
+    signedCode: /versionCode:\s*1000030\b/.test(signedBak),
+    signedName: /versionName:\s*'1\.1\.20'/.test(signedBak)
   }), { appCode: true, appName: true, profileCode: true, profileName: true, signedCode: true, signedName: true });
 
   // ---------------- F30-1 终端轮询定时器生命周期 ----------------

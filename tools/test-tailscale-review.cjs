@@ -164,9 +164,12 @@ async function subscriptionControllers() {
 }
 async function compactClientAndMissingService() {
  const storage=new Map([['tailscaleLocalBusy',true]]);let response={Generation:42,Ready:true},requests=0;
+ const probeStub={tailscaleRequest:async()=>{requests++;return JSON.stringify(response);}};
+ // 第 33 轮：TailscaleClient 改为 `await import('libentry.so')` 懒加载；TS 转成 CommonJS 后走 require('libentry.so')，
+ // 桩的默认导出形状与设备上动态 import 的命名空间一致（ns.default = 内核模块 exports）。
  const {Client}=compiled('export class Client {\n'+methods('common/TailscaleClient',['call','available'])+'\n}',{
   fs:{accessSync:()=>{throw Error('missing socket');}},
-  nativeProbe:{tailscaleRequest:async()=>{requests++;return JSON.stringify(response);}},
+  require:(name)=>(name==='libentry.so'?{default:probeStub}:{}),
   TailscaleRequest:class{},AppStorage:{setOrCreate:(key,value)=>storage.set(key,value)}
  });
  const client=Object.assign(new Client(),{generation:42,directory:'/official'});

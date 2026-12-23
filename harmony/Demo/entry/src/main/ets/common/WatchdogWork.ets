@@ -56,7 +56,15 @@ function buildWorkInfo(dir: string, bundleName: string): workScheduler.WorkInfo 
   };
 }
 
-/** 构造链式快速任务的 WorkInfo（一次性 + 延迟 earliestStartTime 毫秒后触发） */
+/**
+ * 构造链式快速任务的 WorkInfo（一次性 + 延迟 earliestStartTime 毫秒后触发）。
+ *
+ * 注意（第 34 轮真机修复）：SDK 文档定义 earliestStartTime 是
+ * 「Interval between the initial execution time and the request time for a task, in milliseconds」，
+ * 即**相对请求时刻的延迟毫秒数**，不是绝对时间戳。旧实现传 Date.now() + intervalMs（约 1.8e12 ms），
+ * 系统把它当成 57 年后的延迟，链式任务注册成功却永远不触发 —— 真机 watchdog.log 里
+ * 只有 seeded/scheduled 记录、没有任何 workId=4102 的 tick。这里统一只传相对延迟。
+ */
 export function buildChainWorkInfo(dir: string, bundleName: string, earliestStartTime: number): workScheduler.WorkInfo {
   return {
     workId: WATCHDOG_CHAIN_WORK_ID,
@@ -111,8 +119,23 @@ export function registerWatchdog(dir: string, bundleName: string): boolean {
     } catch (e) {
       // 没有旧链式任务或校验失败，均可忽略
     }
-    workScheduler.startWork(buildChainWorkInfo(dir, bundleName, Date.now() + WATCHDOG_CHAIN_SEED_MS));
+    // 只传相对延迟（不是 Date.now() + 延迟）：SDK 里 earliestStartTime 是相对请求时刻的毫秒数
+    workScheduler.startWork(buildChainWorkInfo(dir, bundleName, WATCHDOG_CHAIN_SEED_MS));
     watchdogLog(dir, 'watchdog chain seeded, next=' + WATCHDOG_CHAIN_SEED_MS + 'ms');
+    // 把系统侧当前登记的任务 ID 落盘：排障时能直接区分「没注册上」和「注册上但系统没调度」
+    try {
+      workScheduler.obtainAllWorks().then((works: workScheduler.WorkInfo[]) => {
+        const ids: string[] = [];
+        for (let i = 0; i < works.length; i++) {
+          ids.push(String(works[i].workId));
+        }
+        watchdogLog(dir, 'watchdog works in system: [' + ids.join(',') + ']');
+      }).catch((e: Object) => {
+        watchdogLog(dir, 'watchdog obtainAllWorks failed: ' + JSON.stringify(e));
+      });
+    } catch (e) {
+      watchdogLog(dir, 'watchdog obtainAllWorks exception: ' + (e as Error).message);
+    }
     return true;
   } catch (e) {
     // 循环任务已注册成功，链式任务失败不影响兜底

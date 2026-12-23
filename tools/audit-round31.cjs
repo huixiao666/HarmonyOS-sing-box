@@ -60,13 +60,13 @@ function methodBody(src, signature) {
   }
 
   // ---------------- 版本号 ----------------
-  check('V31-1 版本号提升到 1.1.17 / 1000027（三处同步）', () => ({
-    appCode: /versionCode:\s*1000027\b/.test(appJson),
-    appName: /versionName:\s*"1\.1\.17"/.test(appJson),
-    profileCode: /versionCode:\s*1000027\b/.test(profile),
-    profileName: /versionName:\s*'1\.1\.17'/.test(profile),
-    signedCode: /versionCode:\s*1000027\b/.test(signedBak),
-    signedName: /versionName:\s*'1\.1\.17'/.test(signedBak)
+  check('V31-1 版本号提升到 1.1.20 / 1000030（三处同步）', () => ({
+    appCode: /versionCode:\s*1000030\b/.test(appJson),
+    appName: /versionName:\s*"1\.1\.20"/.test(appJson),
+    profileCode: /versionCode:\s*1000030\b/.test(profile),
+    profileName: /versionName:\s*'1\.1\.20'/.test(profile),
+    signedCode: /versionCode:\s*1000030\b/.test(signedBak),
+    signedName: /versionName:\s*'1\.1\.20'/.test(signedBak)
   }), { appCode: true, appName: true, profileCode: true, profileName: true, signedCode: true, signedName: true });
 
   // ---------------- F31-1 看门狗链式快速任务 ----------------
@@ -83,16 +83,17 @@ function methodBody(src, signature) {
       chainStopStopWork: /workScheduler\.stopWork\(/.test(stopChainBody),
       unregisterStopsChain: unregisterBody.indexOf('stopChainWork(dir, bundleName);') >= 0,
       seedConst: /WATCHDOG_CHAIN_SEED_MS:\s*number\s*=\s*10 \* 60 \* 1000;/.test(watchdogWork),
-      registerSeedsChain: registerBody.indexOf('buildChainWorkInfo(dir, bundleName, Date.now() + WATCHDOG_CHAIN_SEED_MS)') >= 0,
+      registerSeedsChain: registerBody.indexOf('buildChainWorkInfo(dir, bundleName, WATCHDOG_CHAIN_SEED_MS)') >= 0,
+      seedRelative: registerBody.indexOf('Date.now() + WATCHDOG_CHAIN_SEED_MS') < 0,
       registerLogsSeed: registerBody.indexOf("'watchdog chain seeded") >= 0
     };
   }, {
     chainId: true, chainOneShot: true, chainDelayed: true, chainPersisted: true,
     chainStopStopWork: true, unregisterStopsChain: true,
-    seedConst: true, registerSeedsChain: true, registerLogsSeed: true
+    seedConst: true, registerSeedsChain: true, seedRelative: true, registerLogsSeed: true
   });
 
-  await checkAsync('F31-1b 分类到间隔的映射：alive=10min / restart与failed-fresh=5min / grace与budget=30min / permanent=2h / stop 只停不排', async () => {
+  await checkAsync('F31-1b 分类到间隔的映射：alive=10min / restart与failed-fresh=5min / grace与budget=30min / permanent=2h / stop 只停不排；间隔以相对延迟传入', async () => {
     const scheduleBody = methodBody(watchdogExt, '  private scheduleNext(dir: string, category: HealCategory): void {');
     const started = [];
     const stopped = [];
@@ -114,8 +115,6 @@ function methodBody(src, signature) {
     });
     const s = new Scheduler();
     Object.assign(s, { bundleName: () => 'com.test.app' });
-    // 编译会花一点时间：基准时刻必须在编译完成、循环开始前取
-    const before = Date.now();
     const cases = [
       ['alive', 10 * 60 * 1000],
       ['restart', 5 * 60 * 1000],
@@ -131,7 +130,8 @@ function methodBody(src, signature) {
       results.push({
         category,
         repeat: last.isRepeat,
-        deltaOk: Math.abs(last.earliestStartTime - before - interval) <= 50,
+        // 第 34 轮：earliestStartTime 是相对请求时刻的延迟，必须恰好等于分类间隔（不能是 Date.now()+interval）
+        deltaOk: last.earliestStartTime === interval && last.earliestStartTime < 130 * 60 * 1000,
         workId: last.workId
       });
     }

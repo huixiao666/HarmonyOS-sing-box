@@ -333,22 +333,28 @@ const keeperGlobals = {
   TAG: 'DemoAbility',
   BG_MODES: ['dataTransfer'],
   backgroundTaskManager: {
+    // 第 34 轮 F34-4：续期时先刷新 dataTransfer 通知进度（系统 10 分钟未更新会撤销任务）
+    updateDataTransferProgress: (context, progress) => {
+      env.calls.push('progress:' + progress.continuousTaskId);
+    },
     updateBackgroundRunning: async (context, modes) => {
       env.calls.push('update:' + modes.join(','));
       if (env.updateFails) { throw new Error('update denied'); }
     }
   }
 };
-const { Keeper } = compiled('export class Keeper {\n' + methods('entryability/EntryAbility', ['needsBackground', 'doRenewKeepAlive', 'renewKeepAlive']) + '\n}', keeperGlobals);
+const { Keeper } = compiled('export class Keeper {\n' + methods('entryability/EntryAbility', ['needsBackground', 'doRenewKeepAlive', 'refreshDataTransferProgress', 'renewKeepAlive']) + '\n}', keeperGlobals);
 function keeper(overrides) {
   const k = new Keeper();
-  Object.assign(k, { foreground: false, destroyed: false, keepAliveOn: true, context: { filesDir: '/fake' }, ops: [], renewTimer: 17 });
+  Object.assign(k, { foreground: false, destroyed: false, keepAliveOn: true, continuousTaskId: 7, context: { filesDir: '/fake' }, ops: [], renewTimer: 17 });
   k.stopRenewTimer = () => { env.calls.push('stopRenewTimer'); k.renewTimer = -1; };
   k.stopKeepAlive = () => { env.calls.push('stopKeepAlive'); };
   k.syncWatchdog = () => { env.calls.push('syncWatchdog'); };
   k.queueKeepAlive = op => { env.calls.push('queue'); k.ops.push(op); };
   k.doStartKeepAlive = async () => { env.calls.push('doStartKeepAlive'); k.keepAliveOn = true; };
   k.doStopKeepAlive = async () => { env.calls.push('doStopKeepAlive'); k.keepAliveOn = false; };
+  // 第 34 轮：长时任务生命周期落盘 helper（编译片段里没有类方法，桩掉）
+  k.logKeepAlive = () => {};
   return Object.assign(k, overrides || {});
 }
 function freshEnv(vpn, local, remote) {
@@ -397,7 +403,7 @@ async function testKeeper() {
       assert.deepEqual(env.calls, ['setUiBackground:true', 'queue', 'syncWatchdog']);
       assert.equal(k.ops.length, 1);
       await flushKeeper(k);
-      assert.deepEqual(env.calls, ['setUiBackground:true', 'queue', 'syncWatchdog', 'update:dataTransfer']);
+      assert.deepEqual(env.calls, ['setUiBackground:true', 'queue', 'syncWatchdog', 'progress:7', 'update:dataTransfer']);
       assert.equal(k.keepAliveOn, true);
     });
   }
@@ -423,7 +429,7 @@ async function testKeeper() {
     env.updateFails = true;
     const k = keeper();
     await k.doRenewKeepAlive();
-    assert.deepEqual(env.calls, ['update:dataTransfer', 'doStopKeepAlive', 'doStartKeepAlive']);
+    assert.deepEqual(env.calls, ['progress:7', 'update:dataTransfer', 'doStopKeepAlive', 'doStartKeepAlive']);
     assert.equal(k.keepAliveOn, true);
   });
 }

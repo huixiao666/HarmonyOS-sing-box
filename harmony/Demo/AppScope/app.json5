@@ -2,8 +2,8 @@
   app: {
     bundleName: "com.singuedene.singbox",
     vendor: "singbox-harmony",
-    versionCode: 1000027,
-    versionName: "1.1.17",
+    versionCode: 1000030,
+    versionName: "1.1.20",
     icon: "$media:layered_image",
     label: "$string:app_name"
   }

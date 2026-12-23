@@ -2,6 +2,8 @@ import { TailscaleNotifications, remoteTailscaleNotifications } from '../common/
 import { AbilityConstant, UIAbility, Want, Configuration, ConfigurationConstant, wantAgent, WantAgent, appRecovery, errorManager } from '@kit.AbilityKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { isVpnDesired, setUiBackground, cleanupStaleTempFiles } from '../common/VpnState';
@@ -60,6 +62,10 @@ export default class EntryAbility extends UIAbility {
   private errorObserverId: number = -1;
   /** 当前长时任务的 continuousTaskId：优先用它做原地续期 */
   private continuousTaskId: number = -1;
+  /** 第 34 轮 F34-4：长时任务通知 ID（startBackgroundRunning 返回），API 26.0.0 及以下用同一 ID 发实况窗进度通知 */
+  private continuousNotificationId: number = -1;
+  /** 第 34 轮 F34-4：实况窗进度环数值 1..99，每次刷新递增，保证通知内容确实发生变化 */
+  private dataTransferProgressTick: number = 0;
   /** 看门狗是否已注册：避免每次前后台切换都重复 startWork */
   private watchdogRegistered: boolean = false;
   /**
@@ -519,11 +525,27 @@ export default class EntryAbility extends UIAbility {
         (info: backgroundTaskManager.ContinuousTaskCancelInfo): void => {
           const reason: string = info !== undefined && info !== null ? String(info.reason) : 'unknown';
           const eventId: number = info !== undefined && info !== null && info.id !== undefined ? info.id : -1;
-          const userCancel: boolean = info !== undefined && info !== null &&
-            (info.reason === backgroundTaskManager.ContinuousTaskCancelReason.USER_CANCEL ||
-              info.reason === backgroundTaskManager.ContinuousTaskCancelReason.USER_CANCEL_REMOVE_NOTIFICATION);
-          hilog.warn(DOMAIN, TAG, 'continuous task cancelled reason=%{public}s id=%{public}d user=%{public}s',
-            reason, eventId, String(userCancel));
+          const detailedId: number = info !== undefined && info !== null && info.detailedReason !== undefined ?
+            info.detailedReason : -1;
+          const detailed: string = String(detailedId);
+          // 第 34 轮 F34-4（真机系统日志实证）：dataTransfer 长时任务超过 10 分钟没有调用
+          // updateDataTransferProgress 时，系统以「CancelNotificationByBgTask / more than 10 min
+          // not update notification」撤销任务（detailedReason=12），但回调的 reason 仍是
+          // USER_CANCEL(1)。旧代码只看 reason 就当成用户手动撤销，置 userCancelledKeepAlive=true
+          // 并停掉续期定时器 → 界面进程几秒后被冻结 → 后台判活停摆，只能切换 App 才恢复。
+          // 这里用 API 26 的 detailedReason 精确区分：只有真正移除通知才算用户撤销。
+          const systemNotUpdate: boolean = detailedId ===
+            backgroundTaskManager.ContinuousTaskDetailedCancelReason.SYSTEM_CANCEL_DATA_TRANSFER_NOT_UPDATE;
+          const userCancel: boolean = !systemNotUpdate && info !== undefined && info !== null &&
+            (detailedId === backgroundTaskManager.ContinuousTaskDetailedCancelReason.USER_CANCEL_REMOVE_NOTIFICATION ||
+              (detailedId < 0 && (info.reason === backgroundTaskManager.ContinuousTaskCancelReason.USER_CANCEL ||
+                info.reason === backgroundTaskManager.ContinuousTaskCancelReason.USER_CANCEL_REMOVE_NOTIFICATION)));
+          hilog.warn(DOMAIN, TAG, 'continuous task cancelled reason=%{public}s detailed=%{public}s id=%{public}d user=%{public}s',
+            reason, detailed, eventId, String(userCancel));
+          // 第 34 轮：长时任务是否被系统取消（未更新进度/用户撤销等）以前只进 hilog，
+          // 短缓冲里很快被刷掉，事后无法判断 UI 进程为何失去保活。写进 watchdog.log 留痕。
+          this.logKeepAlive('continuous task cancelled reason=' + reason + ' detailed=' + detailed + ' id=' + eventId +
+            ' user=' + String(userCancel) + (systemNotUpdate ? ' systemNotUpdate=true' : ''));
           if (this.destroyed) {
             return;
           }
@@ -547,6 +569,7 @@ export default class EntryAbility extends UIAbility {
             }
             this.keepAliveOn = false;
             this.continuousTaskId = -1;
+            this.continuousNotificationId = -1;
           });
           if (!userCancel) {
             this.maybeRetryKeepAlive();
@@ -562,6 +585,15 @@ export default class EntryAbility extends UIAbility {
     this.keepAliveChain = this.keepAliveChain.then(op).catch((e: Object) => {
       hilog.warn(DOMAIN, TAG, 'keepalive op failed: %{public}s', JSON.stringify(e));
     });
+  }
+
+  /** 第 34 轮：长时任务生命周期同时落 watchdog.log（仅 hilog 排障时已被刷掉） */
+  private logKeepAlive(text: string): void {
+    try {
+      watchdogLog(this.context.filesDir, '[ui] ' + text);
+    } catch (e) {
+      // 日志失败不影响保活
+    }
   }
 
   private startKeepAlive(): void {
@@ -628,12 +660,17 @@ export default class EntryAbility extends UIAbility {
           } else {
             existingId = 0;
           }
+          if (first.notificationId !== undefined && first.notificationId !== null) {
+            this.continuousNotificationId = first.notificationId;
+          }
           hilog.info(DOMAIN, TAG, 'reconcile: found existing continuous task id=%{public}d count=%{public}d',
             existingId, tasks.length);
+          this.logKeepAlive('continuous task reconcile: existing id=' + existingId + ' count=' + tasks.length);
         }
       } catch (e) {
         // 查询失败不阻断正常申请流程（例如低版本权限受限）；按无任务处理，沿用旧行为。
         hilog.warn(DOMAIN, TAG, 'getAllContinuousTasks failed: %{public}s', JSON.stringify(e));
+        this.logKeepAlive('continuous task reconcile failed: ' + JSON.stringify(e));
       }
     }
     if (existingId >= 0) {
@@ -661,10 +698,16 @@ export default class EntryAbility extends UIAbility {
       if (notif !== undefined && notif !== null && notif.continuousTaskId !== undefined) {
         this.continuousTaskId = notif.continuousTaskId;
       }
+      if (notif !== undefined && notif !== null && notif.notificationId !== undefined) {
+        this.continuousNotificationId = notif.notificationId;
+      }
       hilog.info(DOMAIN, TAG, '%{public}s', 'continuous task started (dataTransfer)');
+      this.logKeepAlive('continuous task started (dataTransfer) id=' + this.continuousTaskId +
+        ' notificationId=' + this.continuousNotificationId);
     } catch (e) {
       // 失败不影响 VPN：隧道本体在 vpn 扩展进程里，由系统托管
       hilog.warn(DOMAIN, TAG, 'start continuous task failed: %{public}s', JSON.stringify(e));
+      this.logKeepAlive('continuous task start failed: ' + JSON.stringify(e));
     }
   }
 
@@ -683,6 +726,96 @@ export default class EntryAbility extends UIAbility {
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'getWantAgent failed: %{public}s', JSON.stringify(e));
       return null;
+    }
+  }
+
+  /**
+   * 第 34 轮 F34-4：刷新 dataTransfer 长时任务的通知进度，避免系统按「超过 10 分钟未更新通知」撤销。
+   * 两条路径：
+   *   1) API 26.0.1+ 设备提供 backgroundTaskManager.updateDataTransferProgress，优先调用；
+   *   2) 本机 HarmonyOS 7.0.0.111（API 26.0.0）运行时没有该函数（真机日志实测
+   *      "updateDataTransferProgress is not callable, updateDataTransferProgress is undefined"），
+   *      按官方 startBackgroundRunning() 示例用 notificationManager.publish + 实况窗 downloadTemplate
+   *      更新同一个 notificationId 的进度通知（typeCode=8 / SlotType.LIVE_VIEW，进度值 1..99 递增）。
+   * 失败只记日志，不影响后续 updateBackgroundRunning 续期。
+   */
+  private refreshDataTransferProgress(): void {
+    const taskId: number = this.continuousTaskId;
+    if (taskId <= 0) {
+      return;
+    }
+    if (typeof backgroundTaskManager.updateDataTransferProgress === 'function') {
+      try {
+        backgroundTaskManager.updateDataTransferProgress(this.context, {
+          continuousTaskId: taskId,
+          progressInfo: {
+            title: 'sing-box',
+            fileName: 'VPN 后台连接保活',
+            isMute: true
+          }
+        });
+        hilog.info(DOMAIN, TAG, '%{public}s', 'continuous task progress refreshed');
+        this.logKeepAlive('continuous task progress refreshed (id=' + taskId + ')');
+        return;
+      } catch (e) {
+        const err: BusinessError = e as BusinessError;
+        hilog.warn(DOMAIN, TAG, 'updateDataTransferProgress failed, fallback live view: code=%{public}d msg=%{public}s',
+          err.code, err.message);
+        this.logKeepAlive('continuous task progress refresh failed, fallback live view: code=' + err.code +
+          ' msg=' + err.message);
+      }
+    }
+    this.refreshLiveViewNotification();
+  }
+
+  /**
+   * 第 34 轮 F34-4：API 26.0.0 及以下的实况窗进度通知刷新。
+   * 必须使用 startBackgroundRunning()/getAllContinuousTasks() 拿到的同一个 notificationId，
+   * 模板名固定 downloadTemplate、systemLiveView.typeCode 固定 8、SlotType 固定 LIVE_VIEW。
+   */
+  private refreshLiveViewNotification(): void {
+    const notifId: number = this.continuousNotificationId;
+    if (notifId <= 0) {
+      hilog.warn(DOMAIN, TAG, '%{public}s', 'live view refresh skipped: no notification id');
+      this.logKeepAlive('continuous task live view refresh skipped: no notification id');
+      return;
+    }
+    this.dataTransferProgressTick = this.dataTransferProgressTick >= 99 ? 1 : this.dataTransferProgressTick + 1;
+    const progress: number = this.dataTransferProgressTick;
+    const downloadTemplate: notificationManager.NotificationTemplate = {
+      name: 'downloadTemplate',
+      data: {
+        title: 'sing-box 后台运行中',
+        fileName: 'VPN 连接保活',
+        progressValue: progress
+      }
+    };
+    const request: notificationManager.NotificationRequest = {
+      content: {
+        notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_SYSTEM_LIVE_VIEW,
+        systemLiveView: {
+          typeCode: 8,
+          title: 'sing-box 后台运行中',
+          text: 'VPN 连接保活中'
+        }
+      },
+      id: notifId,
+      notificationSlotType: notificationManager.SlotType.LIVE_VIEW,
+      template: downloadTemplate
+    };
+    try {
+      notificationManager.publish(request).then(() => {
+        hilog.info(DOMAIN, TAG, 'continuous task live view refreshed: id=%{public}d progress=%{public}d', notifId, progress);
+        this.logKeepAlive('continuous task live view refreshed (notificationId=' + notifId +
+          ', progress=' + progress + ')');
+      }).catch((err: BusinessError) => {
+        hilog.warn(DOMAIN, TAG, 'live view refresh failed: code=%{public}d msg=%{public}s', err.code, err.message);
+        this.logKeepAlive('continuous task live view refresh failed: code=' + err.code + ' msg=' + err.message);
+      });
+    } catch (e) {
+      const err: BusinessError = e as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'live view refresh throw: code=%{public}d msg=%{public}s', err.code, err.message);
+      this.logKeepAlive('continuous task live view refresh failed: code=' + err.code + ' msg=' + err.message);
     }
   }
 
@@ -719,12 +852,25 @@ export default class EntryAbility extends UIAbility {
     // 它明确允许更新由 startBackgroundRunning(context, bgModes, wantAgent) 创建的任务。
     // （ContinuousTaskRequest 那个重载只能更新同重载创建的任务，而且对 dataTransfer 类型直接失败，
     //   之前的实现混用了两个重载，结果每次 update 都进 catch 回退 stop→start，等于没改。）
+    // 第 34 轮 F34-4：dataTransfer 长时任务的系统通知必须至少每 10 分钟刷新一次进度，
+    // 否则系统日志 CancelNotificationByBgTask 判定「more than 10 min not update notification」
+    // 并撤销任务（App 侧收到 detailedReason=12，reason 仍报 USER_CANCEL）。updateBackgroundRunning
+    // 只续期任务模式，不刷新通知时间戳（真机实测 5 分钟调用一次仍在第 10 分钟被撤销），
+    // 所以这里显式刷新进度通知：API 26.0.1+ 走 updateDataTransferProgress，本机 API 26.0.0 走实况窗 publish。
+    this.refreshDataTransferProgress();
     try {
-      await backgroundTaskManager.updateBackgroundRunning(this.context, BG_MODES);
+      const renewed: backgroundTaskManager.ContinuousTaskNotification =
+        await backgroundTaskManager.updateBackgroundRunning(this.context, BG_MODES);
+      if (renewed !== undefined && renewed !== null && renewed.notificationId !== undefined &&
+        renewed.notificationId > 0) {
+        this.continuousNotificationId = renewed.notificationId;
+      }
       hilog.info(DOMAIN, TAG, '%{public}s', 'continuous task renewed in place');
+      this.logKeepAlive('continuous task renewed in place (id=' + this.continuousTaskId + ')');
       return;
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'update continuous task failed, fallback to restart: %{public}s', JSON.stringify(e));
+      this.logKeepAlive('continuous task renew failed, fallback to restart: ' + JSON.stringify(e));
     }
     // 退回「先停后起」：同一个串行队列，顺序必然是 stop → start
     await this.doStopKeepAlive();
@@ -746,11 +892,14 @@ export default class EntryAbility extends UIAbility {
       }
       this.keepAliveOn = false;
       this.continuousTaskId = -1;
+      this.continuousNotificationId = -1;
       hilog.info(DOMAIN, TAG, '%{public}s', 'continuous task stopped');
+      this.logKeepAlive('continuous task stopped id=' + taskId);
     } catch (e) {
       // 停止失败不能假装已停：系统里任务可能还在，若置 false 后续 start 会因「已有任务」失败且
       // 再也没人去 stop。保留标志，让前台/下一轮续期再次尝试，并由下次 start 前的对账兜底。
       hilog.warn(DOMAIN, TAG, 'stop continuous task failed: %{public}s', JSON.stringify(e));
+      this.logKeepAlive('continuous task stop failed: ' + JSON.stringify(e));
     }
   }
 

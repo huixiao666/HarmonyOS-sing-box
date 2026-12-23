@@ -1403,7 +1403,9 @@ export function parseNodeLinks(raw: string): Record<string, Object>[] {
     }
   }
   const out: Record<string, Object>[] = [];
-  const lines: string[] = text.split('\n');
+  // 兼容只用 CR 分行的旧式列表：line.trim() 不会去掉行中间的 '\r'，
+  // 两条链接粘在一行时后一条会被当成前一条的尾巴直接丢掉。
+  const lines: string[] = text.split('\r').join('\n').split('\n');
   let idx: number = 0;
   for (let i = 0; i < lines.length; i++) {
     const line: string = lines[i].trim();
@@ -1628,7 +1630,10 @@ function queryMap(query: string): Map<string, string> {
  * 或 base64 节点列表的首行。必须按 byteOffset + length 构造视图。
  */
 function decodeUtf8Bytes(text: string): string {
-  const b: buffer.Buffer = buffer.from(text, 'base64');
+  // 部分面板把订阅列表 / SIP002 userinfo 编成 base64url（'-' '_'，常省略 '=' 填充）：
+  // 规整回标准字母表再解码。标准 base64 不含 '-' '_'，对旧输入没有影响。
+  const normalized: string = text.split('-').join('+').split('_').join('/');
+  const b: buffer.Buffer = buffer.from(normalized, 'base64');
   const view: Uint8Array = new Uint8Array(b.buffer, b.byteOffset, b.length);
   return util.TextDecoder.create('utf-8').decodeToString(view);
 }
@@ -1885,6 +1890,27 @@ function parseTrojanLink(line: string, n: number): Record<string, Object> | null
 }
 
 /**
+ * shadowsocks 加密方法名合法性：只认 ASCII 字母/数字/-/_。
+ * 明文链接被误当 base64 解码时会得到乱码方法名（见 parseShadowsocksLink），
+ * 若不拦下，乱码方法名会被写进 outbound，sing-box 启动直接报「未知 method」并拒绝整份配置。
+ */
+function isPlausibleSsMethod(method: string): boolean {
+  if (method.length === 0 || method.length > 64) {
+    return false;
+  }
+  for (let i = 0; i < method.length; i++) {
+    const c: number = method.charCodeAt(i);
+    const lower: boolean = c >= 0x61 && c <= 0x7a;
+    const upper: boolean = c >= 0x41 && c <= 0x5a;
+    const digit: boolean = c >= 0x30 && c <= 0x39;
+    if (!lower && !upper && !digit && c !== 0x2d && c !== 0x5f) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * ss:// 的三种常见形态：
  *   SIP002：ss://base64(method:password)@host:port?plugin=...#name
  *   明文：  ss://method:password@host:port#name（百分号编码）
@@ -1906,9 +1932,25 @@ function parseShadowsocksLink(line: string, n: number): Record<string, Object> |
   const at: number = rest.lastIndexOf('@');
   if (at >= 0) {
     const rawInfo: string = rest.substring(0, at);
-    let userinfo: string = decodeBase64(rawInfo);
-    if (userinfo.indexOf(':') <= 0) {
+    let userinfo: string = '';
+    if (rawInfo.indexOf(':') >= 0) {
+      // 明文 method:password：base64 字母表不含 ':'，出现 ':' 就一定是明文形态。
+      // 旧实现无条件先做 base64 解码试试：约 4% 的密码会让「method:password」的 base64 乱码里
+      // 恰好出现 ':'，于是 method/password 被解成乱码 → 内核拒绝整份配置。
       userinfo = safeDecode(rawInfo);
+    } else {
+      // SIP002：userinfo 是 base64(method:password)，可能被百分号转义（= → %3D）或 URL-safe 字母表。
+      // 先还原百分号编码再解码（不能拿带 % 的原文去解：decoder 会跳过 % 继续吞后面的字符，
+      // 把 "…%3D" 解出多一个字节的密码）；解码结果必须像 method:password（方法名为 ASCII），
+      // 否则视为解码垃圾并退回百分号解码。
+      const plainCandidate: string = safeDecode(rawInfo);
+      const decodedSs: string = decodeBase64(plainCandidate);
+      const decColon: number = decodedSs.indexOf(':');
+      if (decColon > 0 && isPlausibleSsMethod(decodedSs.substring(0, decColon))) {
+        userinfo = decodedSs;
+      } else {
+        userinfo = plainCandidate;
+      }
     }
     const sep: number = userinfo.indexOf(':');
     if (sep <= 0) {
@@ -1921,14 +1963,16 @@ function parseShadowsocksLink(line: string, n: number): Record<string, Object> |
     const decoded: string = decodeBase64(rest);
     const sep: number = decoded.indexOf(':');
     const at2: number = decoded.lastIndexOf('@');
-    if (sep <= 0 || at2 <= sep) {
+    // 方法名必须是合法 ASCII：`ss://乱码` 解码后碰巧出现 ':' 与 '@' 时，
+    // 旧实现会产出一个 method 为乱码的 shadowsocks 出站，拖垮整份配置。
+    if (sep <= 0 || at2 <= sep || !isPlausibleSsMethod(decoded.substring(0, sep))) {
       return null;
     }
     method = decoded.substring(0, sep);
     password = decoded.substring(sep + 1, at2);
     hostPort = decoded.substring(at2 + 1);
   }
-  if (method.length === 0 || hostPort.length === 0) {
+  if (method.length === 0 || hostPort.length === 0 || !isPlausibleSsMethod(method)) {
     return null;
   }
   const hp: string[] = splitHostPort(hostPort, 8388);

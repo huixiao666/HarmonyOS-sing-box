@@ -954,8 +954,11 @@ struct Index {
       this.refreshConfigs();
       // 配置卡片要显示「本地 / 远程 + 更新时间」：确保订阅账本已加载
       this.subs = loadSubscriptions(this.ctxDir());
-      this.loadNodeServers();
+      // 先恢复持久化的 activeConfig，再读节点/仪表数据：
+      // 旧顺序先 loadNodeServers（此时 activeConfig 还是默认 config.json）再 loadUiSettings，
+      // 冷启动后服务页「节点延迟」会拿错配置文件，直到打开连接面板才重新加载。
       this.loadUiSettings();
+      this.loadNodeServers();
       this.loadDash();
       this.kernelLogLevel = getKernelLogLevel(this.ctxDir());
       this.loadLog();
@@ -1871,7 +1874,9 @@ struct Index {
           this.Icon($r('app.media.ic_download_a'), 19, 1)
           Text('保存').fontSize(16).fontColor(TEXT)
           Blank()
-          Text(this.logLines.length + ' 行').fontSize(13).fontColor(TEXT_DIM)
+          // 保存导出的是完整原文 allLogLines，不是当前筛选后的可见行；
+          // 旧实现显示 logLines.length（隐藏测速/搜索/级别筛选后的行数），与保存结果和 toast 行数对不上。
+          Text(this.allLogLines.length + ' 行').fontSize(13).fontColor(TEXT_DIM)
         }
         .width('100%')
         .height(56)
@@ -3829,7 +3834,12 @@ struct Index {
           fs.closeSync(rf);
         }
       }
-      toast(wrote ? ('已导出：' + parts[parts.length - 1]) : '导出失败');
+      if (!wrote) {
+        // 分块复制短读时循环 break 后 wrote=false：必须进入下面的统一失败清理，
+        // 旧实现只直接 toast「导出失败」，用户选定的位置会留下半截文件。
+        throw new Error('导出未完成');
+      }
+      toast('已导出：' + parts[parts.length - 1]);
     } catch (e) {
       // 回退分块写失败时不要留下半截文件：它看起来像导出的配置，实际无法解析。
       if (targetTouched && targetUri.length > 0) {
@@ -6768,7 +6778,8 @@ struct Index {
           Row({ space: 10 }) {
             Text('内核进程 PSS').fontSize(15).fontColor(TEXT)
             Blank()
-            Text(this.kernelPssMB > 0 ? this.kernelPssMB + ' MB' : '未运行').fontSize(14).fontColor(TEXT_DIM)
+            Text(!(this.running || this.vpnOn || this.starting) ? '未运行'
+              : (this.kernelPssMB > 0 ? this.kernelPssMB + ' MB' : '—')).fontSize(14).fontColor(TEXT_DIM)
           }
           .width('100%')
           .height(54)
@@ -6777,7 +6788,10 @@ struct Index {
           Row({ space: 10 }) {
             Text('内核进程 RSS').fontSize(15).fontColor(TEXT)
             Blank()
-            Text(this.appRssMB > 0 ? this.appRssMB + ' MB' : '未运行').fontSize(14).fontColor(TEXT_DIM)
+            // 旧实现这里读 appRssMB：VPN 模式下内核在扩展进程，会误把界面进程 RSS 当内核 RSS。
+            // 内核 RSS 在本地模式/ VPN 模式都由 memMB 提供（本地与界面同进程，VPN 来自 traffic.json rssKb）。
+            Text(!(this.running || this.vpnOn || this.starting) ? '未运行'
+              : (this.memMB > 0 ? this.memMB + ' MB' : '—')).fontSize(14).fontColor(TEXT_DIM)
           }
           .width('100%')
           .height(54)
@@ -6789,7 +6803,8 @@ struct Index {
         .borderRadius(22)
 
         Row({ space: 8 }) {
-          Text('本应用进程（RSS）').fontSize(13).fontColor(TEXT_DIM).layoutWeight(1)
+          // sbMemTop 扫描 /proc 返回系统进程 RSS 前 25 名（含本应用），不是「本应用的进程列表」
+          Text('系统进程 RSS 排行（前 25）').fontSize(13).fontColor(TEXT_DIM).layoutWeight(1)
           Text(this.memTopLoading ? '读取中…' : '刷新')
             .fontSize(13)
             .fontColor(ACCENT)
@@ -6840,6 +6855,7 @@ struct Index {
     }
     .width('100%')
     .layoutWeight(1)
+    .align(Alignment.Top)
     .scrollBar(BarState.Off)
   }
   @Builder
@@ -6935,6 +6951,7 @@ struct Index {
     }
     .width('100%')
     .layoutWeight(1)
+    .align(Alignment.Top)
     .scrollBar(BarState.Off)
   }
 
@@ -7346,24 +7363,26 @@ struct Index {
 
         Text('系统').fontSize(12).fontColor(TEXT_DIM).width('100%')
         Column({ space: 8 }) {
-          this.DetailRow('总内存', this.gbText(this.sysTotalMB))
-          this.DetailRow('已用', this.gbText(this.sysUsedMB) + ' · ' + this.memPercent() + '%')
-          this.DetailRow('可用', this.gbText(this.sysAvailMB))
-          this.DetailRow('空闲', this.gbText(this.sysFreeMB))
-          this.DetailRow('可回收', this.gbText(this.sysCachedMB))
+          // 这些行数值每秒变化，必须用 LiveDetailRow 在 UI 表达式里直接绑 @State；
+          // 旧实现把 gbText(this.sysTotalMB) 等结果按值传给 DetailRow，只有上方时间戳刷新，数值列冻结。
+          this.LiveDetailRow('总内存', 'memTotal')
+          this.LiveDetailRow('已用', 'memUsed')
+          this.LiveDetailRow('可用', 'memAvail')
+          this.LiveDetailRow('空闲', 'memFree')
+          this.LiveDetailRow('可回收', 'memCached')
           if (this.swapTotalMB > 0) {
-            this.DetailRow('Swap', this.swapText())
+            this.LiveDetailRow('Swap', 'memSwap')
           }
         }
         .width('100%')
 
         Text('进程').fontSize(12).fontColor(TEXT_DIM).width('100%')
         Column({ space: 8 }) {
-          this.DetailRow('内核', this.memLine(this.memMB, this.kernelPssMB))
-          this.DetailRow('应用', this.memLine(this.appRssMB, this.appPssMB))
-          this.DetailRow('合计', this.memLine(this.totalRssMB(), this.totalPssMB()))
-          this.DetailRow('Go 堆', this.heapMB > 0 ? this.heapMB + ' MB' : '—')
-          this.DetailRow('协程', this.goroutineText())
+          this.LiveDetailRow('内核', 'procKernel')
+          this.LiveDetailRow('应用', 'procApp')
+          this.LiveDetailRow('合计', 'procTotal')
+          this.LiveDetailRow('Go 堆', 'goHeap')
+          this.LiveDetailRow('协程', 'goroutines')
         }
         .width('100%')
 
@@ -7386,6 +7405,54 @@ struct Index {
     .justifyContent(FlexAlign.Center)
     .backgroundColor($r('app.color.scrim'))
     .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
+  }
+
+  /**
+   * 内存详情弹层的动态值行。@Builder 按值传参不会随 @State 刷新；
+   * 这里按 kind 分支在 UI 表达式内直接读取状态，保证「实时刷新」名副其实。
+   */
+  @Builder
+  LiveDetailRow(label: string, kind: string) {
+    Row({ space: 10 }) {
+      Text(label)
+        .fontSize(12)
+        .fontColor(TEXT_DIM)
+        .width(52)
+      if (kind === 'memTotal') {
+        Text(this.gbText(this.sysTotalMB)).fontSize(13).fontColor(TEXT).layoutWeight(1).copyOption(CopyOptions.LocalDevice)
+      } else if (kind === 'memUsed') {
+        Text(this.gbText(this.sysUsedMB) + ' · ' +
+          Math.round(this.sysUsedMB * 100 / Math.max(1, this.sysTotalMB)) + '%')
+          .fontSize(13).fontColor(TEXT).layoutWeight(1).copyOption(CopyOptions.LocalDevice)
+      } else if (kind === 'memAvail') {
+        Text(this.gbText(this.sysAvailMB)).fontSize(13).fontColor(TEXT).layoutWeight(1).copyOption(CopyOptions.LocalDevice)
+      } else if (kind === 'memFree') {
+        Text(this.gbText(this.sysFreeMB)).fontSize(13).fontColor(TEXT).layoutWeight(1).copyOption(CopyOptions.LocalDevice)
+      } else if (kind === 'memCached') {
+        Text(this.gbText(this.sysCachedMB)).fontSize(13).fontColor(TEXT).layoutWeight(1).copyOption(CopyOptions.LocalDevice)
+      } else if (kind === 'memSwap') {
+        Text(this.swapTotalMB > 0 ? this.gbText(this.swapTotalMB - this.swapFreeMB) + ' / ' + this.gbText(this.swapTotalMB) : '—')
+          .fontSize(13).fontColor(TEXT).layoutWeight(1).copyOption(CopyOptions.LocalDevice)
+      } else if (kind === 'procKernel') {
+        Text(this.memLine(this.memMB, this.kernelPssMB))
+          .fontSize(13).fontColor(TEXT).layoutWeight(1).copyOption(CopyOptions.LocalDevice)
+      } else if (kind === 'procApp') {
+        Text(this.memLine(this.appRssMB, this.appPssMB))
+          .fontSize(13).fontColor(TEXT).layoutWeight(1).copyOption(CopyOptions.LocalDevice)
+      } else if (kind === 'procTotal') {
+        Text(this.memLine(this.vpnOn ? this.memMB + this.appRssMB : this.memMB,
+          this.vpnOn ? this.kernelPssMB + this.appPssMB : this.kernelPssMB))
+          .fontSize(13).fontColor(TEXT).layoutWeight(1).copyOption(CopyOptions.LocalDevice)
+      } else if (kind === 'goHeap') {
+        Text(this.heapMB > 0 ? this.heapMB + ' MB' : '—')
+          .fontSize(13).fontColor(TEXT).layoutWeight(1).copyOption(CopyOptions.LocalDevice)
+      } else if (kind === 'goroutines') {
+        Text(this.goroutineText())
+          .fontSize(13).fontColor(TEXT).layoutWeight(1).copyOption(CopyOptions.LocalDevice)
+      }
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Top)
   }
 
   @Builder
@@ -10670,9 +10737,15 @@ struct Index {
     // 此时「.tmp + rename」覆盖会把内核后续输出写到旧 inode，日志表现为「回退/消失」。
     // 裁剪改为「启动前一次（startupTrim / trimKernelLogs）+ 停止后一次（stopKernel）」。
     if (!this.running && !this.vpnOn) {
+      // 停止后把进程内存一起清掉：旧实现只清 memMB/heapMB/goroutines，
+      // kernelPssMB/appRssMB/appPssMB 会一直留着上一次运行的值，
+      // 内存详情页在服务停止后仍显示「内核进程 PSS 135 MB / RSS 230 MB」。
       this.memMB = 0;
       this.heapMB = 0;
       this.goroutines = 0;
+      if (this.kernelPssMB !== 0) { this.kernelPssMB = 0; }
+      if (this.appPssMB !== 0) { this.appPssMB = 0; }
+      if (this.appRssMB !== 0) { this.appRssMB = 0; }
       return;
     }
     if (this.tickCount === 0) {
@@ -11318,6 +11391,17 @@ struct Index {
     if (line.includes('urltest[')) {
       return true;
     }
+    // 网络质量/urltest 的 DNS 探测行（如 "dns: exchanged AAAA www.gstatic.com. ..."）：
+    // 旧实现只认 outbound connection 整串，DNS 查询/缓存命中行全部漏过滤，
+    // 真机上「隐藏测速」高亮后列表仍被 www.gstatic.com 的 DNS 行刷屏。
+    if (line.includes('dns:') && (line.includes('www.gstatic.com') || line.includes('www.google.com'))) {
+      return true;
+    }
+    // 网络质量探测经本地 mixed 入站访问 generate_204 时，内核会打印
+    // "mixed[mixed-in]: → www.gstatic.com:443" 之类的入站连接行，同样属于测速噪声。
+    if (line.includes('mixed[mixed-in]:') && (line.includes('www.gstatic.com') || line.includes('www.google.com'))) {
+      return true;
+    }
     return false;
   }
 
@@ -11705,13 +11789,17 @@ struct Index {
       this.nextMemAt = Date.now() + 5000;
       this.memAsyncInFlight = true;
       hidebug.getAppNativeMemInfoAsync().then((info) => {
-        if (this.disposed) {
+        // 服务可能在 hidebug 异步返回前就停止：此时不能再把内存值写回状态，
+        // 否则停止后 1 秒内又会被填上旧数据（刚清掉的内核内存看起来还「活着」）。
+        if (this.disposed || (!this.running && !this.vpnOn)) {
           this.memAsyncInFlight = false;
           return;
         }
         this.appPssMB = Math.round(Number(info.pss) / 1024);
         this.appRssMB = Math.round(Number(info.rss) / 1024);
-        if (!this.vpnOn) {
+        if (!this.vpnOn && this.running) {
+          // 仅本机代理模式内核与界面同进程，才把界面内存当作内核进程内存；
+          // VPN 模式内核在扩展进程，内核 RSS/PSS 来自 traffic.json，不能覆盖。
           this.memMB = this.appRssMB;
           this.kernelPssMB = this.appPssMB;
         }
@@ -11742,13 +11830,6 @@ struct Index {
       return '';
     }
     return '系统 ' + this.memPercent() + '% · ' + this.gbText(this.sysUsedMB) + ' / ' + this.gbText(this.sysTotalMB);
-  }
-
-  private swapText(): string {
-    if (this.swapTotalMB <= 0) {
-      return '—';
-    }
-    return this.gbText(this.swapTotalMB - this.swapFreeMB) + ' / ' + this.gbText(this.swapTotalMB);
   }
 
   private badgeText(n: number): string {
@@ -11885,6 +11966,9 @@ struct Index {
       this.inboundCount = 0;
       this.outboundCount = 0;
       this.memMB = 0;
+      this.kernelPssMB = 0;
+      this.appPssMB = 0;
+      this.appRssMB = 0;
       this.heapMB = 0;
       this.goroutines = 0;
       // 内核已停：这是「停止后裁剪一次」的时机（运行中不裁，见 trimRuntimeLog 注释）

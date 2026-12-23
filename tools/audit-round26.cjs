@@ -40,13 +40,13 @@ function methodBody(src, signature) {
 }
 
 // ---------------- 版本号 ----------------
-check('V26-1 版本号提升到 1.1.10 / 1000020（三处同步）', () => ({
-  appCode: /versionCode:\s*1000020\b/.test(appJson),
-  appName: /versionName:\s*"1\.1\.10"/.test(appJson),
-  profileCode: /versionCode:\s*1000020\b/.test(profile),
-  profileName: /versionName:\s*'1\.1\.10'/.test(profile),
-  signedCode: /versionCode:\s*1000020\b/.test(signedBak),
-  signedName: /versionName:\s*'1\.1\.10'/.test(signedBak)
+check('V26-1 版本号保持同步（当前 1.1.11 / 1000021，三处一致）', () => ({
+  appCode: /versionCode:\s*1000021\b/.test(appJson),
+  appName: /versionName:\s*"1\.1\.11"/.test(appJson),
+  profileCode: /versionCode:\s*1000021\b/.test(profile),
+  profileName: /versionName:\s*'1\.1\.11'/.test(profile),
+  signedCode: /versionCode:\s*1000021\b/.test(signedBak),
+  signedName: /versionName:\s*'1\.1\.11'/.test(signedBak)
 }), { appCode: true, appName: true, profileCode: true, profileName: true, signedCode: true, signedName: true });
 
 // ---------------- F26-1 内核切换目录作用域同步 ----------------

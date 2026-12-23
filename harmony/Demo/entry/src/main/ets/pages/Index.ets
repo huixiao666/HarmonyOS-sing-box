@@ -429,7 +429,6 @@ struct Index {
   @State ovpnPass: string = '';
   @State ovpnBusy: boolean = false;
   @State ovpnError: string = '';
-  @State showService: boolean = false;
   @State vpnOn: boolean = false;
   @State serviceMsg: string = '未启用';
   @State statsRaw: string = '';
@@ -740,10 +739,6 @@ struct Index {
       this.showConfigPanel = false;
       return true;
     }
-    if (this.showService) {
-      this.showService = false;
-      return true;
-    }
     if (this.showRemoteDialog) {
       this.showRemoteDialog = false;
       return true;
@@ -879,9 +874,6 @@ struct Index {
       }
       if (this.showRemoteDialog) {
         this.RemoteDialog()
-      }
-      if (this.showService) {
-        this.Service()
       }
       if (this.showConfigPanel) {
         this.ConfigMenu()
@@ -2317,9 +2309,7 @@ struct Index {
     .height(56)
     .padding({ left: 16, right: 16 })
     .onClick(() => {
-      if (action === 1) {
-        this.showService = true;
-      } else if (action === 2) {
+      if (action === 2) {
         this.openSubPage('app');
       } else if (action === 3) {
         this.openSubPage('core');
@@ -2486,9 +2476,6 @@ struct Index {
 
   /** 开关状态统一从这里读，保证 @Builder 内部直接依赖 @State，切换后会重绘 */
   private switchValue(key: number): boolean {
-    if (key === 6) {
-      return this.vpnOn;
-    }
     if (key === 1) {
       return this.showUpload;
     }
@@ -2505,14 +2492,6 @@ struct Index {
   }
 
   private flipSwitch(key: number, value: boolean): void {
-    if (key === 6) {
-      if (value) {
-        this.startVpn();
-      } else {
-        this.stopVpn();
-      }
-      return;
-    }
     if (key === 1) {
       this.showUpload = value;
     } else if (key === 2) {
@@ -2869,7 +2848,7 @@ struct Index {
         this.SubscriptionsPage()
       } else if (this.subPage === 'memtop') {
         this.MemTopPage()
-      } else {
+      } else if (this.subPage === 'power') {
         this.PowerReportPage()
       }
     }
@@ -3087,7 +3066,7 @@ struct Index {
       this.showFactory = true;
     } else if (action === 'update') {
       toast('当前 ' + (this.appVersion.length > 0 ? this.appVersion : '1.0.0') +
-        ' · ' + this.updateChannel + ' 通道，请通过应用市场更新');
+        ' · ' + this.updateChannel + ' 通道；当前版本未接入在线更新，请安装新版本安装包');
     } else if (action === 'ghostty') {
       this.openSubPage('terminal');
     } else if (action === 'source') {
@@ -3180,7 +3159,10 @@ struct Index {
     if (key === 'rename') {
       return this.renameIfaces;
     }
-    return this.powerReport;
+    if (key === 'power') {
+      return this.powerReport;
+    }
+    return false;
   }
 
   private setToggle(key: string, v: boolean): void {
@@ -3204,8 +3186,10 @@ struct Index {
       this.hideVpn = v;
     } else if (key === 'rename') {
       this.renameIfaces = v;
-    } else {
+    } else if (key === 'power') {
       this.powerReport = v;
+    } else {
+      return;
     }
     this.saveUiSettings();
   }
@@ -4473,7 +4457,7 @@ struct Index {
       Scroll() {
         Column({ space: 12 }) {
         Text('GitHub Token').fontSize(17).fontColor(TEXT)
-        Text('用于提高 GitHub API 速率限制，留空表示不设置')
+        Text('仅保存偏好：当前版本未接入 GitHub 更新检查，Token 不会发送到网络')
           .fontSize(11)
           .fontColor(TEXT_DIM)
         TextInput({ text: this.tokenDraft, placeholder: 'ghp_…' })
@@ -4554,9 +4538,9 @@ struct Index {
         Column({ space: 0 }) {
           this.SubActionRow('系统通知权限', 'notificationPermission')
           this.Hairline()
-          this.SubToggle('启用通知', '', 'notify')
+          this.SubToggle('启用 Tailscale 通知', '用于登录、Taildrop 与 SSH 通知；关闭后会撤回已发布的 Tailscale 通知', 'notify')
           this.Hairline()
-          this.SubToggle('在通知中显示实时网速', '', 'speed')
+          this.SubToggleOff('在通知中显示实时网速', 'HarmonyOS 通知栏不支持自定义实时网速，当前版本未接入')
         }
         .width('100%')
         .backgroundColor(CARD)
@@ -4578,7 +4562,7 @@ struct Index {
           this.Hairline()
           this.LiveValueRow('GitHub Token', 'ghToken', 'token')
           this.Hairline()
-          this.SubToggle('自动检查更新', '', 'autocheck')
+          this.SubToggle('自动检查更新', '仅保存偏好：当前版本未接入在线更新检查', 'autocheck')
           this.Hairline()
           this.SubToggleOff('静默安装', 'HarmonyOS 不支持静默安装')
           this.Hairline()
@@ -4587,6 +4571,10 @@ struct Index {
         .width('100%')
         .backgroundColor(CARD)
         .borderRadius(16)
+        Text('更新来源 / 通道 / Token / 自动检查更新仅保存偏好；当前版本未接入在线更新，检查更新不会联网。')
+          .fontSize(12)
+          .fontColor(TEXT_DIM)
+          .width('100%')
 
         Text('操作').fontSize(13).fontColor(TEXT_DIM).width('100%')
         Column({ space: 0 }) {
@@ -4622,7 +4610,7 @@ struct Index {
 
         Text('Beta 版设置').fontSize(13).fontColor(TEXT_DIM).width('100%')
         Column({ space: 0 }) {
-          this.SubToggle('禁用弃用警告', '', 'warn')
+          this.SubToggle('禁用弃用警告', '仅保存偏好：当前内核未提供关闭弃用警告的开关', 'warn')
         }
         .width('100%')
         .backgroundColor(CARD)
@@ -5152,7 +5140,7 @@ struct Index {
           .padding(14)
           .backgroundColor(CARD)
           .borderRadius(14)
-        Text('当遇到崩溃时，您将会收到报告。')
+        Text('展示系统 FaultLogger 最近 20 条 JS / C++ 崩溃记录，进入页面时刷新。')
           .fontSize(12)
           .fontColor(TEXT_DIM)
           .width('100%')
@@ -5169,14 +5157,14 @@ struct Index {
     Scroll() {
       Column({ space: 12 }) {
         Text('报告').fontSize(13).fontColor(TEXT_DIM).width('100%')
-        Text('空')
+        Text('暂未接入')
           .fontSize(13)
           .fontColor(TEXT)
           .width('100%')
           .padding(14)
           .backgroundColor(CARD)
           .borderRadius(14)
-        Text('启用内存限制后，当服务内存超出限制时，您将会收到报告。\n您也可以手动触发收集报告。')
+        Text('当前 HarmonyOS 版尚未接入内存不足报告采集；下方开关仅保存偏好，不会限制内核内存，也不会生成报告。')
           .fontSize(12)
           .fontColor(TEXT_DIM)
           .width('100%')
@@ -5184,7 +5172,7 @@ struct Index {
         Text('设置').fontSize(13).fontColor(TEXT_DIM).width('100%')
         Column() {
           this.SubToggle('启用内存限制',
-            '为服务提供软内存限制。服务将采取多种措施，尽量将内存保持在此限制内。', 'mem')
+            '仅保存偏好：当前版本未向内核下发内存限制参数。', 'mem')
         }
         .width('100%')
         .backgroundColor(CARD)
@@ -5203,20 +5191,24 @@ struct Index {
       Column({ space: 12 }) {
         Text('设置').fontSize(13).fontColor(TEXT_DIM).width('100%')
         Column() {
-          this.SubToggle('启用电源报告', '每次运行服务都会保存一份报告', 'power')
+          this.SubToggle('启用电源报告', '仅保存偏好：当前版本不会在服务运行时生成电源报告', 'power')
         }
         .width('100%')
         .backgroundColor(CARD)
         .borderRadius(14)
 
         Text('报告').fontSize(13).fontColor(TEXT_DIM).width('100%')
-        Text('空')
+        Text('暂未接入')
           .fontSize(13)
           .fontColor(TEXT)
           .width('100%')
           .padding(14)
           .backgroundColor(CARD)
           .borderRadius(14)
+        Text('当前 HarmonyOS 版尚未接入电源报告采集；此页仅保留开关偏好。')
+          .fontSize(12)
+          .fontColor(TEXT_DIM)
+          .width('100%')
       }
       .padding({ left: 20, right: 20, bottom: 20 })
     }
@@ -7517,50 +7509,6 @@ struct Index {
     const p = (n: number): string => (n < 10 ? '0' + n : '' + n);
     const dur: number = Math.max(0, Math.round((Date.now() - t) / 1000));
     return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds()) + ' · 已持续 ' + dur + ' 秒';
-  }
-
-  @Builder
-  Service() {
-    Column() {
-      Column({ space: 14 }) {
-        Row() {
-          Text('服务').fontSize(17).fontColor(TEXT)
-          Blank()
-          Text('关闭').fontSize(14).fontColor(TEXT_DIM).onClick(() => {
-            this.showService = false;
-          })
-        }
-        .width('100%')
-
-        Row() {
-          Column({ space: 4 }) {
-            Text('系统代理（VPN）').fontSize(15).fontColor(TEXT)
-            Text(this.serviceMsg).fontSize(11).fontColor(TEXT_DIM)
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-          this.SwitchDot(6)
-        }
-        .width('100%')
-        .padding(12)
-        .backgroundColor(CARD_INNER)
-        .borderRadius(12)
-
-        Text('说明：启动服务时会自动开启系统代理，也可在这里手动开关；开启后所有应用的流量交给本机内核处理（需要系统授权）。')
-          .fontSize(11)
-          .fontColor(TEXT_DIM)
-          .width('100%')
-      }
-      .width('92%')
-      .padding(16)
-      .backgroundColor(CARD)
-      .borderRadius(20)
-    }
-    .width('100%')
-    .height('100%')
-    .justifyContent(FlexAlign.Center)
-    .backgroundColor($r('app.color.scrim'))
-    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
   }
 
   // ---------------- 逻辑 ----------------

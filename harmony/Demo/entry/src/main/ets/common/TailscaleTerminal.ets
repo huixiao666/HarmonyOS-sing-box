@@ -43,12 +43,28 @@ export function copyTerminalPreferences(input: TerminalPreferences): TerminalPre
   result.fontSize = input.fontSize ?? result.fontSize;
   result.fontPath = input.fontPath ?? result.fontPath;
   result.followTheme = input.followTheme ?? result.followTheme;
-  result.fonts = input.fonts ?? result.fonts;
+  // 数组也复制一层：浅拷贝会把 fonts/remembered 共享给调用方，后续 push/filter 会反向改写原对象。
+  result.fonts = [];
+  const fonts: string[] = input.fonts !== undefined ? input.fonts : [];
+  for (let i = 0; i < fonts.length; i++) {
+    result.fonts.push(fonts[i]);
+  }
   result.lightCustom = input.lightCustom ?? result.lightCustom;
   result.darkCustom = input.darkCustom ?? result.darkCustom;
   result.lightConfig = input.lightConfig ?? result.lightConfig;
   result.darkConfig = input.darkConfig ?? result.darkConfig;
-  result.remembered = input.remembered ?? result.remembered;
+  result.remembered = [];
+  const remembered: SSHRememberedOptions[] = input.remembered !== undefined ? input.remembered : [];
+  for (let i = 0; i < remembered.length; i++) {
+    const source: SSHRememberedOptions = remembered[i];
+    const item: SSHRememberedOptions = {
+      id: source.id,
+      username: source.username,
+      terminalType: source.terminalType,
+      quick: source.quick
+    };
+    result.remembered.push(item);
+  }
   return result;
 }
 /**

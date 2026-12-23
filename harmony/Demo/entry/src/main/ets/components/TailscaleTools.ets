@@ -130,6 +130,7 @@ export struct TailscaleTools {
     this.client = new TailscaleClient(this.targetDirectory());
     this.endpoints = [];
     this.jobs = [];
+    this.activeSessionID = '';
     this.error = '';
     this.transferError = '';
     this.inboxError = '';
@@ -176,6 +177,7 @@ export struct TailscaleTools {
       this.client.generation = snapshot.Generation;
       this.jobs = snapshot.Jobs ?? [];
       this.endpoints = snapshot.Endpoints ?? [];
+      this.ensureActiveSession();
       this.error = snapshot.Ready ? '' : '正在读取端点状态…';
       if (this.selectedTag && !this.endpoint()) { this.showDetails = false; }
       if (this.peerID && !this.peer()) { this.stopPing(); this.peerID = ''; }
@@ -205,7 +207,7 @@ export struct TailscaleTools {
       if (page === 'cancel') {
         const request: TailscaleRequest = this.request(); request.JobID = pending['tailscaleJobID'];
         await this.client.call('job-cancel', request); this.pageMode = 'inbox';
-      } else if (page === 'terminals') { this.pageMode = page; this.activeSessionID = pending['tailscaleJobID']; }
+      } else if (page === 'terminals') { this.pageMode = page; this.activeSessionID = pending['tailscaleJobID']; this.ensureActiveSession(); }
       else { if (page === 'inbox') { this.openInbox(); } else { this.pageMode = ''; } }
     } catch (e) { this.requestedOpen = ''; toast((e as Error).message); }
   }
@@ -274,7 +276,7 @@ export struct TailscaleTools {
     this.qrDialog.open();
   }
   private back(): void {
-    if (this.pageMode === 'settings') { this.pageMode = 'terminals'; }
+    if (this.pageMode === 'settings') { this.pageMode = 'terminals'; this.ensureActiveSession(); }
     else if (this.pageMode) {
       if (this.pageMode === 'share') { this.pendingURIs = []; }
       this.pageMode = '';
@@ -308,22 +310,30 @@ export struct TailscaleTools {
   }
   private request(): TailscaleRequest { const request: TailscaleRequest = new TailscaleRequest(); request.Tag = this.selectedTag; return request; }
   private ping(): TailscaleJob | undefined { return this.jobs.find((job: TailscaleJob) => job.ID === this.pingJobID); }
+  private ensureActiveSession(): void {
+    const sessions: TailscaleJob[] = this.sessions();
+    if (sessions.some((job: TailscaleJob) => job.ID === this.activeSessionID)) { return; }
+    this.activeSessionID = sessions.length > 0 ? sessions[0].ID : '';
+  }
   private async startPing(): Promise<void> {
     // 在途保护：旧实现无标记，连点两次会创建两个持续 ping 任务，后返回的覆盖 pingJobID，另一个失去引用永远取消不掉。
     if (this.pingStarting || this.disposed || !this.peerID) { return; }
     const peerID: string = this.peerID;
     const tag: string = this.selectedTag;
     const revision: number = this.revision;
+    // 冻结发起时的客户端：await 期间若服务/内核目录切换，this.client 已指向新目录，
+    // 拿它去取消刚在旧目录创建的 ping 会打到错误的 socket，旧任务无法回收。
+    const client: TailscaleClient = this.client;
     this.pingStarting = true;
     try {
       const request: TailscaleRequest = new TailscaleRequest(); request.Tag = tag; request.StableID = peerID;
-      const result = await this.client.call('ping-start', request);
+      const result = await client.call('ping-start', request);
       const jobID: string = result.Job !== undefined && result.Job !== null ? result.Job.ID : '';
       // 在途期间用户已返回/销毁/切换对端或端点：这个刚创建的 ping 任务不再属于界面，立刻收掉，别让它在服务端永久运行。
       if (jobID.length > 0 && (this.disposed || this.peerID !== peerID || this.selectedTag !== tag || revision !== this.revision)) {
         const cancel: TailscaleRequest = new TailscaleRequest(); cancel.Tag = tag; cancel.JobID = jobID;
-        this.client.call('job-cancel', cancel).then(() => {
-          this.client.call('job-dismiss', cancel).catch(() => {});
+        client.call('job-cancel', cancel).then(() => {
+          client.call('job-dismiss', cancel).catch(() => {});
         }).catch(() => {});
         return;
       }
@@ -464,14 +474,16 @@ export struct TailscaleTools {
           // 取消可能恰好发生在 file-create 在途窗口：此时 cancelGroup 还查不到 jobID，这里回调时补判。
           if (this.cancelledGroups.includes(group)) {
             const cancel: TailscaleRequest = new TailscaleRequest(); cancel.Tag = tag; cancel.JobID = jobID;
-            this.client.call('job-cancel', cancel).then(() => { this.client.call('job-dismiss', cancel).catch(() => {}); }).catch(() => {});
+            client.call('job-cancel', cancel).then(() => { client.call('job-dismiss', cancel).catch(() => {}); }).catch(() => {});
           }
         });
         if (this.cancelledGroups.includes(group) || this.revision !== revision) { break; }
       }
-      this.pendingURIs = [];
-      await this.refresh();
-    } catch (e) { this.transferError = (e as Error).message; }
+      if (this.isCurrent(context)) {
+        this.pendingURIs = [];
+        await this.refresh();
+      }
+    } catch (e) { if (this.isCurrent(context)) { this.transferError = (e as Error).message; } }
     finally { this.activeSendJobs.delete(group); }
   }
   private async fileAction(file: TaildropFile, action: string, context: EndpointContext): Promise<void> {
@@ -526,6 +538,7 @@ export struct TailscaleTools {
     const peerID: string = this.peerID;
     const tag: string = this.selectedTag;
     const revision: number = this.revision;
+    const client: TailscaleClient = this.client;
     const user: string = this.username.trim() || 'root';
     const termType: string = this.terminalType.trim() || 'xterm-256color';
     const remember: boolean = this.rememberOptions;
@@ -534,7 +547,7 @@ export struct TailscaleTools {
     try {
       const request: TailscaleRequest = new TailscaleRequest();
       request.Tag = tag; request.StableID = peerID; request.Username = user; request.TerminalType = termType;
-      const result = await this.client.call('ssh-start', request);
+      const result = await client.call('ssh-start', request);
       job = result.Job !== undefined && result.Job !== null ? result.Job : undefined;
     } catch (e) {
       this.sshStarting = false;
@@ -543,16 +556,21 @@ export struct TailscaleTools {
     }
     this.sshStarting = false;
     if (job === undefined) { return; }
+    const createdJob: TailscaleJob = job;
     if (this.disposed || revision !== this.revision) {
       // 已销毁或界面上下文已换代：刚创建的服务端会话无人接管，立即取消并移除，避免孤儿 shell。
-      const cancel: TailscaleRequest = new TailscaleRequest(); cancel.Tag = tag; cancel.JobID = job.ID;
-      this.client.call('job-cancel', cancel).then(() => { this.client.call('job-dismiss', cancel).catch(() => {}); }).catch(() => {});
+      // 必须用发起时的 client（旧目录/旧 generation），不能跟随后续 serviceChanged 改去新服务。
+      const cancel: TailscaleRequest = new TailscaleRequest(); cancel.Tag = tag; cancel.JobID = createdJob.ID;
+      client.call('job-cancel', cancel).then(() => { client.call('job-dismiss', cancel).catch(() => {}); }).catch(() => {});
       return;
     }
     // 先进入终端视图，再保存偏好：保存失败只提示，不影响已建立的会话。
-    this.activeSessionID = job.ID;
+    this.activeSessionID = createdJob.ID;
     this.pageMode = 'terminals';
-    this.jobs = this.jobs.concat([job]);
+    // 轮询可能已先一步把新会话放进 this.jobs：按 ID 去重，避免重复 key 造成重复终端视图。
+    if (!this.jobs.some((item: TailscaleJob) => item.ID === createdJob.ID)) {
+      this.jobs = this.jobs.concat([createdJob]);
+    }
     try {
       const preferences: TerminalPreferences = loadTerminalPreferences(this.directory);
       const id: string = 'local|' + tag + '|' + peerID;
@@ -891,7 +909,7 @@ export struct TailscaleTools {
       if (this.shareURIs.length > 0 && this.shareEndpoints().length === 0 && !this.error) { Text('当前没有可发送文件的 Tailscale 端点').fontColor($r('app.color.text_dim')) }
       if (this.sessions().length > 0) {
         Column() { this.actionRow('SSH 会话 · ' + this.sessions().length.toString(), $r('app.media.ic_ts_terminal'), () => {
-          this.activeSessionID = this.activeSessionID || this.sessions()[0].ID; this.pageMode = 'terminals'; this.showDetails = true;
+          this.pageMode = 'terminals'; this.ensureActiveSession(); this.showDetails = true;
         }) }.width('100%').backgroundColor($r('app.color.card')).borderRadius(20)
       }
     }.width('100%')

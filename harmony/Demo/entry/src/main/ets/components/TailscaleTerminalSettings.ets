@@ -23,7 +23,12 @@ export struct TailscaleTerminalSettings {
       terminalRenderOptions(this.preferences, true);
       saveTerminalPreferences(this.directory, this.preferences);
       this.preferences = copyTerminalPreferences(this.preferences);
-    } catch (e) { toast((e as Error).message); }
+    } catch (e) {
+      // 先改内存再校验/写盘的调用点（主题点选、字号增减、字体导入）在失败时若不回滚，
+      // 界面会显示未落盘的新值，甚至下次保存把别的字段一并带错；统一回到磁盘上的已保存状态。
+      this.preferences = loadTerminalPreferences(this.directory);
+      toast((e as Error).message);
+    }
   }
   private async importFont(): Promise<void> {
     try {

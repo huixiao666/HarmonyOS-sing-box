@@ -42,12 +42,14 @@ export struct TailscaleTerminalView {
   private writes: Promise<void> = Promise.resolve();
   aboutToAppear(): void {
     this.alive = true; this.client = new TailscaleClient(this.directory);
-    this.bridge.onReady = () => { this.ready = true; this.configure(); this.poll(); };
+    this.bridge.onReady = () => { this.ready = true; this.configure(); this.resumePolling(); };
     this.bridge.onInput = (data: string) => { this.send(data); };
     this.bridge.onResize = (columns: number, rows: number) => { this.resize(columns, rows); };
     this.bridge.onTitle = (title: string) => { this.terminalTitle = title; };
     this.bridge.onURL = (url: string) => { this.openURL(url); };
-    this.timer = setInterval(() => { this.poll(); }, 300);
+    // 定时器只在 active && ready 后由 resumePolling 启动：页面就绪前用户切走再切回时，
+    // activeChanged 曾因 ready=false 拒绝启动，而旧 onReady 只 poll 一次不拉定时器，输出从此停更。
+    this.resumePolling();
   }
   aboutToDisappear(): void { this.alive = false; this.epoch++; clearInterval(this.timer); this.timer = -1; }
   private activeChanged(): void {

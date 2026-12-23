@@ -160,7 +160,7 @@ check('static(正常回归：删 providers、去重节点、保留 DIRECT)', () 
   };
 }, {
   hasProviders: false, final: '📦 sing-box',
-  autoMembers: ['HK', 'HK #2', 'DIRECT #2'], mainMembers: ['DIRECT'],
+  autoMembers: ['HK', 'HK #2', 'DIRECT #2'], mainMembers: ['🚀 自动-测速', 'DIRECT'],
   types: ['selector', 'selector', 'direct', 'vless', 'vless', 'vless'], oldNodeDropped: true
 });
 
@@ -217,5 +217,95 @@ check('dynamic(含样例节点与自动测速组)', () => {
   ],
   ruleOutbounds: ['PROXY'], final: '📦 sing-box'
 });
+
+// ---------- r20：官方内核静态展开接线 / 动态兜底重名 回归 ----------
+const DEFAULT_TEMPLATE = fs.readFileSync(path.join(R, '../resources/rawfile/config.json'), 'utf8');
+
+check('static(默认模板：悬空自动组接进主选择器，引用完整)', () => {
+  const nodes = [
+    { type: 'vless', tag: 'HK', server: 'a.example.com', server_port: 443 },
+    { type: 'vless', tag: 'SG', server: 'b.example.com', server_port: 443 }
+  ];
+  const out = JSON.parse(mod.buildStaticSubscriptionConfig(DEFAULT_TEMPLATE, nodes));
+  const main = out.outbounds.find(o => o.tag === '📦 sing-box');
+  const auto = out.outbounds.find(o => o.tag === '🟢 自动-测速');
+  const tags = new Set(out.outbounds.map(o => o.tag));
+  const missing = [];
+  for (const o of out.outbounds) {
+    if (o.type === 'selector' || o.type === 'urltest') {
+      for (const m of (o.outbounds || [])) if (!tags.has(m)) missing.push(o.tag + ' -> ' + m);
+      if (o.default && !(o.outbounds || []).includes(o.default)) missing.push(o.tag + ' default -> ' + o.default);
+    }
+  }
+  for (const r of out.route.rules) if (r.outbound && !tags.has(r.outbound)) missing.push('rule -> ' + r.outbound);
+  if (out.route.final && !tags.has(out.route.final)) missing.push('final -> ' + out.route.final);
+  return {
+    mainOutbounds: main.outbounds, mainDefault: main.default, autoMembers: auto.outbounds,
+    autoType: auto.type, missing, invalidDefault: mod.firstInvalidGroupDefault(JSON.stringify(out))
+  };
+}, {
+  mainOutbounds: ['🟢 自动-测速', 'DIRECT'], mainDefault: '🟢 自动-测速', autoMembers: ['HK', 'SG'],
+  autoType: 'urltest', missing: [], invalidDefault: ''
+});
+
+check('static(模板自带自动组但无组引用：主选择器补接线并修 default)', () => {
+  const tpl = JSON.stringify({
+    outbounds: [
+      { type: 'selector', tag: '📦 sing-box', outbounds: ['DIRECT'], default: 'DIRECT' },
+      { type: 'urltest', tag: '🚀 自动-测速', outbounds: ['old-node'] },
+      { type: 'direct', tag: 'DIRECT' },
+      { type: 'vless', tag: 'old-node' }
+    ],
+    route: { final: '📦 sing-box' }
+  });
+  const out = JSON.parse(mod.buildStaticSubscriptionConfig(tpl, [
+    { type: 'vless', tag: 'HK', server: 'a.example.com', server_port: 443 }
+  ]));
+  const main = out.outbounds.find(o => o.tag === '📦 sing-box');
+  return { mainOutbounds: main.outbounds, mainDefault: main.default };
+}, { mainOutbounds: ['🚀 自动-测速', 'DIRECT'], mainDefault: '🚀 自动-测速' });
+
+check('static(路由/DNS 引用被丢弃的旧节点：重映射到自动组)', () => {
+  const tpl = JSON.stringify({
+    outbounds: [
+      { type: 'selector', tag: '📦 sing-box', outbounds: ['DIRECT', 'old-node'], default: 'old-node' },
+      { type: 'urltest', tag: '🚀 自动-测速', outbounds: ['old-node'] },
+      { type: 'direct', tag: 'DIRECT' },
+      { type: 'vless', tag: 'old-node' }
+    ],
+    route: { final: 'old-node', rules: [{ outbound: 'old-node' }, { outbound: 'DIRECT' }] },
+    dns: { servers: [{ tag: 'dns-a', detour: 'old-node' }] }
+  });
+  const out = JSON.parse(mod.buildStaticSubscriptionConfig(tpl, [
+    { type: 'vless', tag: 'HK', server: 'a.example.com', server_port: 443 }
+  ]));
+  const main = out.outbounds.find(o => o.tag === '📦 sing-box');
+  return { final: out.route.final, rules: out.route.rules.map(r => r.outbound), detour: out.dns.servers[0].detour,
+    mainDefault: main.default, invalidDefault: mod.firstInvalidGroupDefault(JSON.stringify(out)) };
+}, { final: '🚀 自动-测速', rules: ['🚀 自动-测速', 'DIRECT'], detour: '🚀 自动-测速',
+  mainDefault: '🚀 自动-测速', invalidDefault: '' });
+
+check('dynamic(模板已有 PROXY 分组：兜底主选择器避开重名)', () => {
+  const template = JSON.stringify({
+    outbounds: [
+      { type: 'selector', tag: '📦 sing-box', outbounds: ['🚀 自动-测速', 'PROXY'] },
+      { type: 'selector', tag: 'PROXY', outbounds: ['old-node', 'DIRECT'] },
+      { type: 'urltest', tag: '🚀 自动-测速', outbounds: ['old-node'] },
+      { type: 'direct', tag: 'DIRECT' },
+      { type: 'vless', tag: 'old-node', server: 'example.com', server_port: 443 }
+    ],
+    route: { final: '📦 sing-box', rules: [{ outbound: 'old-node' }] }
+  });
+  const item = { name: 'Sub', tag: 'subA', config: 'subA.json', url: 'https://example.com/sub', interval: '24h' };
+  const cfg = JSON.parse(mod.buildSubscriptionConfig(template, '/data', item));
+  const tagList = cfg.outbounds.map(o => o.tag);
+  const created = cfg.outbounds[0];
+  return {
+    createdTag: created.tag, createdProviders: created.providers,
+    duplicates: tagList.filter((t, i) => tagList.indexOf(t) !== i),
+    ruleOutbound: cfg.route.rules[0].outbound,
+    templateProxy: cfg.outbounds.find(o => o.tag === 'PROXY').outbounds
+  };
+}, { createdTag: 'PROXY 2', createdProviders: ['subA'], duplicates: [], ruleOutbound: 'PROXY 2', templateProxy: ['DIRECT'] });
 
 process.exitCode = failed > 0 ? 1 : 0;

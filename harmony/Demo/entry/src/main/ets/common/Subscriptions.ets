@@ -693,12 +693,25 @@ export function buildSubscriptionConfig(templateText: string, filesDir: string, 
 
   // 模板里连叶子组都没有（异常输入）：兜底造主选择器时必须挂上 provider，
   // 否则就是内核会拒绝的空 selector。
-  // 备注（r19 未改）：若模板里已有纯节点组（autoTag）同时又含名为 PROXY 的组，兜底创建会与其重名；
-  // 直接改成复用 autoTag 会改变既有回归 audit-subscriptions「dynamic(含样例节点与自动测速组)」期望的
-  // ruleOutbounds=PROXY，本轮无法运行回归确认，先记录为待办，不贸然改行为。
+  // r20 修复：兜底名不再硬编码 'PROXY'。若模板里恰好已有名为 PROXY 的分组（或已有自动测速组之外的
+  // 同名出站），旧实现会产出两个 tag=PROXY 的 selector → duplicate outbound tag，整份配置被内核拒绝。
+  // 现在从 'PROXY' 起顺延找一个模板里不存在的名字（PROXY 2 / PROXY 3 …）。
   const created: Record<string, Object>[] = [];
   if (mainTag.length === 0) {
-    mainTag = 'PROXY';
+    const takenTags: string[] = [];
+    for (let i = 0; i < outbounds.length; i++) {
+      const t: string = field(outbounds[i], 'tag');
+      if (t.length > 0) {
+        takenTags.push(t);
+      }
+    }
+    let fallbackTag: string = 'PROXY';
+    let fallbackSeq: number = 2;
+    while (takenTags.indexOf(fallbackTag) >= 0) {
+      fallbackTag = 'PROXY ' + fallbackSeq.toString();
+      fallbackSeq++;
+    }
+    mainTag = fallbackTag;
     const g: Record<string, Object> = {};
     g['type'] = 'selector';
     g['tag'] = mainTag;
@@ -1962,6 +1975,102 @@ export function buildStaticSubscriptionConfig(templateText: string, nodes: Recor
     autoTag = '🟢 自动-测速';
     autoCreated = true;
   }
+
+  // ---------- 引用统计：挑出「主选择器」，并判断自动测速组是否已经被接线 ----------
+  // 修复（r20）：官方内核静态展开没有 providers，解析出来的节点唯一入口就是自动测速组。
+  // 旧实现只保留成员里的 DIRECT / 📦… / 自动…，默认模板的 📦 sing-box 只有一个 DIRECT，
+  // 成员过滤后仍是 ['DIRECT']；新建的 🟢 自动-测速 没有任何组或规则引用（悬空组），
+  // 节点全部不可达 —— 界面显示 VPN 已连上，实际所有流量仍走 DIRECT，订阅等于没生效。
+  // 这里统计模板里的引用关系，把悬空的自动组接到被引用最多的叶子 selector（主选择器）上。
+  const refCount: Record<string, number> = {};
+  const bumpRef: (tag: string) => void = (tag: string) => {
+    if (tag.length === 0) {
+      return;
+    }
+    const cur: number | undefined = refCount[tag];
+    refCount[tag] = (cur === undefined ? 0 : cur) + 1;
+  };
+  const routeRec: Record<string, Object> | undefined = jsonObject(cfg['route']);
+  const ruleRecs: Record<string, Object>[] = [];
+  const rawRules: Object | undefined = routeRec === undefined ? undefined : routeRec['rules'];
+  if (rawRules !== undefined && rawRules !== null && Array.isArray(rawRules)) {
+    const arr: Object[] = rawRules as Object[];
+    for (let i = 0; i < arr.length; i++) {
+      const r: Record<string, Object> | undefined = jsonObject(arr[i]);
+      if (r !== undefined) {
+        ruleRecs.push(r);
+      }
+    }
+  }
+  if (routeRec !== undefined) {
+    bumpRef(field(routeRec, 'final'));
+    for (let i = 0; i < ruleRecs.length; i++) {
+      bumpRef(field(ruleRecs[i], 'outbound'));
+    }
+  }
+  const dnsRec: Record<string, Object> | undefined = jsonObject(cfg['dns']);
+  const dnsRecs: Record<string, Object>[] = [];
+  const rawServers: Object | undefined = dnsRec === undefined ? undefined : dnsRec['servers'];
+  if (rawServers !== undefined && rawServers !== null && Array.isArray(rawServers)) {
+    const arr: Object[] = rawServers as Object[];
+    for (let i = 0; i < arr.length; i++) {
+      const s: Record<string, Object> | undefined = jsonObject(arr[i]);
+      if (s !== undefined) {
+        dnsRecs.push(s);
+      }
+    }
+  }
+  if (dnsRec !== undefined) {
+    for (let i = 0; i < dnsRecs.length; i++) {
+      bumpRef(field(dnsRecs[i], 'detour'));
+    }
+  }
+  for (let i = 0; i < src.length; i++) {
+    const tp: string = (src[i]['type'] ?? '').toString();
+    if (tp !== 'selector' && tp !== 'urltest') {
+      continue;
+    }
+    const ms: string[] = membersOf(src[i]);
+    for (let j = 0; j < ms.length; j++) {
+      bumpRef(ms[j]);
+    }
+  }
+  // 主选择器：叶子 selector（成员不含其它组），按被引用次数最高取；分数相同取模板里靠前的。
+  // 默认模板里是 📦 sing-box（被 🧭/📬/📺/📠/GLOBAL/🚦 等组和大量规则引用）。
+  let mainSelector: string = '';
+  let bestScore: number = -1;
+  for (let i = 0; i < src.length; i++) {
+    if ((src[i]['type'] ?? '').toString() !== 'selector') {
+      continue;
+    }
+    const tg: string = (src[i]['tag'] ?? '').toString();
+    if (tg.length === 0 || tg === autoTag) {
+      continue;
+    }
+    const ms: string[] = membersOf(src[i]);
+    let leaf: boolean = true;
+    for (let j = 0; j < ms.length && leaf; j++) {
+      for (let k = 0; k < src.length; k++) {
+        const kt: string = (src[k]['type'] ?? '').toString();
+        if ((kt === 'selector' || kt === 'urltest') && (src[k]['tag'] ?? '').toString() === ms[j]) {
+          leaf = false;
+          break;
+        }
+      }
+    }
+    if (!leaf) {
+      continue;
+    }
+    const sc: number | undefined = refCount[tg];
+    const score: number = sc === undefined ? 0 : sc;
+    if (score > bestScore) {
+      bestScore = score;
+      mainSelector = tg;
+    }
+  }
+  const autoRefs: number | undefined = refCount[autoTag];
+  let autoReferenced: boolean = autoRefs !== undefined && autoRefs > 0;
+
   // 模板里会保留下来的 outbound tag（组 / DIRECT / block / 自动测速组）要先占位：
   // 订阅节点若恰好同名（比如 "DIRECT"、"GLOBAL" 或某个组名），只做节点之间的去重会让它
   // 与模板里的 tag 撞车 → duplicate outbound tag → 整份配置启动失败。
@@ -2001,24 +2110,57 @@ export function buildStaticSubscriptionConfig(templateText: string, nodes: Recor
     const tag: string = (o['tag'] ?? '').toString();
     if (type === 'selector' || type === 'urltest') {
       if (tag === autoTag) {
-        o['outbounds'] = tags as Object[];
-        o['interval'] = '10m0s';
-        o['tolerance'] = 50;
-      } else {
-        const old: string[] = membersOf(o);
-        // 只保留仍然存在的组/DIRECT，其余换成自动组
-        const keep: Object[] = [];
-        for (let j = 0; j < old.length; j++) {
-          const m: string = old[j];
-          if (m === 'DIRECT' || m === '❌ REJECT-DROP' || m === 'GLOBAL' || m === autoTag ||
-            (m.indexOf('📦') === 0) || m.indexOf('自动') >= 0) {
-            keep.push(m);
+        // 自动组接管解析出来的节点。default 若指向模板里的示例节点会变成非法默认出站，统一重建。
+        const g: Record<string, Object> = copyWithout(o, ['default']);
+        g['outbounds'] = tags as Object[];
+        g['interval'] = '10m0s';
+        g['tolerance'] = 50;
+        if (type === 'selector' && tags.length > 0) {
+          g['default'] = tags[0];
+        }
+        rewritten.push(g);
+        continue;
+      }
+      const old: string[] = membersOf(o);
+      // 只保留仍然存在的组/DIRECT，其余换成自动组
+      const keep: Object[] = [];
+      let keepHasAuto: boolean = false;
+      for (let j = 0; j < old.length; j++) {
+        const m: string = old[j];
+        if (m === 'DIRECT' || m === '❌ REJECT-DROP' || m === 'GLOBAL' || m === autoTag ||
+          (m.indexOf('📦') === 0) || m.indexOf('自动') >= 0) {
+          keep.push(m);
+          if (m === autoTag) {
+            keepHasAuto = true;
           }
         }
-        if (keep.length === 0) {
-          keep.push(autoTag);
+      }
+      if (keep.length === 0) {
+        keep.push(autoTag);
+        keepHasAuto = true;
+      }
+      // 悬空的自动组：接进主选择器（放在首位），否则解析出来的节点根本不可达
+      let wired: boolean = false;
+      if (!autoReferenced && tag === mainSelector && !keepHasAuto) {
+        keep.unshift(autoTag);
+        autoReferenced = true;
+        wired = true;
+      }
+      o['outbounds'] = keep;
+      // default 必须是本组候选之一：旧默认指向被过滤掉的示例节点时回退到第一个候选；
+      // 刚刚接线的主选择器若保留着空模板的 default=DIRECT，则改为自动组（与 reF1nd 动态模式默认走节点一致）
+      const def: string = field(o, 'default');
+      let defInKeep: boolean = false;
+      for (let j = 0; j < keep.length; j++) {
+        if (keep[j].toString() === def) {
+          defInKeep = true;
+          break;
         }
-        o['outbounds'] = keep;
+      }
+      if (def.length > 0 && !defInKeep) {
+        o['default'] = keep[0].toString();
+      } else if (wired && (def.length === 0 || def === 'DIRECT')) {
+        o['default'] = autoTag;
       }
       rewritten.push(o);
       continue;
@@ -2039,6 +2181,36 @@ export function buildStaticSubscriptionConfig(templateText: string, nodes: Recor
   }
   for (let i = 0; i < nodes.length; i++) {
     rewritten.push(nodes[i]);
+  }
+  // 路由/DNS 若还引用被丢弃的旧节点名（带示例节点的模板），统一指回自动组：
+  // 留着不存在的出站名会让内核直接拒绝整份配置（outbound not found）。
+  const validTags: string[] = [];
+  for (let i = 0; i < rewritten.length; i++) {
+    const tg: string = (rewritten[i]['tag'] ?? '').toString();
+    if (tg.length > 0) {
+      validTags.push(tg);
+    }
+  }
+  const remapMissing: (holder: Record<string, Object>, key: string) => void =
+    (holder: Record<string, Object>, key: string) => {
+      const v: Object | undefined = holder[key];
+      if (v === undefined || v === null) {
+        return;
+      }
+      if (validTags.indexOf(v.toString()) < 0) {
+        holder[key] = autoTag;
+      }
+    };
+  if (routeRec !== undefined) {
+    remapMissing(routeRec, 'final');
+    for (let i = 0; i < ruleRecs.length; i++) {
+      remapMissing(ruleRecs[i], 'outbound');
+    }
+  }
+  if (dnsRec !== undefined) {
+    for (let i = 0; i < dnsRecs.length; i++) {
+      remapMissing(dnsRecs[i], 'detour');
+    }
   }
   cfg['outbounds'] = rewritten as Object[];
   // 官方内核不认识 providers 字段（哪怕是空数组）：结构化重建对象删掉，

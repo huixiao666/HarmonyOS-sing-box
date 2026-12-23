@@ -727,6 +727,13 @@ struct Index {
       this.showDashSettings = false;
       return true;
     }
+    // 与 build() 的叠放顺序对应：OvpnDialog 在 ConfigMenu 之上、DashSettings 之下。
+    // 旧实现漏了这一层：.ovpn 导入对话框打开时按返回键不会关它，
+    // 反而继续往下命中「非首页页签→回首页 / 退出应用」，弹层留在屏幕上但页面已被切走。
+    if (this.showOvpnDialog) {
+      this.showOvpnDialog = false;
+      return true;
+    }
     if (this.showConfigPanel) {
       this.showConfigPanel = false;
       return true;
@@ -7372,46 +7379,54 @@ struct Index {
     }
     this.qualityRunning = true;
     const lines: string[] = [];
-    this.qualityText = '延迟测试中…';
-    // 第一次请求要建连 + 握手，先空跑一次，避免把冷启动算进延迟
-    await this.proxyFetch('https://www.gstatic.com/generate_204', 10000);
-    const samples: number[] = [];
-    for (let i = 0; i < 3; i++) {
-      const t0: number = Date.now();
-      const n: number = await this.proxyFetch('https://www.gstatic.com/generate_204', 8000);
-      const dt: number = Date.now() - t0;
-      if (n >= 0) {
-        samples.push(dt);
-        lines.push('第 ' + (i + 1) + ' 次：' + dt + ' ms');
-      } else {
-        lines.push('第 ' + (i + 1) + ' 次：失败');
+    try {
+      this.qualityText = '延迟测试中…';
+      // 第一次请求要建连 + 握手，先空跑一次，避免把冷启动算进延迟
+      await this.proxyFetch('https://www.gstatic.com/generate_204', 10000);
+      const samples: number[] = [];
+      for (let i = 0; i < 3; i++) {
+        const t0: number = Date.now();
+        const n: number = await this.proxyFetch('https://www.gstatic.com/generate_204', 8000);
+        const dt: number = Date.now() - t0;
+        if (n >= 0) {
+          samples.push(dt);
+          lines.push('第 ' + (i + 1) + ' 次：' + dt + ' ms');
+        } else {
+          lines.push('第 ' + (i + 1) + ' 次：失败');
+        }
+        this.qualityText = lines.join('\n');
+      }
+      if (samples.length > 0) {
+        let min: number = samples[0];
+        let max: number = samples[0];
+        let sum: number = 0;
+        for (let i = 0; i < samples.length; i++) {
+          min = Math.min(min, samples[i]);
+          max = Math.max(max, samples[i]);
+          sum += samples[i];
+        }
+        lines.push('延迟 ' + min + ' / ' + Math.round(sum / samples.length) + ' / ' + max +
+          ' ms（最小 / 平均 / 最大）');
+        this.qualityText = lines.join('\n') + '\n\n下载测速中…';
+        // 走 CONNECT 隧道下大文件在 HarmonyOS 的 http 代理实现里会拿不到响应体，
+        // 这里做一次限时尝试，失败也只是给提示，不再卡住界面。
+        const bytes: number = await this.measureDownload();
+        if (bytes > 0) {
+          lines.push('下载 ' + (bytes / 1048576).toFixed(2) + ' MB，' +
+            this.lastDownloadRate.toFixed(2) + ' MB/s');
+        } else {
+          lines.push('下载测速暂不可用（代理大文件下载受限，延迟数据仍然有效）');
+        }
       }
       this.qualityText = lines.join('\n');
+    } catch (e) {
+      // 兜底：任何意外异常也要给可读结果，不能把半截文本留在界面上
+      this.qualityText = lines.length > 0 ? lines.join('\n') : ('测试失败：' + (e as Error).message);
+    } finally {
+      // 任何路径都必须复位：旧实现把 qualityRunning=false 写在函数末尾，
+      // 中途抛错后按钮永久停在「测试中…」禁用态，只能杀 App 才能再测。
+      this.qualityRunning = false;
     }
-    if (samples.length > 0) {
-      let min: number = samples[0];
-      let max: number = samples[0];
-      let sum: number = 0;
-      for (let i = 0; i < samples.length; i++) {
-        min = Math.min(min, samples[i]);
-        max = Math.max(max, samples[i]);
-        sum += samples[i];
-      }
-      lines.push('延迟 ' + min + ' / ' + Math.round(sum / samples.length) + ' / ' + max +
-        ' ms（最小 / 平均 / 最大）');
-      this.qualityText = lines.join('\n') + '\n\n下载测速中…';
-      // 走 CONNECT 隧道下大文件在 HarmonyOS 的 http 代理实现里会拿不到响应体，
-      // 这里做一次限时尝试，失败也只是给提示，不再卡住界面。
-      const bytes: number = await this.measureDownload();
-      if (bytes > 0) {
-        lines.push('下载 ' + (bytes / 1048576).toFixed(2) + ' MB，' +
-          this.lastDownloadRate.toFixed(2) + ' MB/s');
-      } else {
-        lines.push('下载测速暂不可用（代理大文件下载受限，延迟数据仍然有效）');
-      }
-    }
-    this.qualityText = lines.join('\n');
-    this.qualityRunning = false;
   }
 
   private async measureDownload(): Promise<number> {

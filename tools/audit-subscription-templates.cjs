@@ -133,7 +133,7 @@ check('static(组 outbounds 混入 null/标量)', () => {
     route: { final: '📦 sing-box' }
   }), node));
   return c.outbounds.find(o => o.tag === '📦 sing-box');
-}, { type: 'selector', tag: '📦 sing-box', outbounds: ['DIRECT'] });
+}, { type: 'selector', tag: '📦 sing-box', outbounds: ['🟢 自动-测速', 'DIRECT'], default: '🟢 自动-测速' });
 
 check('complete(outbounds 成员非对象)', () => mod.completeSubscriptionConfig(
   JSON.stringify({ outbounds: [null] }), true), { threw: '完整配置的 outbounds[0] 必须是 JSON 对象' });

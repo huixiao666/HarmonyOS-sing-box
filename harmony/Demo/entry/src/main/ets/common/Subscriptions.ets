@@ -1657,6 +1657,52 @@ function decodeBase64(text: string): string {
   }
 }
 
+// uTLS 指纹白名单，与 sing-box getFingerprint 的 switch 一致（chrome/firefox/edge/safari/360/qq/ios/android/random/randomized）。
+// 其它名字（含拼错、带空格的大小写变体）会让内核在启动出站时报 "unknown uTLS fingerprint: xxx"，
+// 直接拒绝**整份**配置——同一订阅里其它正常节点一起失效（r22 修复）。
+const UTLS_FINGERPRINTS: string[] = ['chrome', 'firefox', 'edge', 'safari', '360', 'qq', 'ios', 'android',
+  'random', 'randomized'];
+
+/** 返回内核认识的小写指纹名；空串/不认识一律返回 ''（调用方按「没给指纹」处理）。 */
+function normalizeUtlsFingerprint(raw: string): string {
+  const v: string = raw.trim().toLowerCase();
+  return UTLS_FINGERPRINTS.indexOf(v) >= 0 ? v : '';
+}
+
+/**
+ * reality 公钥规整：内核按 base64.RawURLEncoding 解码（只认 A-Za-z0-9-_、无 '=' 填充），
+ * 标准 base64 的 '+', '/', '=' 会报 "decode public_key" 并拒绝整份配置。
+ * 这里统一换成 URL 安全字母表并去掉填充；32 字节公钥的 base64url 长度恒为 43，长度不对一律视为无效。
+ */
+function normalizeRealityPublicKey(raw: string): string {
+  const v: string = raw.trim().split('+').join('-').split('/').join('_').split('=').join('');
+  if (!/^[A-Za-z0-9_-]{43}$/.test(v)) {
+    return '';
+  }
+  return v;
+}
+
+/**
+ * reality short_id 规整：内核 hex.DecodeString 解码，要求纯十六进制、偶数长度、不超过 16 字符（8 字节）。
+ * 不合法（非 hex、奇数长度、超长）时返回 ''，调用方直接省略该字段——原样写进配置会让内核报
+ * "decode short_id" / "invalid short_id" 拒绝整份配置。
+ */
+function normalizeRealityShortId(raw: string): string {
+  const v: string = raw.trim().toLowerCase();
+  if (v.length === 0 || v.length > 16 || v.length % 2 !== 0) {
+    return '';
+  }
+  for (let i = 0; i < v.length; i++) {
+    const c: number = v.charCodeAt(i);
+    const digit: boolean = c >= 0x30 && c <= 0x39;
+    const lowerHex: boolean = c >= 0x61 && c <= 0x66;
+    if (!digit && !lowerHex) {
+      return '';
+    }
+  }
+  return v;
+}
+
 function parseVlessLink(line: string, n: number): Record<string, Object> | null {
   const body: string = line.substring('vless://'.length);
   const hashAt: number = body.indexOf('#');
@@ -1720,26 +1766,39 @@ function parseVlessLink(line: string, n: number): Record<string, Object> | null 
     if (insecureRaw === '1' || insecureRaw === 'true') {
       tls['insecure'] = true;
     }
-    const fp: string = params.get('fp') ?? '';
-    if (fp.length > 0) {
-      const utls: Record<string, Object> = {};
-      utls['enabled'] = true;
-      utls['fingerprint'] = fp;
-      tls['utls'] = utls;
-    }
+    // r22：reality 与 uTLS 的三个字段都会被内核严格校验，任一非法都会让内核拒绝整份配置：
+    //   fp 不在白名单        → unknown uTLS fingerprint: xxx
+    //   reality 缺 uTLS      → uTLS is required by reality client
+    //   pbk 不是 32 字节 url-base64 → decode public_key
+    //   sid 非 hex/奇数/超长  → decode short_id / invalid short_id
+    // 旧实现原样透传链接里的 fp/pbk/sid，一个机场写错的节点就能拖垮整条订阅。
+    const fp: string = normalizeUtlsFingerprint(params.get('fp') ?? '');
+    let realityPbk: string = '';
+    let realitySid: string = '';
     if (security === 'reality') {
       // reality 必须带服务端公钥；旧实现只当普通 TLS 处理，握手必然被拒
-      const pbk: string = params.get('pbk') ?? '';
-      const sid: string = params.get('sid') ?? '';
-      if (pbk.length > 0) {
-        const reality: Record<string, Object> = {};
-        reality['enabled'] = true;
-        reality['public_key'] = pbk;
-        if (sid.length > 0) {
-          reality['short_id'] = sid;
-        }
-        tls['reality'] = reality;
+      realityPbk = normalizeRealityPublicKey(params.get('pbk') ?? '');
+      if (realityPbk.length > 0) {
+        realitySid = normalizeRealityShortId(params.get('sid') ?? '');
       }
+    }
+    // reality 强制要求 uTLS：链接没给 fp（或 fp 不认识）时按各客户端的通用做法回退 chrome；
+    // 普通 TLS 节点 fp 不认识时干脆不带 utls（用系统默认 Go TLS 指纹，仍可正常建连）。
+    const utlsFp: string = fp.length > 0 ? fp : (realityPbk.length > 0 ? 'chrome' : '');
+    if (utlsFp.length > 0) {
+      const utls: Record<string, Object> = {};
+      utls['enabled'] = true;
+      utls['fingerprint'] = utlsFp;
+      tls['utls'] = utls;
+    }
+    if (realityPbk.length > 0) {
+      const reality: Record<string, Object> = {};
+      reality['enabled'] = true;
+      reality['public_key'] = realityPbk;
+      if (realitySid.length > 0) {
+        reality['short_id'] = realitySid;
+      }
+      tls['reality'] = reality;
     }
     o['tls'] = tls;
   }

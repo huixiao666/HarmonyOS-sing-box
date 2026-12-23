@@ -62,7 +62,7 @@ export default class TaildropShareAbility extends ShareExtensionAbility {
       const baseStamp: number = Date.now();
       let textIndex: number = 0;
       for (let i = 0; i < records.length; i++) {
-        if (uris.length >= SHARED_MAX_RECORDS - 1) {
+        if (uris.length >= SHARED_MAX_RECORDS) {
           warning = '分享内容超过 ' + SHARED_MAX_RECORDS + ' 项，超出部分已忽略';
           break;
         }

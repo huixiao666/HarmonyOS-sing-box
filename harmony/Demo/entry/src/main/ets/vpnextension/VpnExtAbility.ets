@@ -199,7 +199,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   }
 
   onDestroy(): void {
-    this.tailscaleNotifications.stop();
+    this.tailscaleNotifications.stop(true);
     this.destroying = true;
     this.log('VpnExtAbility onDestroy');
     this.clearTimers();

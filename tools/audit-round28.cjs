@@ -46,13 +46,13 @@ function methodBody(src, signature) {
 }
 
 // ---------------- 版本号 ----------------
-check('V28-1 版本号提升到 1.1.12 / 1000022（三处同步）', () => ({
-  appCode: /versionCode:\s*1000022\b/.test(appJson),
-  appName: /versionName:\s*"1\.1\.12"/.test(appJson),
-  profileCode: /versionCode:\s*1000022\b/.test(profile),
-  profileName: /versionName:\s*'1\.1\.12'/.test(profile),
-  signedCode: /versionCode:\s*1000022\b/.test(signedBak),
-  signedName: /versionName:\s*'1\.1\.12'/.test(signedBak)
+check('V28-1 版本号对应 1.1.13 / 1000023（三处同步）', () => ({
+  appCode: /versionCode:\s*1000023\b/.test(appJson),
+  appName: /versionName:\s*"1\.1\.13"/.test(appJson),
+  profileCode: /versionCode:\s*1000023\b/.test(profile),
+  profileName: /versionName:\s*'1\.1\.13'/.test(profile),
+  signedCode: /versionCode:\s*1000023\b/.test(signedBak),
+  signedName: /versionName:\s*'1\.1\.13'/.test(signedBak)
 }), { appCode: true, appName: true, profileCode: true, profileName: true, signedCode: true, signedName: true });
 
 // ---------------- F28-1/2 报告页文案与实现一致 ----------------

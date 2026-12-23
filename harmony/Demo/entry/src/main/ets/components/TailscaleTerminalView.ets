@@ -149,6 +149,7 @@ export struct TailscaleTerminalView {
       const result: string = await this.controller.runJavaScript('window.copySelection()');
       let text: string = result;
       try { text = JSON.parse(result) as string; } catch (_) {}
+      if (typeof text !== 'string' || text.length === 0) { toast('没有选中内容'); return; }
       await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text));
       toast('已复制');
     } catch (e) { toast('复制失败：' + (e as Error).message); }
@@ -156,7 +157,9 @@ export struct TailscaleTerminalView {
   private async paste(): Promise<void> {
     try {
       const data = await pasteboard.getSystemPasteboard().getData();
-      await this.controller.runJavaScript('window.pasteText(' + JSON.stringify(data.getPrimaryText()) + ')');
+      const text: string = data.getPrimaryText();
+      if (typeof text !== 'string' || text.length === 0) { toast('剪贴板没有文本'); return; }
+      await this.controller.runJavaScript('window.pasteText(' + JSON.stringify(text) + ')');
     } catch (e) { toast((e as Error).message); }
   }
   build() {

@@ -66,14 +66,15 @@ export struct TailscaleTerminalSettings {
           data.set(new Uint8Array(chunk, 0, count), offset);
           offset += count;
         }
-        this.draft = util.TextDecoder.create('utf-8').decodeToString(data);
+        this.draft = util.TextDecoder.create('utf-8').decodeToString(data).replace(/^\uFEFF/, '');
       } finally { fs.closeSync(source); }
     } catch (e) { toast((e as Error).message); }
   }
   private applyConfig(): void {
     const next: TerminalPreferences = copyTerminalPreferences(this.preferences);
-    if (this.editMode === 'dark') { next.darkConfig = this.draft; next.darkCustom = true; }
-    else { next.lightConfig = this.draft; next.lightCustom = true; }
+    const draft: string = this.draft.replace(/^\uFEFF/, '');
+    if (this.editMode === 'dark') { next.darkConfig = draft; next.darkCustom = true; }
+    else { next.lightConfig = draft; next.lightCustom = true; }
     try {
       terminalRenderOptions(next, this.editMode === 'dark');
       saveTerminalPreferences(this.directory, next);
@@ -126,9 +127,9 @@ export struct TailscaleTerminalSettings {
             this.preferences.fontFamily = value; this.preferences.fontPath = ''; this.preferences.followTheme = false; this.save();
           })
           Row({ space: 12 }) {
-            Button('−').fontSize(15).height(36).backgroundColor($r('app.color.card_btn')).fontColor($r('app.color.text')).enabled(this.preferences.fontSize > 8).fontSize(14).height(40).borderRadius(12).backgroundColor($r('app.color.card_btn')).fontColor($r('app.color.text')).onClick(() => { this.preferences.fontSize--; this.save(); })
+            Button('−').fontSize(14).height(40).borderRadius(12).backgroundColor($r('app.color.card_btn')).fontColor($r('app.color.text')).enabled(this.preferences.fontSize > 8).onClick(() => { this.preferences.fontSize--; this.save(); })
             Text(this.preferences.fontSize.toString()).fontColor($r('app.color.text'))
-            Button('+').fontSize(15).height(36).backgroundColor($r('app.color.card_btn')).fontColor($r('app.color.text')).enabled(this.preferences.fontSize < 32).fontSize(14).height(40).borderRadius(12).backgroundColor($r('app.color.card_btn')).fontColor($r('app.color.text')).onClick(() => { this.preferences.fontSize++; this.save(); })
+            Button('+').fontSize(14).height(40).borderRadius(12).backgroundColor($r('app.color.card_btn')).fontColor($r('app.color.text')).enabled(this.preferences.fontSize < 32).onClick(() => { this.preferences.fontSize++; this.save(); })
             Button('导入字体').fontSize(14).height(40).borderRadius(12).backgroundColor($r('app.color.card_btn')).fontColor($r('app.color.text')).onClick(() => { this.importFont(); })
           }
           ForEach(this.preferences.fonts, (path: string) => {

@@ -127,19 +127,20 @@ test('inbox: empty first load, pending receive/send, visibility guards, missing 
    return response;
   }
  }
- const { Controller } = compiled('export class Controller {\n' + methods('components/TailscaleTools', ['context','isCurrent','contextClient','contextRequest','files','receiving','loadInbox']) + '\n}',
+ const { Controller } = compiled('export class Controller {\n' + methods('components/TailscaleTools', ['context','isCurrent','contextClient','contextRequest','files','receiving','endpoint','loadInbox']) + '\n}',
   { TailscaleClient: Client, TailscaleRequest: class {}, AppStorage: { get: () => foreground }, toast: () => {} });
- const fresh = () => Object.assign(new Controller(), { disposed: false, running: true, directory: '/official', selectedTag: 'A', generation: 42, revision: 1, targetDirectory() { return this.directory; },
+ const fresh = () => Object.assign(new Controller(), { disposed: false, running: true, directory: '/official', selectedTag: 'A', generation: 42, revision: 1, targetDirectory() { return this.directory; }, endpoints: [{ Tag: 'A', UnreadFileCount: 1 }],
   firstInbox: true, inboxSequence: 0, pageMode: 'inbox', showDetails: true, inbox: {}, sends: () => [] });
  response = {}; let view = fresh(); await view.loadInbox(); assert.equal(view.inboxLoading, true);
  response = { Inbox: {} }; view = fresh(); await view.loadInbox(); assert.equal(view.pageMode, ''); assert.equal(view.firstInbox, false);
  response = { Inbox: { Receiving: [{}] } }; view = fresh(); await view.loadInbox(); assert.equal(view.pageMode, 'inbox');
  response = { Inbox: {} }; view = fresh(); view.sends = () => [{}]; await view.loadInbox(); assert.equal(view.pageMode, 'inbox');
- response = { Inbox: { Files: [{ Name: 'x' }] } }; view = fresh(); await view.loadInbox(); assert.equal(reads, 1);
+ response = { Inbox: { Files: [{ Name: 'x' }] } }; view = fresh(); await view.loadInbox(); assert.equal(reads, 1); assert.equal(view.inboxError, '');
+ view = fresh(); view.endpoints = [{ Tag: 'A', UnreadFileCount: 0 }]; view.inboxError = 'old'; await view.loadInbox(); assert.equal(reads, 1); assert.equal(view.inboxError, '');
  foreground = false; view = fresh(); await view.loadInbox(); assert.equal(reads, 1);
  foreground = true; view = fresh(); view.showDetails = false; await view.loadInbox(); assert.equal(reads, 1);
  view = fresh(); view.pageMode = 'terminals'; await view.loadInbox(); assert.equal(reads, 1); assert.equal(view.inboxContext, undefined);
- failure = Error('endpoint disconnected'); view = fresh(); await view.loadInbox(); assert.equal(view.transferError, failure.message);
+ failure = Error('endpoint disconnected'); view = fresh(); view.endpoints = [{ Tag: 'A', UnreadFileCount: 1 }]; await view.loadInbox(); assert.equal(view.inboxError, failure.message);
 });
 
 function notifierFixture() {

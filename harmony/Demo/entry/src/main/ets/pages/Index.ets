@@ -431,7 +431,6 @@ struct Index {
   @State ovpnError: string = '';
   @State vpnOn: boolean = false;
   @State serviceMsg: string = '未启用';
-  @State statsRaw: string = '';
   @State logLevel: number = 0;
   @State logLines: string[] = [];
   @State logTotal: number = 0;
@@ -1343,7 +1342,7 @@ struct Index {
           .fontColor(TEXT)
         Blank()
 
-        Text(this.logPaused ? '启动日志' : '停止日志')
+        Text(this.logPaused ? '继续刷新' : '暂停刷新')
           .fontSize(12)
           .fontColor(TEXT)
           .height(32)
@@ -2220,19 +2219,6 @@ struct Index {
         this.openWarp();
       }
     })
-  }
-
-  @Builder
-  ToolRow(img: Resource, label: string) {
-    Row({ space: 14 }) {
-      this.Icon(img, 19, 1)
-      Text(label).fontSize(16).fontColor(TEXT)
-      Blank()
-      this.Icon($r('app.media.ic_chevron'), 15, 0.35)
-    }
-    .width('100%')
-    .height(56)
-    .padding({ left: 16, right: 16 })
   }
 
   @Builder
@@ -11530,13 +11516,13 @@ struct Index {
   private toggleLogPause(): void {
     this.logPaused = !this.logPaused;
     if (this.logPaused) {
-      toast('已停止刷新日志');
+      toast('已暂停日志刷新');
       return;
     }
     this.logFollow = true;
     this.loadLog();
     this.scrollLogToEnd();
-    toast('已恢复日志');
+    toast('已继续刷新日志');
   }
 
   private logStamp(): string {

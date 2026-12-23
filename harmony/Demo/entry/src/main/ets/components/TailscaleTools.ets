@@ -66,6 +66,7 @@ export struct TailscaleTools {
   @State rememberOptions: boolean = false;
   @State activeSessionID: string = '';
   @State transferError: string = '';
+  @State inboxError: string = '';
   @State pendingURIs: string[] = [];
   @State cancelledGroups: string[] = [];
   private client: TailscaleClient = new TailscaleClient('');
@@ -96,19 +97,31 @@ export struct TailscaleTools {
   /** 每个发送批次当前在途（file-create 已返回、尚未 commit 完成）的 jobID：取消批次时能取消到 UI 快照尚未包含的文件 */
   private activeSendJobs: Map<string, string> = new Map();
 
+  private startTimer(): void {
+    if (this.timer < 0 && !this.disposed) {
+      this.timer = setInterval(() => { this.refresh(); }, 1500);
+    }
+  }
+  private stopTimer(): void {
+    if (this.timer >= 0) {
+      clearInterval(this.timer);
+      this.timer = -1;
+    }
+  }
   aboutToAppear(): void {
     this.disposed = false;
     this.updateCoverInsets();
     this.client = new TailscaleClient(this.targetDirectory());
     this.pendingURIs = this.shareURIs.slice();
+    // 服务未运行时 refresh 会直接返回，不启动轮询可避免工具页常驻 1.5s 空转定时器。
+    if (this.running) { this.startTimer(); }
     this.refresh();
-    this.timer = setInterval(() => { this.refresh(); }, 1500);
   }
   aboutToDisappear(): void {
     this.stopPing();
     this.disposed = true;
     this.revision++;
-    clearInterval(this.timer);
+    this.stopTimer();
   }
   private serviceChanged(): void {
     this.stopPing(); this.pageMode = ''; this.peerID = '';
@@ -118,7 +131,10 @@ export struct TailscaleTools {
     this.endpoints = [];
     this.jobs = [];
     this.error = '';
+    this.transferError = '';
+    this.inboxError = '';
     this.showDetails = false;
+    if (this.running) { this.startTimer(); } else { this.stopTimer(); }
     this.refresh();
   }
   private async updateCoverInsets(): Promise<void> {
@@ -137,6 +153,9 @@ export struct TailscaleTools {
     const revision: number = this.revision;
     if (!this.client.available()) {
       this.endpoints = []; this.jobs = []; this.showDetails = false;
+      this.pageMode = ''; this.peerID = ''; this.choosingExit = false;
+      this.pingJobID = ''; this.pingTag = '';
+      this.transferError = ''; this.inboxError = '';
       this.error = this.shareURIs.length > 0 ? '服务未运行或没有可用的 Tailscale 端点，请先启动含 Tailscale 的配置。' : '';
       return;
     }
@@ -151,6 +170,7 @@ export struct TailscaleTools {
         this.showDetails = false;
         this.peerID = '';
         this.choosingExit = false;
+        this.transferError = ''; this.inboxError = '';
       }
       this.generation = snapshot.Generation;
       this.client.generation = snapshot.Generation;
@@ -166,10 +186,11 @@ export struct TailscaleTools {
       if (this.requestedOpen) { await this.openRequested(); }
       if (this.pageMode === 'inbox') { await this.loadInbox(); }
     } catch (e) {
+      // 轮询失败不清空已加载的端点/详情覆盖层：瞬时 IPC 失败不应打断正在看的收件箱或终端列表，
+      // 同时保留后端真实错误信息，而不是一律替换成“正在等待”。
       if (revision === this.revision && !this.disposed) {
-        this.error = '正在等待本机端点状态…';
-        this.endpoints = [];
-        this.showDetails = false;
+        const message: string = (e as Error).message;
+        this.error = message.length > 0 ? message : '正在读取端点状态…';
       }
     } finally { this.polling = false; }
   }
@@ -348,7 +369,7 @@ export struct TailscaleTools {
     const context: EndpointContext | undefined = this.inboxContext;
     return context && this.isCurrent(context) ? (this.inbox.Receiving ?? []).map((file: TaildropReceiving): InboxReceiving => { return { file: file, context: context }; }) : [];
   }
-  private openInbox(): void { this.firstInbox = true; this.inboxLoading = true; this.pageMode = 'inbox'; this.loadInbox(); }
+  private openInbox(): void { this.firstInbox = true; this.inboxLoading = true; this.transferError = ''; this.inboxError = ''; this.pageMode = 'inbox'; this.loadInbox(); }
   private async loadInbox(): Promise<void> {
     const context: EndpointContext = this.context();
     const sequence: number = ++this.inboxSequence;
@@ -358,12 +379,16 @@ export struct TailscaleTools {
       if (!this.isCurrent(context) || sequence !== this.inboxSequence || this.pageMode !== 'inbox') { return; }
       if (!result.Inbox) { this.inboxLoading = true; return; }
       this.inboxLoading = false; this.inboxContext = context; this.inbox = result.Inbox;
+      this.inboxError = '';
       if (this.firstInbox && this.files().length === 0 && this.receiving().length === 0 && this.sends().length === 0) { this.pageMode = ''; toast('收件箱为空'); }
       this.firstInbox = false;
-      if (AppStorage.get<boolean>('appUiForeground') === true && this.showDetails && this.pageMode === 'inbox' && this.files().length > 0) {
+      // 只在确有未读时标记已读：收件箱轮询每 1.5s 一次，旧实现只要列表非空就反复 inbox-read，
+      // 页面停留在收件箱期间会持续产生无意义 IPC。
+      if (AppStorage.get<boolean>('appUiForeground') === true && this.showDetails && this.pageMode === 'inbox' &&
+        this.files().length > 0 && (this.endpoint()?.UnreadFileCount ?? 0) > 0) {
         await client.call('inbox-read', this.contextRequest(context));
       }
-    } catch (e) { if (this.isCurrent(context) && sequence === this.inboxSequence) { this.transferError = (e as Error).message; } }
+    } catch (e) { if (this.isCurrent(context) && sequence === this.inboxSequence) { this.inboxError = (e as Error).message; } }
   }
   private sends(): TailscaleJob[] { return this.jobs.filter((job: TailscaleJob) => job.Tag === this.selectedTag && job.Kind === 'send'); }
   private sendGroups(): SendGroup[] {
@@ -426,7 +451,7 @@ export struct TailscaleTools {
     if (uris.length === 0) { return; }
     const tag: string = this.selectedTag;
     const group: string = Date.now().toString();
-    this.firstInbox = false; this.inboxLoading = true; this.pageMode = 'inbox'; this.transferError = '';
+    this.firstInbox = false; this.inboxLoading = true; this.pageMode = 'inbox'; this.transferError = ''; this.inboxError = '';
     const context: EndpointContext = this.context();
     const client: TailscaleClient = this.contextClient(context);
     const revision: number = this.revision;
@@ -451,6 +476,7 @@ export struct TailscaleTools {
   }
   private async fileAction(file: TaildropFile, action: string, context: EndpointContext): Promise<void> {
     if (!this.isCurrent(context)) { return; }
+    this.transferError = '';
     const request: TailscaleRequest = this.contextRequest(context); request.Name = file.Name;
     const client: TailscaleClient = this.contextClient(context);
     const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
@@ -712,7 +738,7 @@ export struct TailscaleTools {
   private inboxContent() {
     if (this.inboxLoading) { Text('正在读取收件箱…').fontColor($r('app.color.text_dim')) }
     Text('Taildrop').fontSize(20).fontColor($r('app.color.text'))
-    if (this.transferError) { Text(this.transferError).fontColor('#df4545').copyOption(CopyOptions.LocalDevice) }
+    if (this.transferError || this.inboxError) { Text(this.transferError || this.inboxError).fontColor('#df4545').copyOption(CopyOptions.LocalDevice) }
     ForEach(this.sendGroups(), (group: SendGroup) => {
       Column({ space: 10 }) {
         Row() { Text('发送给 ' + group.PeerName).fontColor($r('app.color.text')).layoutWeight(1)
@@ -861,7 +887,7 @@ export struct TailscaleTools {
           }, (endpoint: Endpoint) => this.endpointRevision(endpoint) + String(this.jobs.some((job: TailscaleJob) => job.Tag === endpoint.Tag && job.Kind === 'send' && !!job.Error && job.Error !== 'Cancelled')))
         }.width('100%').backgroundColor($r('app.color.card')).borderRadius(20).clip(true)
       }
-      if (this.shareURIs.length > 0 && this.error) { Text(this.error).fontColor($r('app.color.text_dim')) }
+      if (this.error) { Text(this.error).fontSize(13).fontColor($r('app.color.text_dim')) }
       if (this.shareURIs.length > 0 && this.shareEndpoints().length === 0 && !this.error) { Text('当前没有可发送文件的 Tailscale 端点').fontColor($r('app.color.text_dim')) }
       if (this.sessions().length > 0) {
         Column() { this.actionRow('SSH 会话 · ' + this.sessions().length.toString(), $r('app.media.ic_ts_terminal'), () => {

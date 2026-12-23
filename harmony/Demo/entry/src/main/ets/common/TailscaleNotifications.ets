@@ -27,7 +27,23 @@ export class TailscaleNotifications {
     this.stop(); this.rootDirectory = ''; this.directory = directory; this.client = new TailscaleClient(directory);
     this.timer = setInterval(() => { this.tick(); }, 2000);
   }
-  stop(): void { this.epoch++; clearInterval(this.timer); this.timer = -1; this.seen.clear(); }
+  private async cancelSeen(): Promise<void> {
+    const keys: string[] = Array.from(this.seen.keys());
+    this.seen.clear();
+    for (const key of keys) {
+      try { await notificationManager.cancel(this.id(key)); } catch (_) {}
+    }
+  }
+  stop(clearNotifications: boolean = false): void {
+    this.epoch++; clearInterval(this.timer); this.timer = -1;
+    const keys: string[] = Array.from(this.seen.keys());
+    this.seen.clear();
+    if (clearNotifications) {
+      for (const key of keys) {
+        try { notificationManager.cancel(this.id(key)).catch(() => {}); } catch (_) {}
+      }
+    }
+  }
   private id(key: string): number { return notificationID(this.directory + '|' + key); }
   private changed(key: string, value: string): boolean {
     if (this.seen.get(key) === value) { return false; }
@@ -92,6 +108,8 @@ export class TailscaleNotifications {
       }
       const notificationsEnabled: boolean = await this.applyNotificationPreference();
       if (!this.client.available()) {
+        // 服务已停止时把本实例发布过的 Tailscale 通知一并撤回，避免「正在发送」等常驻通知留在通知栏。
+        await this.cancelSeen();
         AppStorage.setOrCreate(this.directory.endsWith('/remote-control') ? 'tailscaleRemoteBadge' : 'tailscaleLocalBadge', '');
         AppStorage.setOrCreate(this.directory.endsWith('/remote-control') ? 'tailscaleRemoteBusy' : 'tailscaleLocalBusy', false);
         this.onActivity(); return;
@@ -145,8 +163,9 @@ export class TailscaleNotifications {
       const progress: number = job.Size > 0 ? Math.floor(job.Progress / job.Size * 100) : 0;
       const state: string = job.Phase + '-' + job.Done.toString() + '-' + Math.floor(progress / 10).toString();
       if (this.changed(job.ID, state)) {
+        const fault: string = job.Error === 'Cancelled' ? '已取消' : job.Error;
         await this.publish(job.ID, job.Tag, job.Done ? job.Error === 'Cancelled' ? 'Taildrop 已取消' : job.Error ? 'Taildrop 发送失败' : 'Taildrop 已发送' : 'Taildrop 正在发送',
-          job.Name + ' → ' + job.PeerName + ' · ' + (job.Error || progress.toString() + '%'), 'inbox', job.ID, !job.Done);
+          job.Name + ' → ' + job.PeerName + ' · ' + (fault || progress.toString() + '%'), 'inbox', job.ID, !job.Done);
       }
     }
     if (job.Kind === 'ssh' && job.NoticeSerial > 0) {
@@ -159,10 +178,14 @@ export class TailscaleNotifications {
         await this.publish(job.ID + '-notice', job.Tag, job.Name, job.Notice, 'terminals', job.ID);
       }
     }
-    if (job.Kind === 'ssh' && job.Done && this.changed(job.ID + '-exit', 'done')) {
+    if (job.Kind === 'ssh' && job.Done) {
       const local: string = this.directory.split('/remote-control')[0];
       const root: string = local.substring(0, local.lastIndexOf('/'));
-      if (isUiBackground(root)) { await this.publish(job.ID, job.Tag, 'SSH 会话已结束', job.Name + ' · ' + (job.Error || 'exit ' + job.ExitCode.toString()), 'terminals', job.ID); }
+      // 与 NoticeSerial 同理：先判断前台可见性再记 changed，避免前台结束时把“已提醒”记账，
+      // 用户切到后台后退出通知永远不再发布。
+      if (isUiBackground(root) && this.changed(job.ID + '-exit', 'done')) {
+        await this.publish(job.ID, job.Tag, 'SSH 会话已结束', job.Name + ' · ' + (job.Error || 'exit ' + job.ExitCode.toString()), 'terminals', job.ID);
+      }
     }
   }
 }

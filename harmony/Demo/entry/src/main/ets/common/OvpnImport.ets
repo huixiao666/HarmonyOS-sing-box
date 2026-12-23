@@ -96,6 +96,30 @@ export function isOvpnText(text: string): boolean {
   return /(^|\n)\s*remote\s+\S+/.test(text) && /(^|\n)\s*(client|dev\s+tun)\b/.test(text);
 }
 
+/**
+ * UTF-8 字节数（与 subscriptions 下载上限的 util.TextEncoder().encodeInto().byteLength 同口径）。
+ * 旧实现用 text.length 按 UTF-16 码元计数：含中文/证书注释的 1MB 文本实际可能 3MB，
+ * 能绕过 2MB 限制。纯计数不引入 util 依赖，方便离线回归。
+ */
+function utf8ByteLength(text: string): number {
+  let bytes: number = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c: number = text.charCodeAt(i);
+    if (c < 0x80) {
+      bytes += 1;
+    } else if (c < 0x800) {
+      bytes += 2;
+    } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length &&
+      text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff) {
+      bytes += 4;
+      i++;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
 function httpGetText(url: string): Promise<string> {
   return new Promise<string>((resolve: (v: string) => void, reject: (e: Error) => void) => {
     const client = http.createHttp();
@@ -116,7 +140,7 @@ function httpGetText(url: string): Promise<string> {
         reject(new Error('服务器返回内容为空'));
         return;
       }
-      if (text.length > 2 * 1024 * 1024) {
+      if (utf8ByteLength(text) > 2 * 1024 * 1024) {
         reject(new Error('内容过大（超过 2 MB）'));
         return;
       }
@@ -192,20 +216,6 @@ export async function downloadOvpnText(url: string): Promise<string> {
     throw new Error('下载内容不是 OpenVPN 配置（.ovpn）');
   }
   return text;
-}
-
-function blockOf(text: string, name: string): string {
-  const startTag: string = '<' + name + '>';
-  const endTag: string = '</' + name + '>';
-  const a: number = text.indexOf(startTag);
-  if (a < 0) {
-    return '';
-  }
-  const b: number = text.indexOf(endTag, a + startTag.length);
-  if (b < 0) {
-    return '';
-  }
-  return text.substring(a + startTag.length, b).trim();
 }
 
 function normProto(v: string): string {

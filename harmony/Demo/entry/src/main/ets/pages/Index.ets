@@ -23,7 +23,7 @@ import { prepareKernelConfig, trimKernelLogs, getKernelLogLevel, setKernelLogLev
   KERNEL_REF1ND, KERNEL_OFFICIAL, KernelApi, readClashSecret } from '../common/KernelConfig';
 import { SubItem, loadSubscriptions, saveSubscriptions, buildSubscriptionConfig,
   completeSubscriptionConfig, renderSubscriptionConfig, downloadSubscription, writeProviderFile, providerFilePath, fetchSubscriptionUsage, parseSubscriptionUsage, SubUsage,
-  formatBytes, parseNodeLinks, buildStaticSubscriptionConfig, sanitizeTag, normalizeInterval,
+  formatBytes, parseNodeLinks, buildStaticSubscriptionConfig, sanitizeTag, normalizeInterval, looksLikeProviderNodes,
   applyUsageSnapshot, cleanupSubscriptionFiles, firstInvalidGroupDefault } from '../common/Subscriptions';
 import { downloadOvpnText, convertOvpnToSingBoxConfig, isOvpnText, resolveOvpnHosts } from '../common/OvpnImport';
 import { VpnStateInfo, readVpnState, isVpnDesired, writeVpnDesired, isUiBackground,
@@ -8734,12 +8734,14 @@ struct Index {
       if (filesDir !== this.ctxDir()) { throw new Error('内核已切换，请重新添加订阅'); }
       // PR: 按订阅模式（nodes / full）+ 内核类型统一渲染（官方内核为静态 outbounds）。
       const text: string = renderSubscriptionConfig(template, filesDir, item, content, this.isOfficialKernel());
-      // reF1nd 内核走 local provider，渲染阶段不会解析订阅原文：写盘前补一次结构化校验，
-      // 避免 HTML 错误页/乱码原文被当作成功订阅写入（官方内核已在 render 内校验）。
-      const trimmedContent: string = content.trim();
-      if (item.mode !== 'full' && !this.isOfficialKernel() && trimmedContent.length > 0) {
+      // reF1nd 内核走 local provider，渲染阶段不会解析订阅原文：写盘前做一次结构化校验，
+      // 避免 HTML 错误页/乱码原文/空内容被当作成功订阅写入。
+      // 内核本地 provider 支持 sing-box JSON、Clash YAML、SIP008 与原始链接（vless/vmess/trojan/ss/
+      // hysteria2/tuic/anytls…），looksLikeProviderNodes 按同一口径判断；旧校验只看 parseNodeLinks
+      // 能解析的 3 种，把 Clash YAML / SIP008 / 纯 vmess 链接订阅误判为无节点（r23 修复）。
+      if (item.mode !== 'full' && !this.isOfficialKernel()) {
         const parsedNodes: Record<string, Object>[] = parseNodeLinks(content);
-        if (parsedNodes.length === 0) {
+        if (parsedNodes.length === 0 && !looksLikeProviderNodes(content)) {
           throw new Error('订阅内容中没有可解析的节点（请检查链接或订阅格式）');
         }
       }
@@ -8961,9 +8963,9 @@ struct Index {
       if (providerOnly) {
         // 纯 provider 热更新不重新渲染配置，但同样要校验下载内容确实是可解析的节点：
         // 否则 HTTP 200 的网页/乱码/空 base64 会直接把原本可用的 provider 覆盖掉，内核重载后节点清空，
-        // 界面却提示「已更新」。与新增订阅走同一口径（parseNodeLinks 至少 1 个节点），不通过则抛错→回滚。
+        // 界面却提示「已更新」。与新增订阅走同一口径（parseNodeLinks + looksLikeProviderNodes），不通过则抛错→回滚。
         const parsedNodes: Record<string, Object>[] = parseNodeLinks(content);
-        if (parsedNodes.length === 0) {
+        if (parsedNodes.length === 0 && !looksLikeProviderNodes(content)) {
           throw new Error('订阅内容中没有可解析的节点（请检查链接或订阅格式）；已保留旧节点');
         }
       }

@@ -1330,9 +1330,141 @@ export function cleanupSubscriptionFiles(filesDir: string, removed: SubItem[], k
   return errors.join('; ');
 }
 
+// 官方内核（1.15.0-beta.4，include/registry.go）真正能创建可用的节点出站类型。
+// 刻意不收：shadowsocksr / wireguard（旧 outbound 只剩启动即报错的桩）、naive（本构建未开 with_naive_outbound）、
+// loadbalance / pass（reF1nd 专有组）、selector / urltest / direct / block / dns（组与特殊出站）。
+// 旧实现只跳过 5 种，机场 JSON 里混一个 SSR / WireGuard 旧节点就会让整份静态配置启动失败。
+const KERNEL_NODE_TYPES: string[] = ['vless', 'vmess', 'trojan', 'shadowsocks', 'socks', 'http',
+  'shadowtls', 'anytls', 'snell', 'hysteria', 'hysteria2', 'tuic', 'ssh'];
+
+// v2ray transport type：kcp / xhttp 等内核不认识 → "unknown transport type" 整份失败；quic 还要求启用 TLS。
+const KERNEL_TRANSPORT_TYPES: string[] = ['ws', 'grpc', 'http', 'httpupgrade', 'quic'];
+
+/**
+ * 清理机场 sing-box JSON 里带回来的出站节点：只修正会让内核拒绝**整份**配置的字段，
+ * 正常值一律原样保留。返回 false 表示节点无法安全修正，调用方跳过该节点。
+ */
+function sanitizeJsonNode(o: Record<string, Object>, type: string): boolean {
+  const rawServer: Object | undefined = o['server'];
+  if (rawServer !== undefined && rawServer !== null) {
+    if (typeof rawServer !== 'string') {
+      return false;
+    }
+    const sv: string = (rawServer as string).trim();
+    if (!isValidServer(sv)) {
+      return false;
+    }
+    o['server'] = sv;
+  }
+  const rawPort: Object | undefined = o['server_port'];
+  if (rawPort !== undefined && rawPort !== null) {
+    let p: number = NaN;
+    if (typeof rawPort === 'number') {
+      p = rawPort as number;
+    } else if (typeof rawPort === 'string') {
+      p = parsePortStrict((rawPort as string).trim());
+    }
+    if (Number.isNaN(p) || p < 1 || p > 65535 || Math.floor(p) !== p) {
+      return false;
+    }
+    o['server_port'] = p;
+  }
+  if (type === 'vless' && o['flow'] !== undefined && o['flow'] !== null) {
+    o['flow'] = normalizeVlessFlow(o['flow'].toString());
+  }
+  const trRaw: Object | undefined = o['transport'];
+  if (trRaw !== undefined && trRaw !== null) {
+    const tr: Record<string, Object> | undefined = jsonObject(trRaw);
+    if (tr === undefined) {
+      return false;
+    }
+    const tRaw: Object | undefined = tr['type'];
+    if (tRaw !== undefined && tRaw !== null) {
+      const t: string = tRaw.toString().trim().toLowerCase();
+      if (t.length === 0) {
+        tr['type'] = '';
+      } else {
+        if (KERNEL_TRANSPORT_TYPES.indexOf(t) < 0) {
+          return false;
+        }
+        tr['type'] = t;
+        if (t === 'quic') {
+          const tlsChk: Record<string, Object> | undefined = jsonObject(o['tls']);
+          if (tlsChk === undefined || tlsChk['enabled'] !== true) {
+            return false;
+          }
+        }
+      }
+    }
+    const pathRaw: Object | undefined = tr['path'];
+    if (pathRaw !== undefined && pathRaw !== null && typeof pathRaw === 'string') {
+      tr['path'] = sanitizeTransportPath(pathRaw as string);
+    }
+  }
+  const tlsRaw: Object | undefined = o['tls'];
+  if (tlsRaw === undefined || tlsRaw === null) {
+    return true;
+  }
+  const tls: Record<string, Object> | undefined = jsonObject(tlsRaw);
+  if (tls === undefined) {
+    return false;
+  }
+  // uTLS 指纹：非法值写成 'chrome'（内核默认指纹），否则报 unknown uTLS fingerprint 拒绝整份配置。
+  const utlsRaw: Object | undefined = tls['utls'];
+  let utls: Record<string, Object> | undefined = jsonObject(utlsRaw);
+  if (utlsRaw !== undefined && utlsRaw !== null && utls === undefined) {
+    utls = {};
+    tls['utls'] = utls;
+  }
+  if (utls !== undefined) {
+    const fpRaw: Object | undefined = utls['fingerprint'];
+    if (fpRaw !== undefined && fpRaw !== null) {
+      const fp: string = typeof fpRaw === 'string' ? normalizeUtlsFingerprint(fpRaw as string) : '';
+      utls['fingerprint'] = fp.length > 0 ? fp : 'chrome';
+    }
+  }
+  // reality：公钥 / short_id 非法时内核报 decode public_key / decode short_id / invalid short_id。
+  const realityRaw: Object | undefined = tls['reality'];
+  let reality: Record<string, Object> | undefined = jsonObject(realityRaw);
+  if (realityRaw !== undefined && realityRaw !== null && reality === undefined) {
+    reality = {};
+    reality['enabled'] = false;
+    tls['reality'] = reality;
+  }
+  if (reality !== undefined && reality['enabled'] === true) {
+    const pbk: string = normalizeRealityPublicKey((reality['public_key'] ?? '').toString());
+    if (pbk.length === 0) {
+      // 公钥不合法就不能启用 reality：关掉比留着让内核拒整份配置好（节点降级为普通 TLS）。
+      reality['enabled'] = false;
+    } else {
+      reality['public_key'] = pbk;
+      const sidRaw: Object | undefined = reality['short_id'];
+      if (sidRaw !== undefined && sidRaw !== null && sidRaw.toString().trim().length > 0) {
+        // 非法 short_id 写空串 = 不启用 short id（空串内核接受；原值会让内核拒绝整份配置）。
+        reality['short_id'] = normalizeRealityShortId(sidRaw.toString());
+      }
+      // reality 强制要求启用 uTLS（否则 uTLS is required by reality client）。
+      if (utls === undefined) {
+        const u: Record<string, Object> = {};
+        u['enabled'] = true;
+        u['fingerprint'] = 'chrome';
+        tls['utls'] = u;
+      } else {
+        utls['enabled'] = true;
+        const fpNow: Object | undefined = utls['fingerprint'];
+        if (fpNow === undefined || fpNow === null || fpNow.toString().length === 0) {
+          utls['fingerprint'] = 'chrome';
+        }
+      }
+    }
+  }
+  return true;
+}
+
 /**
  * 解析订阅内容里的节点链接（vless:// / trojan:// / ss://），返回 sing-box outbound 数组。
  * 官方内核不支持 providers，只能把节点展开成静态 outbounds。
+ * 另外兼容两类 JSON 订阅：整份 sing-box 配置（取 outbounds）与 SIP008（servers 数组）。
  */
 export function parseNodeLinks(raw: string): Record<string, Object>[] {
   let text: string = raw.trim();
@@ -1375,11 +1507,46 @@ export function parseNodeLinks(raw: string): Record<string, Object>[] {
           }
           o['type'] = type;
           o['tag'] = tag;
-          if (type === 'selector' || type === 'urltest' || type === 'direct' ||
-            type === 'block' || type === 'dns') {
+          if (KERNEL_NODE_TYPES.indexOf(type) < 0) {
+            continue;
+          }
+          if (!sanitizeJsonNode(o, type)) {
             continue;
           }
           nodes.push(o);
+        }
+        // SIP008（shadowsocks 官方订阅 JSON：{"servers":[{server,server_port,password,method,remarks}]}）：
+        // 旧实现当作无节点直接丢弃；这里转成与 ss:// 解析结果完全同构的 shadowsocks 出站。
+        if (nodes.length === 0) {
+          const serversRaw: Object | undefined = cfg['servers'];
+          if (serversRaw !== undefined && serversRaw !== null && Array.isArray(serversRaw)) {
+            const servers: Object[] = serversRaw as Object[];
+            for (let i = 0; i < servers.length; i++) {
+              const s: Record<string, Object> | undefined = jsonObject(servers[i]);
+              if (s === undefined) {
+                continue;
+              }
+              const host: string = field(s, 'server').trim();
+              const port: number = parsePortStrict(field(s, 'server_port').trim());
+              const method: string = normalizeSsMethod(field(s, 'method'));
+              const password: string = field(s, 'password');
+              if (!isValidServer(host) || !isValidPort(port) || method.length === 0 ||
+                !isValidSsPassword(method, password)) {
+                continue;
+              }
+              const remarks: string = field(s, 'remarks').trim();
+              const sid: string = field(s, 'id').trim();
+              const nm: string = remarks.length > 0 ? remarks : (sid.length > 0 ? sid : ('节点' + (nodes.length + 1)));
+              const so: Record<string, Object> = {};
+              so['type'] = 'shadowsocks';
+              so['tag'] = nm;
+              so['server'] = host;
+              so['server_port'] = port;
+              so['method'] = method;
+              so['password'] = password;
+              nodes.push(so);
+            }
+          }
         }
         if (nodes.length > 0) {
           return nodes;
@@ -1557,6 +1724,49 @@ function safeDecode(text: string): string {
   }
 }
 
+function isHexCode(c: number): boolean {
+  return (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66) || (c >= 0x41 && c <= 0x46);
+}
+
+/**
+ * 清理节点传输的 path：内核在创建 ws / http / httpupgrade 出站时会调用 badhttp.URLSetPath
+ * （net/url.URL.setPath 的 linkname，见 common/badhttp/badhttp.go）。path 里只要有畸形的百分号编码
+ * （单独的 '%'、'%zz'、末尾 '%A'）就会报 "parse path" 并拒绝**整份**配置。
+ * 这里把不成对的 '%' 转义成 '%25'，合法 %XX 原样保留；同时去掉首尾空白。
+ */
+function sanitizeTransportPath(raw: string): string {
+  const v: string = raw.trim();
+  let out: string = '';
+  for (let i = 0; i < v.length; i++) {
+    const ch: string = v.charAt(i);
+    if (ch === '%') {
+      if (i + 2 < v.length && isHexCode(v.charCodeAt(i + 1)) && isHexCode(v.charCodeAt(i + 2))) {
+        out += v.substring(i, i + 3);
+        i += 2;
+      } else {
+        out += '%25';
+      }
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+/**
+ * VLESS flow 规整：官方内核 vless.NewClient 只接受 "" 和 "xtls-rprx-vision"，
+ * 其它值（含 xtls-rprx-vision-udp443 / xtls-rprx-direct）会报 "unknown flow: xxx" 拒绝整份配置。
+ * Xray 的 "xtls-rprx-vision-udp443" 只是客户端路由提示，实际发送的 flow 就是 "xtls-rprx-vision"，
+ * 这里统一映射过去，其它值一律视为未指定（不写 flow 字段）。
+ */
+function normalizeVlessFlow(raw: string): string {
+  const v: string = raw.trim().toLowerCase();
+  if (v === 'xtls-rprx-vision' || v === 'xtls-rprx-vision-udp443') {
+    return 'xtls-rprx-vision';
+  }
+  return '';
+}
+
 /**
  * outbound.server 合法性。
  *
@@ -1663,9 +1873,17 @@ function decodeBase64(text: string): string {
 const UTLS_FINGERPRINTS: string[] = ['chrome', 'firefox', 'edge', 'safari', '360', 'qq', 'ios', 'android',
   'random', 'randomized'];
 
+// 内核 getFingerprint 里仍接受的旧版 Chrome 系指纹名（utls_client.go 1.15.0-beta.4 里这 5 个 case
+// 直接 fallthrough 到 HelloChrome_Auto）。显式规整成 'chrome'：语义与内核一致，也不依赖内核是否保留别名。
+const UTLS_LEGACY_CHROME: string[] = ['chrome_psk', 'chrome_psk_shuffle', 'chrome_padding_psk_shuffle',
+  'chrome_pq', 'chrome_pq_psk'];
+
 /** 返回内核认识的小写指纹名；空串/不认识一律返回 ''（调用方按「没给指纹」处理）。 */
 function normalizeUtlsFingerprint(raw: string): string {
   const v: string = raw.trim().toLowerCase();
+  if (UTLS_LEGACY_CHROME.indexOf(v) >= 0) {
+    return 'chrome';
+  }
   return UTLS_FINGERPRINTS.indexOf(v) >= 0 ? v : '';
 }
 
@@ -1736,8 +1954,9 @@ function parseVlessLink(line: string, n: number): Record<string, Object> | null 
   o['uuid'] = uuid;
 
   // VLESS flow（如 xtls-rprx-vision）：Reality+Vision 节点必需。旧实现丢弃 flow → 握手/协议校验失败。
-  const flow: string = (params.get('flow') ?? '').trim().toLowerCase();
-  if (flow === 'xtls-rprx-vision') {
+  // xtls-rprx-vision-udp443 是 Xray 的等价别名，规整成内核唯一接受的 xtls-rprx-vision。
+  const flow: string = normalizeVlessFlow(params.get('flow') ?? '');
+  if (flow.length > 0) {
     o['flow'] = flow;
   }
 
@@ -1762,7 +1981,7 @@ function parseVlessLink(line: string, n: number): Record<string, Object> | null 
     if (insecureRaw.length === 0) {
       insecureRaw = params.get('skip-cert-verify') ?? '';
     }
-    insecureRaw = insecureRaw.toLowerCase();
+    insecureRaw = insecureRaw.trim().toLowerCase();
     if (insecureRaw === '1' || insecureRaw === 'true') {
       tls['insecure'] = true;
     }
@@ -1825,7 +2044,7 @@ function buildLinkTransport(params: Map<string, string>): Record<string, Object>
   // network= 是旧写法（许多面板对 vless 用 type=、对 trojan 用 peer/host，个别用 network=），两者都认，type 优先。
   const rawType: string = params.get('type') ?? params.get('network') ?? 'tcp';
   const netType: string = rawType.trim().toLowerCase();
-  const pathRaw: string = (params.get('path') ?? '').trim();
+  const pathRaw: string = sanitizeTransportPath(params.get('path') ?? '');
   const host: string = (params.get('host') ?? '').trim();
   if (netType === 'ws') {
     const transport: Record<string, Object> = {};
@@ -1969,6 +2188,68 @@ function isPlausibleSsMethod(method: string): boolean {
   return true;
 }
 
+// sing-box 内核（sing-shadowsocks2 v0.2.2）注册的全部 method：none + shadowstream 9 种 +
+// shadowaead 5 种 + shadowaead_2022 3 种，共 18 种。CreateMethod 遇到名单外的名字会直接返回
+// "unknown method: xxx"，出站创建失败 → 整份配置启动失败（旧实现只做 ASCII 检查，任何拼错/停用方法都放行）。
+const SS_METHODS: string[] = ['none',
+  'aes-128-ctr', 'aes-192-ctr', 'aes-256-ctr', 'aes-128-cfb', 'aes-192-cfb', 'aes-256-cfb',
+  'rc4-md5', 'chacha20-ietf', 'xchacha20',
+  'aes-128-gcm', 'aes-192-gcm', 'aes-256-gcm', 'chacha20-ietf-poly1305', 'xchacha20-ietf-poly1305',
+  '2022-blake3-aes-128-gcm', '2022-blake3-aes-256-gcm', '2022-blake3-chacha20-poly1305'];
+
+/** 返回内核真正支持的 method（小写）；名单外返回 ''。 */
+function normalizeSsMethod(raw: string): string {
+  const v: string = raw.trim().toLowerCase();
+  return SS_METHODS.indexOf(v) >= 0 ? v : '';
+}
+
+/**
+ * 2022-blake3 的 PSK：必须 StdEncoding base64（带 '=' 填充）、解码后长度等于盐长度；
+ * 多把密钥用 ':' 分隔。内核 NewMethod 对非法 base64 / 长度不对报 decode key / bad key length，
+ * chacha20-poly1305 还不允许多把密钥（ErrNoEIH）——都会让整份配置起不来。
+ */
+function isValidSs2022Key(password: string, method: string): boolean {
+  const keyBytes: number = method === '2022-blake3-aes-128-gcm' ? 16 : 32;
+  const parts: string[] = password.split(':');
+  if (parts.length === 0) {
+    return false;
+  }
+  if (method === '2022-blake3-chacha20-poly1305' && parts.length > 1) {
+    return false;
+  }
+  for (let i = 0; i < parts.length; i++) {
+    const seg: string = parts[i];
+    if (seg.length === 0 || seg.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(seg)) {
+      return false;
+    }
+    let pad: number = 0;
+    if (seg.endsWith('==')) {
+      pad = 2;
+    } else if (seg.endsWith('=')) {
+      pad = 1;
+    }
+    const bytes: number = seg.length / 4 * 3 - pad;
+    if (bytes !== keyBytes) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** 内核 NewMethod 除 none 外都要求非空密码；2022 系还要求密钥格式/长度正确，否则报错拒绝整份配置。 */
+function isValidSsPassword(method: string, password: string): boolean {
+  if (method === 'none') {
+    return true;
+  }
+  if (password.length === 0) {
+    return false;
+  }
+  if (method.indexOf('2022-blake3-') === 0) {
+    return isValidSs2022Key(password, method);
+  }
+  return true;
+}
+
 /**
  * ss:// 的三种常见形态：
  *   SIP002：ss://base64(method:password)@host:port?plugin=...#name
@@ -2031,9 +2312,11 @@ function parseShadowsocksLink(line: string, n: number): Record<string, Object> |
     password = decoded.substring(sep + 1, at2);
     hostPort = decoded.substring(at2 + 1);
   }
-  if (method.length === 0 || hostPort.length === 0 || !isPlausibleSsMethod(method)) {
+  const normMethod: string = normalizeSsMethod(method);
+  if (hostPort.length === 0 || normMethod.length === 0 || !isValidSsPassword(normMethod, password)) {
     return null;
   }
+  method = normMethod;
   const hp: string[] = splitHostPort(hostPort, 8388);
   if (!isValidServer(hp[0])) {
     return null;
@@ -2189,11 +2472,13 @@ export function buildStaticSubscriptionConfig(templateText: string, nodes: Recor
     used.push(autoTag);
   }
   const tags: string[] = [];
+  const origTagMap: Record<string, string> = {};
   for (let i = 0; i < nodes.length; i++) {
     // 订阅里同名节点极常见（多协议都叫 HK-01）：tag 重复会让 sing-box
     // 在配置校验阶段直接报 duplicate outbound tag，整份订阅都起不来
     const rawTag: Object | undefined = nodes[i]['tag'];
-    let tag: string = rawTag === undefined || rawTag === null ? '' : rawTag.toString().trim();
+    const origTag: string = rawTag === undefined || rawTag === null ? '' : rawTag.toString().trim();
+    let tag: string = origTag;
     if (tag.length === 0) {
       tag = '节点' + (i + 1);
     }
@@ -2205,6 +2490,12 @@ export function buildStaticSubscriptionConfig(templateText: string, nodes: Recor
     }
     used.push(candidate);
     nodes[i]['tag'] = candidate;
+    if (origTag.length > 0) {
+      const existed: string | undefined = origTagMap[origTag];
+      if (existed === undefined) {
+        origTagMap[origTag] = candidate;
+      }
+    }
     tags.push(candidate);
   }
   for (let i = 0; i < src.length; i++) {
@@ -2304,6 +2595,28 @@ export function buildStaticSubscriptionConfig(templateText: string, nodes: Recor
         holder[key] = autoTag;
       }
     };
+  // 节点自带 dialer detour：内核 InitializeDetour 找不到目标会报 "outbound detour not found: xxx" 拒整份配置。
+  // 目标被过滤/改名时：能映射到改名后的保留节点就改写，否则清空成 ''（内核按无 detour 处理）。
+  for (let i = 0; i < nodes.length; i++) {
+    const dRaw: Object | undefined = nodes[i]['detour'];
+    if (dRaw === undefined || dRaw === null) {
+      continue;
+    }
+    const d: string = dRaw.toString().trim();
+    if (d.length === 0) {
+      continue;
+    }
+    if (validTags.indexOf(d) >= 0) {
+      nodes[i]['detour'] = d;
+      continue;
+    }
+    const mappedDetour: string | undefined = origTagMap[d];
+    if (mappedDetour !== undefined && validTags.indexOf(mappedDetour) >= 0) {
+      nodes[i]['detour'] = mappedDetour;
+    } else {
+      nodes[i]['detour'] = '';
+    }
+  }
   if (routeRec !== undefined) {
     remapMissing(routeRec, 'final');
     for (let i = 0; i < ruleRecs.length; i++) {
@@ -2366,4 +2679,145 @@ export function renderSubscriptionConfig(template: string, directory: string, it
     return buildStaticSubscriptionConfig(template, nodes);
   }
   return buildSubscriptionConfig(template, directory, item);
+}
+
+// reF1nd 本地 provider（provider/parser/parser.go）支持原始链接的 scheme：
+// vless/vmess/trojan/ss/hysteria/hysteria2/hy2/tuic/anytls（ParseSubscriptionLink）。
+const PROVIDER_LINK_SCHEMES: string[] = ['vless://', 'vmess://', 'trojan://', 'ss://', 'hysteria://',
+  'hysteria2://', 'hy2://', 'tuic://', 'anytls://'];
+
+// Clash YAML 里内核 provider/parser/clash.go 能构建为 outbound / endpoint 的 proxy type。
+const CLASH_PROXY_TYPE_RX: RegExp = /(?:^|[\s{,])type\s*:\s*['"]?(ss|tuic|vmess|vless|socks5|http|trojan|hysteria2|hysteria|ssh|snell|anytls|wireguard|tailscale)\b/i;
+
+function hasProviderLink(text: string): boolean {
+  const lines: string[] = text.split('\r').join('\n').split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line: string = lines[i].trim().toLowerCase();
+    for (let j = 0; j < PROVIDER_LINK_SCHEMES.length; j++) {
+      if (line.startsWith(PROVIDER_LINK_SCHEMES[j])) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function looksLikeClashProxies(text: string): boolean {
+  const lines: string[] = text.split('\r').join('\n').split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const head: RegExpExecArray | null = /^proxies\s*:\s*(.*)$/.exec(lines[i]);
+    if (head === null) {
+      continue;
+    }
+    const inline: string = head[1].trim();
+    if (inline.length > 0) {
+      return CLASH_PROXY_TYPE_RX.test(inline);
+    }
+    for (let j = i + 1; j < lines.length; j++) {
+      const l: string = lines[j];
+      const trimmed: string = l.trim();
+      if (trimmed.length === 0 || trimmed.startsWith('#')) {
+        continue;
+      }
+      if (l.charAt(0) !== ' ' && l.charAt(0) !== '\t') {
+        break; // 下一个顶层键：proxies 段结束
+      }
+      if (CLASH_PROXY_TYPE_RX.test(l)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+/**
+ * reF1nd 内核本地 provider（provider/parser/parser.go）实际支持 4 种订阅格式：
+ *   sing-box JSON（outbounds/endpoints）、Clash YAML（proxies:）、SIP008（servers:）、
+ *   原始链接（vless/vmess/trojan/ss/hysteria/hysteria2/hy2/tuic/anytls，可 base64 包裹）。
+ * 旧校验只认 parseNodeLinks 能解析的 3 种（sing-box JSON + vless/trojan/ss 链接），
+ * 导致 Clash YAML、SIP008、纯 vmess/hysteria2/tuic 链接订阅在 reF1nd 节点模式下被误判为
+ * 「没有可解析的节点」，尽管内核本身完全能解析（r23 修复）。
+ * 这里按内核真实支持的格式做语法级判断：至少能解析出 1 个节点才算通过。
+ */
+export function looksLikeProviderNodes(raw: string): boolean {
+  if (parseNodeLinks(raw).length > 0) {
+    return true;
+  }
+  const text: string = raw.trim();
+  if (text.length === 0) {
+    return false;
+  }
+  if (text.startsWith('{')) {
+    try {
+      const parsed: Object = JSON.parse(text) as Object;
+      const obj: Record<string, Object> | undefined = jsonObject(parsed);
+      if (obj !== undefined) {
+        // SIP008：至少一个 method/password 合法的 server
+        const serversRaw: Object | undefined = obj['servers'];
+        if (serversRaw !== undefined && serversRaw !== null && Array.isArray(serversRaw)) {
+          const servers: Object[] = serversRaw as Object[];
+          for (let i = 0; i < servers.length; i++) {
+            const s: Record<string, Object> | undefined = jsonObject(servers[i]);
+            if (s === undefined) {
+              continue;
+            }
+            const sm: string = normalizeSsMethod(field(s, 'method'));
+            if (isValidServer(field(s, 'server').trim()) && sm.length > 0 &&
+              isValidSsPassword(sm, field(s, 'password'))) {
+              return true;
+            }
+          }
+        }
+        // sing-box JSON：outbounds / endpoints 里至少一个内核认识的节点/端点（含 wireguard、tailscale 等端点）
+        const arrs: Object[] = [];
+        const obRaw: Object | undefined = obj['outbounds'];
+        if (obRaw !== undefined && obRaw !== null && Array.isArray(obRaw)) {
+          const arr: Object[] = obRaw as Object[];
+          for (let i = 0; i < arr.length; i++) {
+            arrs.push(arr[i]);
+          }
+        }
+        const epRaw: Object | undefined = obj['endpoints'];
+        if (epRaw !== undefined && epRaw !== null && Array.isArray(epRaw)) {
+          const arr: Object[] = epRaw as Object[];
+          for (let i = 0; i < arr.length; i++) {
+            arrs.push(arr[i]);
+          }
+        }
+        for (let i = 0; i < arrs.length; i++) {
+          const o: Record<string, Object> | undefined = jsonObject(arrs[i]);
+          if (o === undefined) {
+            continue;
+          }
+          const tp: string = field(o, 'type').trim().toLowerCase();
+          const tg: string = field(o, 'tag').trim();
+          if (tp.length === 0 || tg.length === 0) {
+            continue;
+          }
+          if (tp === 'selector' || tp === 'urltest' || tp === 'direct' || tp === 'block' ||
+            tp === 'dns' || tp === 'loadbalance' || tp === 'pass') {
+            continue;
+          }
+          return true;
+        }
+      }
+    } catch (e) {
+      // 不是合法 JSON：继续按链接 / YAML 判断
+    }
+  }
+  if (hasProviderLink(text)) {
+    return true;
+  }
+  if (text.indexOf('://') < 0) {
+    try {
+      const compact: string = text.split('\n').join('').split('\r').join('').split(' ').join('');
+      if (hasProviderLink(decodeUtf8Bytes(compact))) {
+        return true;
+      }
+    } catch (e) {
+      // 不是 base64
+    }
+  }
+  return looksLikeClashProxies(text);
 }

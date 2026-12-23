@@ -205,9 +205,10 @@ export default class EntryAbility extends UIAbility {
    *
    * 后台场景下最常见的一种「被自杀」是：整机内存紧张，系统先杀大内存应用。
    * 本应用的大头在 VPN 扩展进程（Go 内核），主进程这边能做的很有限，但至少可以：
-   *   1. 主动放弃可重建的缓存（避免成为被清理的候选）；
-   *   2. 在临界级别把「界面在后台」标记刷一次，让扩展立刻进入低频模式，降低整体占用；
-   *   3. 把内存压力写进日志，便于事后判断「VPN 是被系统杀掉的」还是「自己崩的」。
+   *   1. 通知界面释放可重建的缓存（日志行等），避免主进程成为被清理的候选；
+   *   2. 在后台低内存/临界级别把「界面在后台」标记刷一次，让扩展立刻进入低频模式；
+   *   3. 确保看门狗在位（内存压力下界面进程最可能被回收）；
+   *   4. 把内存压力写进日志，便于事后判断「VPN 是被系统杀掉的」还是「自己崩的」。
    * 注意：不能在这里停 VPN —— 用户要的是隧道持续可用。
    */
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
@@ -217,7 +218,16 @@ export default class EntryAbility extends UIAbility {
     } catch (e) {
       // 忽略
     }
-    if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL) {
+    // 通知界面释放可重建缓存：AppStorage 值变化会触发页面的 @Watch 处理，
+    // 页面隐藏（tick 已停）时也仍然生效 —— 后台低内存恰是主进程最危险的时候。
+    try {
+      AppStorage.setOrCreate('tailscaleMemPressure', Date.now().toString() + '.' + level.toString());
+    } catch (e) {
+      // 忽略
+    }
+    const backgroundLow: boolean = level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW ||
+      level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_CRITICAL;
+    if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL || backgroundLow) {
       // 临界：立刻让扩展降频，并确保看门狗在位（内存压力下界面进程最可能被回收）
       try {
         if (!this.foreground) {

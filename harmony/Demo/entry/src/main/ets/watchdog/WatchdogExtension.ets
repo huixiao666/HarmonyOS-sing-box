@@ -6,9 +6,30 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { readVpnState, isVpnDesired, vpnDesiredAt, VpnStateInfo,
   VPN_PHASE_RUNNING, VPN_PHASE_STARTING, VPN_PHASE_FAILED } from '../common/VpnState';
 import { watchdogLog, consumeRestartBudget, restartBudgetLeft, clearAllRestartBudget } from '../common/Resilience';
+import { buildChainWorkInfo, stopChainWork } from '../common/WatchdogWork';
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'Watchdog';
+
+/**
+ * 链式快速任务的间隔（第 31 轮）：
+ *   - ALIVE：隧道健康时 10 分钟一拍 —— 界面进程已被回收、且扩展随后死亡时，
+ *     最坏 10 分钟内被看门狗重新拉起（循环任务最多要等 2 小时，用户感知就是
+ *     「VPN 关了，切回 App 才恢复」）。
+ *   - RESTART / FAILED_FRESH：刚发起重拉或扩展处于可重试失败时 5 分钟一拍，
+ *     尽快确认重拉结果。
+ *   - GRACE / BUDGET：刚开 VPN 的冷却窗口 / 重连预算耗尽时 30 分钟一拍。
+ *   - PERMANENT：配置性永久失败，重试无用，2 小时一拍，把决定权交回用户。
+ */
+const CHAIN_ALIVE_MS: number = 10 * 60 * 1000;
+const CHAIN_RESTART_MS: number = 5 * 60 * 1000;
+const CHAIN_FAILED_FRESH_MS: number = 5 * 60 * 1000;
+const CHAIN_GRACE_MS: number = 30 * 60 * 1000;
+const CHAIN_BUDGET_MS: number = 30 * 60 * 1000;
+const CHAIN_PERMANENT_MS: number = 120 * 60 * 1000;
+
+/** checkAndHeal 的判定分类，直接决定下一拍链式任务的间隔 */
+type HealCategory = 'stop' | 'grace' | 'alive' | 'failed-fresh' | 'permanent' | 'budget' | 'restart';
 
 /**
  * 后台看门狗扩展。
@@ -19,11 +40,16 @@ const TAG: string = 'Watchdog';
  *   vpn-desired.json 仍然是 true，但 VPN 扩展可能已经被清理，表现为
  *   「下拉状态栏还有钥匙图标、实际全部断网」，并且永远不会自己恢复。
  *
- * 这个扩展由 workScheduler 定时唤醒（循环任务，系统要求间隔 ≥ 2 小时），
- * 每次醒来做三件事：
+ * 这个扩展由 workScheduler 定时唤醒，每次醒来做三件事：
  *   1. 读 vpn-state.json 心跳，判断扩展/内核是否还活着；
  *   2. 若用户期望 VPN 开着（vpn-desired.json = true）但隧道已死 → 重新拉起 VPN 扩展；
  *   3. 用持久化预算限制频率，避免「一起来就崩」的死循环把电量耗光。
+ *
+ * 调度方式（第 31 轮起）：
+ *   - 循环任务（2 小时，系统约束的最小间隔）作为兜底；
+ *   - 链式快速任务：每次 tick 结束后按判定结果自调度下一拍（见文件头常量），
+ *     隧道健康时 10 分钟一拍。界面进程被系统回收后，若 VPN 扩展随后死亡，
+ *     最多约 10 分钟就会被自动重新拉起 —— 而不是等 2 小时或用户切回 App。
  *
  * 它不常驻、不做长时间工作（onWorkStart 里最多等几秒），因此不会拖累功耗。
  */
@@ -35,7 +61,16 @@ export default class WatchdogExtension extends WorkSchedulerExtensionAbility {
       return;
     }
     watchdogLog(dir, 'watchdog tick (workId=' + workInfo.workId + ')');
-    this.checkAndHeal(dir);
+    let category: HealCategory = 'alive';
+    try {
+      category = this.checkAndHeal(dir);
+    } catch (e) {
+      // 判定过程出现意外（如状态文件半截）：宁可下一拍再来，也不能让链式任务断掉
+      watchdogLog(dir, 'checkAndHeal exception: ' + (e as Error).message + ', keep chain alive');
+      category = 'restart';
+    }
+    // 每次醒来都重排下一拍：链式任务因此持续存在，直到用户关掉 VPN（category=stop）
+    this.scheduleNext(dir, category);
   }
 
   onWorkStop(workInfo: workScheduler.WorkInfo): void {
@@ -65,13 +100,14 @@ export default class WatchdogExtension extends WorkSchedulerExtensionAbility {
   /**
    * 核心判定。这里刻意「宁可不动」：只有明确证据表明隧道已死才重连，
    * 否则会干扰正在正常工作的扩展（比如内核启动中、系统刚切网）。
+   * 返回值分类本次判定的结果，供 onWorkStart 决定下一拍链式任务的间隔。
    */
-  private checkAndHeal(dir: string): void {
+  private checkAndHeal(dir: string): HealCategory {
     // 用户已经关掉 VPN：什么都不做，顺手把预算清掉
     if (!isVpnDesired(dir)) {
       watchdogLog(dir, 'desired=off, nothing to do');
       clearAllRestartBudget(dir);
-      return;
+      return 'stop';
     }
     const now: number = Date.now();
     // 刚开启 VPN 的冷却窗口：workScheduler 的首次触发可能紧接着注册发生
@@ -80,7 +116,7 @@ export default class WatchdogExtension extends WorkSchedulerExtensionAbility {
     const desiredAt: number = vpnDesiredAt(dir);
     if (desiredAt > 0 && now - desiredAt < 60000) {
       watchdogLog(dir, 'desired set ' + (now - desiredAt) + 'ms ago, give extension a grace period');
-      return;
+      return 'grace';
     }
     // vpn-state.json 在内核子目录（<filesDir>/<ref1nd|official>/），不在 filesDir 根！
     // 以前直接 readVpnState(dir) 永远读到 null → 健康隧道也会被当成「已死」每 2 小时重拉一次。
@@ -90,7 +126,7 @@ export default class WatchdogExtension extends WorkSchedulerExtensionAbility {
       // 心跳新鲜且处于 running/starting：隧道活着，不干预
       if (age <= 30000 && (info.phase === VPN_PHASE_RUNNING || info.phase === VPN_PHASE_STARTING)) {
         watchdogLog(dir, 'alive: phase=' + info.phase + ' age=' + age + 'ms, skip');
-        return;
+        return 'alive';
       }
       // 明确 failed：先分辨是「可重试的临时故障」还是「配置本身有问题」。
       // 后者（配置解析失败、内核创建失败）重拉一百次也一样失败，只会白白耗电，
@@ -99,7 +135,7 @@ export default class WatchdogExtension extends WorkSchedulerExtensionAbility {
         if (this.isPermanentFailure(info.msg)) {
           watchdogLog(dir, 'phase=failed with permanent error (' + info.msg + '), giving up');
           clearAllRestartBudget(dir);
-          return;
+          return 'permanent';
         }
         // 注意：failed 期间扩展每 2 秒还在写心跳（ts 永远是新的），
         // 所以失败年龄必须看 since（进入 failed 的时刻），不能看 ts，否则永远 <=120000 永远 skip。
@@ -107,7 +143,7 @@ export default class WatchdogExtension extends WorkSchedulerExtensionAbility {
         const failedAge: number = now - failedSince;
         if (failedAge <= 120000) {
           watchdogLog(dir, 'phase=failed ' + failedAge + 'ms ago (' + info.msg + '), skip to avoid crash loop');
-          return;
+          return 'failed-fresh';
         }
       }
     }
@@ -115,15 +151,65 @@ export default class WatchdogExtension extends WorkSchedulerExtensionAbility {
     const left: number = restartBudgetLeft(dir, 'watchdog');
     if (left <= 0) {
       watchdogLog(dir, 'restart budget exhausted, skip');
-      return;
+      return 'budget';
     }
     if (!consumeRestartBudget(dir, 'watchdog', 10 * 60 * 1000, 5, true)) {
       watchdogLog(dir, 'restart budget consumed or unwritable, skip');
-      return;
+      return 'budget';
     }
     watchdogLog(dir, 'tunnel lost (state=' + (info === null ? 'none' : info.phase + '/' + (now - info.ts) + 'ms') +
       '), restarting vpn extension');
     this.startVpnExtension(dir);
+    return 'restart';
+  }
+
+  /**
+   * 重排下一拍链式快速任务。
+   *
+   * 间隔由本轮判定分类决定（见文件头常量）。stop 分类代表用户已关 VPN：
+   * 取消链式任务且不再排下一拍；链式任务即使取消失败也会在下次 tick 时
+   * 看到 desired=off 自行终止，不会把 VPN 重新拉起。
+   */
+  private scheduleNext(dir: string, category: HealCategory): void {
+    let intervalMs: number = CHAIN_ALIVE_MS;
+    if (category === 'stop') {
+      try {
+        stopChainWork(dir, this.bundleName(dir));
+      } catch (e) {
+        // stopChainWork 内部已记日志
+      }
+      return;
+    }
+    if (category === 'restart') {
+      intervalMs = CHAIN_RESTART_MS;
+    } else if (category === 'failed-fresh') {
+      intervalMs = CHAIN_FAILED_FRESH_MS;
+    } else if (category === 'grace') {
+      intervalMs = CHAIN_GRACE_MS;
+    } else if (category === 'budget') {
+      intervalMs = CHAIN_BUDGET_MS;
+    } else if (category === 'permanent') {
+      intervalMs = CHAIN_PERMANENT_MS;
+    }
+    try {
+      const bundle: string = this.bundleName(dir);
+      if (bundle.length === 0) {
+        return;
+      }
+      // 先尝试取消可能仍挂着的旧链式任务（同 workId 重复 startWork 会报 9700004）。
+      // 取消时用 earliestStartTime=0 的形态；若系统校验字段导致取消失败，
+      // 后续 startWork 的 9700004 也会被 catch 吞掉 —— 旧任务仍会按原计划触发，
+      // 链不会断，只是间隔与最新状态不完全一致，下一拍即恢复。
+      try {
+        workScheduler.stopWork(buildChainWorkInfo(dir, bundle, 0), true);
+      } catch (e) {
+        // 没有旧任务或校验失败，均可忽略
+      }
+      workScheduler.startWork(buildChainWorkInfo(dir, bundle, Date.now() + intervalMs));
+      watchdogLog(dir, 'watchdog chain scheduled, category=' + category + ' next=' + intervalMs + 'ms');
+    } catch (e) {
+      watchdogLog(dir, 'watchdog chain schedule failed: ' + JSON.stringify(e));
+    }
   }
 
   /**

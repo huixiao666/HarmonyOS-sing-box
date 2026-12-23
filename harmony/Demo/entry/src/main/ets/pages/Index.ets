@@ -445,6 +445,8 @@ struct Index {
   private twoKernelTested: boolean = false;
   @StorageLink('tailscaleLocalBadge') tailscaleLocalBadge: string = '';
   @StorageLink('tailscaleRemoteBadge') tailscaleRemoteBadge: string = '';
+  /** 系统内存压力事件（EntryAbility.onMemoryLevel 写入 "<时间戳>.<级别>"），用于释放可重建缓存 */
+  @StorageLink('tailscaleMemPressure') @Watch('handleMemPressure') tailscaleMemPressure: string = '';
   @State activeKernel: string = 'ref1nd';
   private layoutReady: boolean = false;
   private chatCtrl: webview.WebviewController = new webview.WebviewController();
@@ -639,20 +641,56 @@ struct Index {
     }
     this.renderGate.resume();
     this.timerId = setInterval(() => {
+      if (this.disposed) {
+        return;
+      }
       // 不能再用缓存的 this.uiBg 当门禁：后台期间读到 true 后，回前台时没有别处复位它，
       // 轮询会被永久卡死。是否后台交给 tick() 每次从 ui-bg 标记重新判断。
-      if (this.renderGate.active && !this.disposed) {
+      // renderGate 暂停 = 页面已隐藏（onPageHide）：此时只在 VPN 开着时调用 tick()，
+      // 由 tick() 的后台分支只做心跳判活（见 tick 内的 !renderGate.active 分支），不做任何界面刷新。
+      if (this.renderGate.active || this.vpnOn) {
         this.tick();
       }
     }, 500);
   }
 
   onPageShow(): void {
+    // onPageHide 不再清主定时器：resumeUiPolls 会因 timerId >= 0 早退，
+    // 所以必须先把渲染门恢复，否则回到前台后一直停在后台分支、界面不刷新。
+    this.renderGate.resume();
     this.resumeUiPolls();
   }
 
+  /**
+   * 页面隐藏：切到桌面 / 切到别的 App 进入后台时系统会回调 onPageHide。
+   *
+   * 旧实现走 stopUiPolls()（清 500ms 主定时器 + 渲染门暂停），于是「后台期间」tick() 里的
+   * 后台看门狗分支永远执行不到：界面进程明明还活着（长时任务保活、onMemoryLevel 还能回调），
+   * 却没人再读 vpn-state.json —— VPN 扩展被系统 LowMemoryKill 后只能等用户切回 App，
+   * 由 onPageShow → resumeUiPolls 重新拉起（真机实测：11:07~11:30 进程存活、扩展两次被杀，
+   * 全程无一次心跳判活；watchdog.log 自 12-18 起再无 bg watch alive）。
+   *
+   * 现在只暂停渲染门：主定时器保留，回调按 renderGate 状态分流 ——
+   * 前台走完整 tick()，后台只走 tick() 的后台分支（纯文件读判活 + 每 30 秒一条 bg watch alive）。
+   */
+  private enterPageHidden(): void {
+    if (this.netCheckTimer >= 0) {
+      clearTimeout(this.netCheckTimer);
+      this.netCheckTimer = -1;
+    }
+    if (this.netCheckTimer2 >= 0) {
+      clearTimeout(this.netCheckTimer2);
+      this.netCheckTimer2 = -1;
+    }
+    this.renderGate.pause();
+    // 进入后台后尽快（≤30 秒）落第一条 bg watch alive，事后可确认后台看门狗真的在跑
+    this.bgWatchSeq = 0;
+    this.logWatchdog('page hidden: bg watchdog armed (timerAlive=' + (this.timerId >= 0) +
+      ', vpnOn=' + this.vpnOn + ')');
+  }
+
   onPageHide(): void {
-    this.stopUiPolls();
+    this.enterPageHidden();
   }
 
   /**
@@ -11456,6 +11494,67 @@ struct Index {
     }
     return s;
   }
+  /**
+   * 系统内存压力（第 31 轮）：后台低内存时主动释放可重建的 UI 缓存，
+   * 降低主进程被系统 LowMemoryKill 清理的概率。
+   * 触发源是 EntryAbility.onMemoryLevel 写入的 AppStorage 事件；
+   * 页面隐藏时 tick 已停，@Watch 仍会生效 —— 那恰是最危险的时刻。
+   * 只丢弃可从磁盘重新加载的内容，绝不触碰配置/偏好/VPN 状态。
+   */
+  private handleMemPressure(): void {
+    if (this.disposed) {
+      return;
+    }
+    const raw: string = this.tailscaleMemPressure;
+    if (raw.length === 0) {
+      return;
+    }
+    let level: number = -1;
+    try {
+      const dot: number = raw.indexOf('.');
+      level = Number(raw.substring(dot + 1));
+    } catch (e) {
+      return;
+    }
+    // 只响应「进程在后台」的压力级别（BACKGROUND_MODERATE=4 及以上）：前台收到压力时
+    // 用户可能正在看日志/预览，突然裁剪会打断操作；前台内存压力由系统前台策略兜底。
+    if (!Number.isFinite(level) || level < 4) {
+      return;
+    }
+    try {
+      // 1. 日志行缓存：只保留最近 200 行显示缓存，历史可从 kernel.log 重新加载
+      if (this.allLogLines.length > 200) {
+        this.allLogLines = this.allLogLines.slice(this.allLogLines.length - 200);
+        this.rebuildLogLines();
+      }
+      // 2. 大文本缓存：日志详情弹层 / 文件预览
+      if (this.logDetail.length > 64 * 1024) {
+        this.logDetail = '';
+      }
+      if (this.fileView.length > 128 * 1024) {
+        this.fileView = '';
+        this.fileViewRel = '';
+        this.showDir = false;
+      }
+      // 3. 已打开的弹层：后台时不可见，直接收掉减少渲染树
+      if (this.showLogMenu) {
+        this.showLogMenu = false;
+      }
+      if (this.showConfigList) {
+        this.showConfigList = false;
+      }
+      if (this.showFactory) {
+        this.showFactory = false;
+      }
+      if (this.showDashSettings) {
+        this.showDashSettings = false;
+      }
+      this.logWatchdog('memory pressure trim done (level=' + level + ', logLines=' + this.allLogLines.length + ')');
+    } catch (e) {
+      // 裁剪失败不影响主流程
+    }
+  }
+
   private rebuildLogLines(): void {
     const out: string[] = [];
     const orig: string[] = [];

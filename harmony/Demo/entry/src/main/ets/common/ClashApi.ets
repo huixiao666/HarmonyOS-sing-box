@@ -129,7 +129,11 @@ export function describeError(e: Object): string {
 }
 
 export function toast(msg: string): void {
-  promptAction.showToast({ message: msg, duration: 2000 });
+  try {
+    promptAction.showToast({ message: msg, duration: 2000 });
+  } catch (e) {
+    // 页面隐藏/应用在后台时 showToast 可能抛错；提示失败绝不能打断后台看门狗的自愈链路
+  }
 }
 
 /** 解析 Clash /proxies 的原始 JSON（主进程和扩展进程共用） */

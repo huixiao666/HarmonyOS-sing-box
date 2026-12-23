@@ -17,6 +17,22 @@ import { watchdogLog, WATCHDOG_WORK_ID, WATCHDOG_CYCLE_MS } from './Resilience';
 const WATCHDOG_ABILITY: string = 'WatchdogExtension';
 
 /**
+ * 链式快速任务 ID（第 31 轮新增）。
+ *
+ * 循环任务被系统强制要求间隔 ≥ 2 小时：界面进程在后台被系统回收后，
+ * 若 VPN 扩展随后也死掉，最多要等 2 小时才会被看门狗重新拉起 ——
+ * 表现为「VPN 关了，切回 App 才自动恢复」。
+ *
+ * 链式任务由 WatchdogExtension 在每次 tick 结束后自调度：一次性任务、间隔按状态
+ * 取 5～120 分钟（隧道健康时 10 分钟）。这样「界面进程死亡 → 无人看护隧道」的窗口
+ * 从最长 2 小时缩短到约 10 分钟，且不违反系统对循环任务的最小间隔约束。
+ */
+export const WATCHDOG_CHAIN_WORK_ID: number = 4102;
+
+/** 注册看门狗时立即播种链式任务的延迟（= 隧道健康时的标准间隔 10 分钟） */
+export const WATCHDOG_CHAIN_SEED_MS: number = 10 * 60 * 1000;
+
+/**
  * 构造看门狗 WorkInfo。
  * 注册与注销复用同一份构造：系统对 startWork / stopWork 都做 WorkInfo 校验，
  * 字段（尤其 isRepeat / repeatCycleTime / parameters）不一致时 stopWork 会报 9700004。
@@ -40,6 +56,35 @@ function buildWorkInfo(dir: string, bundleName: string): workScheduler.WorkInfo 
   };
 }
 
+/** 构造链式快速任务的 WorkInfo（一次性 + 延迟 earliestStartTime 毫秒后触发） */
+export function buildChainWorkInfo(dir: string, bundleName: string, earliestStartTime: number): workScheduler.WorkInfo {
+  return {
+    workId: WATCHDOG_CHAIN_WORK_ID,
+    bundleName: bundleName,
+    abilityName: WATCHDOG_ABILITY,
+    isPersisted: true,
+    networkType: workScheduler.NetworkType.NETWORK_TYPE_ANY,
+    isRepeat: false,
+    earliestStartTime: earliestStartTime,
+    parameters: {
+      'filesDir': dir
+    }
+  };
+}
+
+/** 取消链式快速任务。失败只记日志：链式任务在下次 tick 看到 desired=off 时会自行终止。 */
+export function stopChainWork(dir: string, bundleName: string): void {
+  if (dir.length === 0 || bundleName.length === 0) {
+    return;
+  }
+  try {
+    workScheduler.stopWork(buildChainWorkInfo(dir, bundleName, 0), true);
+    watchdogLog(dir, 'watchdog chain work stopped');
+  } catch (e) {
+    watchdogLog(dir, 'watchdog chain work stop failed: ' + JSON.stringify(e));
+  }
+}
+
 /** 注册（幂等）。任何失败都只记日志：看门狗是兜底能力，不能影响 VPN 启停。 */
 export function registerWatchdog(dir: string, bundleName: string): boolean {
   if (dir.length === 0 || bundleName.length === 0) {
@@ -55,14 +100,28 @@ export function registerWatchdog(dir: string, bundleName: string): boolean {
     }
     workScheduler.startWork(work);
     watchdogLog(dir, 'watchdog registered, cycle=' + WATCHDOG_CYCLE_MS + 'ms');
-    return true;
   } catch (e) {
     watchdogLog(dir, 'watchdog register failed: ' + JSON.stringify(e));
-    return false;
+  }
+  // 循环任务的首个触发时点由系统决定，可能很久之后才来；链式任务必须在这里就播种，
+  // 否则「注册成功但还没 tick 过」的窗口里界面进程被回收后，VPN 死了没人管。
+  try {
+    try {
+      workScheduler.stopWork(buildChainWorkInfo(dir, bundleName, 0), true);
+    } catch (e) {
+      // 没有旧链式任务或校验失败，均可忽略
+    }
+    workScheduler.startWork(buildChainWorkInfo(dir, bundleName, Date.now() + WATCHDOG_CHAIN_SEED_MS));
+    watchdogLog(dir, 'watchdog chain seeded, next=' + WATCHDOG_CHAIN_SEED_MS + 'ms');
+    return true;
+  } catch (e) {
+    // 循环任务已注册成功，链式任务失败不影响兜底
+    watchdogLog(dir, 'watchdog chain seed failed: ' + JSON.stringify(e));
+    return true;
   }
 }
 
-/** 用户主动关闭 VPN 时注销看门狗，避免它又把 VPN 拉起来 */
+/** 用户主动关闭 VPN 时注销看门狗，避免它又把 VPN 拉起来（循环任务与链式任务一起停） */
 export function unregisterWatchdog(dir: string, bundleName: string): void {
   if (dir.length === 0 || bundleName.length === 0) {
     return;
@@ -75,4 +134,5 @@ export function unregisterWatchdog(dir: string, bundleName: string): void {
     // 所以必须记日志，否则排障时分不清「本来就没注册」和「删不掉」。
     watchdogLog(dir, 'watchdog unregister failed: ' + JSON.stringify(e));
   }
+  stopChainWork(dir, bundleName);
 }

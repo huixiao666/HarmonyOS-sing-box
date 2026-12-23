@@ -66,13 +66,13 @@ function methodBody(src, signature) {
   }
 
   // ---------------- 版本号 ----------------
-  check('V29-1 版本号提升到 1.1.14 / 1000024（三处同步）', () => ({
-    appCode: /versionCode:\s*1000024\b/.test(appJson),
-    appName: /versionName:\s*"1\.1\.14"/.test(appJson),
-    profileCode: /versionCode:\s*1000024\b/.test(profile),
-    profileName: /versionName:\s*'1\.1\.14'/.test(profile),
-    signedCode: /versionCode:\s*1000024\b/.test(signedBak),
-    signedName: /versionName:\s*'1\.1\.14'/.test(signedBak)
+  check('V29-1 版本号提升到 1.1.14 / 1000026（三处同步）', () => ({
+    appCode: /versionCode:\s*1000026\b/.test(appJson),
+    appName: /versionName:\s*"1\.1\.16"/.test(appJson),
+    profileCode: /versionCode:\s*1000026\b/.test(profile),
+    profileName: /versionName:\s*'1\.1\.16'/.test(profile),
+    signedCode: /versionCode:\s*1000026\b/.test(signedBak),
+    signedName: /versionName:\s*'1\.1\.16'/.test(signedBak)
   }), { appCode: true, appName: true, profileCode: true, profileName: true, signedCode: true, signedName: true });
 
   // ---------------- F29-1 分享记录上限 off-by-one ----------------

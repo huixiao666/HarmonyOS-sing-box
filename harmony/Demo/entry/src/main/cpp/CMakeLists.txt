@@ -47,7 +47,21 @@ add_library(sbbridge_official STATIC IMPORTED)
 set_target_properties(sbbridge_official PROPERTIES
     IMPORTED_LOCATION ${CMAKE_CURRENT_SOURCE_DIR}/../../../libs/${OHOS_ARCH}/libsbbridge_official.a)
 
-add_library(kernel_official SHARED napi_init.cpp tailscale_ipc.cpp network_info.cpp)
+# Cronet is not folded into the Go c-archive; link it explicitly for the
+# official kernel so with_naive_outbound symbols resolve in libkernel_official.so.
+# Its archive uses CREL compressed relocations, which the OHOS LLD 15 does not
+# understand, so this target is linked with a newer LLD passed via --ld-path.
+add_library(cronet STATIC IMPORTED)
+set_target_properties(cronet PROPERTIES
+    IMPORTED_LOCATION ${CMAKE_CURRENT_SOURCE_DIR}/../../../libs/${OHOS_ARCH}/libcronet_arm64_musl.a)
+
+set(SB_CRONET_LLD "E:/1/tools/lld-23/ld.lld.exe" CACHE FILEPATH
+    "LLD >= 20 needed to link CREL relocations in libcronet_arm64_musl.a")
+if(NOT EXISTS "${SB_CRONET_LLD}")
+    message(FATAL_ERROR "Modern LLD not found for Cronet CREL relocations: ${SB_CRONET_LLD}")
+endif()
+
+add_library(kernel_official SHARED napi_init.cpp tailscale_ipc.cpp network_info.cpp cronet_compat.cpp)
 target_compile_definitions(kernel_official PRIVATE NM_MODNAME="kernel_official")
 target_link_libraries(kernel_official PUBLIC
     libace_napi.z.so
@@ -58,7 +72,9 @@ target_link_libraries(kernel_official PUBLIC
     "-Wl,-Bsymbolic"
     "-Wl,--whole-archive"
     sbbridge_official
-    "-Wl,--no-whole-archive")
+    "-Wl,--no-whole-archive"
+    cronet)
+target_link_options(kernel_official PRIVATE "--ld-path=${SB_CRONET_LLD}")
 
 add_custom_command(TARGET kernel_official POST_BUILD
     COMMAND ${NODE_EXE} "${TOOLS_DIR}/patch-tls.js" "$<TARGET_FILE:kernel_official>"

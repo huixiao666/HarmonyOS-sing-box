@@ -17,7 +17,7 @@ import { webview } from '@kit.ArkWeb';
 import { resourceManager } from '@kit.LocalizationKit';
 import { hidebug } from '@kit.PerformanceAnalysisKit';
 import { FaultLogger } from '@kit.PerformanceAnalysisKit';
-import { ClashApi, ProxyEntry, toast, parseProxies } from '../common/ClashApi';
+import { ClashApi, ProxyEntry, ProxyHistoryPoint, toast, parseProxies } from '../common/ClashApi';
 import { prepareKernelConfig, trimKernelLogs, getKernelLogLevel, setKernelLogLevel,
   buildVpnConfigFromActive, proxyOnlyConfig, getActiveKernel, setActiveKernel, kernelDir, migrateLegacyLayout, fixLegacyPaths,
   validateKernelConfig,
@@ -92,6 +92,11 @@ interface ConnDetail {
   rulePayload: string;
   start: string;
   processPath: string;
+}
+
+interface NodeDetailField {
+  label: string;
+  value: string;
 }
 
 interface NodeServer {
@@ -409,6 +414,14 @@ struct Index {
   @State showPicker: boolean = false;
   @State showGroups: boolean = false;
   @State pickedGroup: string = '';
+  @State groupHistory: string[] = [];
+  @State showNodeDetail: boolean = false;
+  @State detailNode: string = '';
+  @State detailServer: string = '';
+  @State detailTls: string = '';
+  @State detailTransport: string = '';
+  @State detailExtra: string = '';
+  @State detailFields: NodeDetailField[] = [];
   @State connList: ConnDetail[] = [];
   @State showConns: boolean = false;
   @State showConnDetail: boolean = false;
@@ -436,6 +449,9 @@ struct Index {
   @State logLevel: number = 0;
   @State logLines: string[] = [];
   @State logTotal: number = 0;
+  @State logAllLevelCount: number = 0;
+  @State logErrorCount: number = 0;
+  @State logWarnCount: number = 0;
   @State logFollow: boolean = true;
   @State logHideProbe: boolean = true;
   @State logDetail: string = '';
@@ -791,7 +807,15 @@ struct Index {
       this.showQuality = false;
       return true;
     }
+    if (this.showNodeDetail) {
+      this.showNodeDetail = false;
+      return true;
+    }
     if (this.showGroups) {
+      if (this.pickedGroup !== '') {
+        this.backToGroupParent();
+        return true;
+      }
       this.showGroups = false;
       return true;
     }
@@ -1014,6 +1038,9 @@ struct Index {
       }
       if (this.showGroups) {
         this.GroupPanel()
+      }
+      if (this.showNodeDetail) {
+        this.NodeDetailPanel()
       }
       if (this.showQuality) {
         this.Quality()
@@ -1573,6 +1600,14 @@ struct Index {
       .width('100%')
       .padding({ left: 24, right: 24, bottom: 6 })
 
+      Row({ space: 8 }) {
+        this.LogSummaryChip('全部', 0)
+        this.LogSummaryChip('警告及以上', 3)
+        this.LogSummaryChip('错误', 4)
+      }
+      .width('100%')
+      .padding({ left: 22, right: 22, bottom: 8 })
+
       if (this.logLines.length === 0) {
         Column({ space: 10 }) {
           this.Icon($r('app.media.ic_logs'), 34, 0.25)
@@ -1600,7 +1635,7 @@ struct Index {
                 .fontSize(11)
                 .lineHeight(15)
                 .fontColor(this.logColor(line))
-                .maxLines(1)
+                .maxLines(2)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .width('100%')
                 .padding({ left: 20, right: 20 })
@@ -1617,6 +1652,30 @@ struct Index {
     }
     .width('100%')
     .layoutWeight(1)
+  }
+
+  @Builder
+  LogSummaryChip(label: string, level: number) {
+    Row({ space: 5 }) {
+      Text(label)
+        .fontSize(11)
+        .fontColor(this.logSummaryColor(level))
+      Text(this.logSummaryCount(level).toString())
+        .fontSize(11)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.logSummaryColor(level))
+    }
+    .height(28)
+    .padding({ left: 9, right: 9 })
+    .borderRadius(9)
+    .backgroundColor(this.logLevel === level ? $r('app.color.accent_soft') : CARD_BTN)
+    .onClick(() => {
+      this.logLevel = (this.logLevel === level && level !== 0) ? 0 : level;
+      this.rebuildLogLines();
+      if (this.logFollow && !this.logPaused) {
+        this.scrollLogToEnd();
+      }
+    })
   }
 
   private openDir(rel: string): void {
@@ -2222,9 +2281,9 @@ struct Index {
 
         Text('网络').fontSize(13).fontColor(TEXT_DIM).width('100%')
         Column() {
-          this.ToolRowAction($r('app.media.ic_signal_a'), '网络质量', 1)
+          this.ToolRowAction($r('app.media.ic_signal_a'), '网络质量', 1, '测试延迟、抖动、下载速度与 HTTP/3 能力')
           this.Hairline()
-          this.ToolRowAction($r('app.media.ic_swap_a'), 'STUN 测试', 5)
+          this.ToolRowAction($r('app.media.ic_swap_a'), 'STUN 测试', 5, '探测公网出口地址与 NAT 映射行为')
           this.Hairline()
           this.WarpToolRow()
         }
@@ -2233,13 +2292,13 @@ struct Index {
 
         Text('调试').fontSize(13).fontColor(TEXT_DIM).width('100%')
         Column() {
-          this.ToolRowAction($r('app.media.ic_warning_a'), '崩溃报告', 2)
+          this.ToolRowAction($r('app.media.ic_warning_a'), '崩溃报告', 2, '查看最近 20 条 JS / C++ 崩溃记录', '可用')
           this.Hairline()
-          this.ToolRowAction($r('app.media.ic_memory_a'), '内存不足报告', 3)
+          this.ToolRowAction($r('app.media.ic_memory_a'), '内存不足报告', 3, '当前版本尚未接入低内存报告采集', '暂未接入')
           this.Hairline()
-          this.ToolRowAction($r('app.media.ic_memory_a'), '内存详情', 6)
+          this.ToolRowAction($r('app.media.ic_memory_a'), '内存详情', 6, '实时查看系统、内核与应用内存占用', '实时')
           this.Hairline()
-          this.ToolRowAction($r('app.media.ic_bolt_a'), '电源报告', 4)
+          this.ToolRowAction($r('app.media.ic_bolt_a'), '电源报告', 4, '当前版本仅保存电源报告偏好，不生成报告', '暂未接入')
         }
         .backgroundColor(CARD)
         .borderRadius(20)
@@ -2267,46 +2326,72 @@ struct Index {
   WarpToolRow() {
     Row({ space: 14 }) {
       this.Icon($r('app.media.ic_bolt_a'), 19, 1)
-      Text('WARP 一键出站').fontSize(16).fontColor(TEXT)
-      if (this.activeConfig.indexOf('MASQUE') >= 0 || this.activeConfig.indexOf('WARP') >= 0) {
-        if (this.vpnOn || (this.localProxyOnly && this.running)) {
-          Text(this.activeConfig.indexOf('MASQUE') >= 0
-            ? (this.warpTunnelOk ? 'MASQUE 443 运行中' : '未连通（可能 UDP 限速）')
-            : 'WireGuard 运行中')
-            .fontSize(11).fontColor(TEXT_DIM).margin({ left: 8 })
-        } else if (this.starting) {
-          Text(this.activeConfig.indexOf('MASQUE') >= 0 ? 'MASQUE 443 启动中' : 'WireGuard 启动中')
-            .fontSize(11).fontColor(TEXT_DIM).margin({ left: 8 })
-        } else {
-          Text(this.activeConfig.indexOf('MASQUE') >= 0 ? 'MASQUE 443 已停止' : 'WireGuard 已停止')
-            .fontSize(11).fontColor(TEXT_DIM).margin({ left: 8 })
+      Column({ space: 3 }) {
+        Text('WARP 一键出站').fontSize(16).fontColor(TEXT)
+        Text('Cloudflare WARP / MASQUE 出站与连通性').fontSize(11).fontColor(TEXT_DIM).maxLines(1)
+        if (this.activeConfig.indexOf('MASQUE') >= 0 || this.activeConfig.indexOf('WARP') >= 0) {
+          if (this.vpnOn || (this.localProxyOnly && this.running)) {
+            Text(this.activeConfig.indexOf('MASQUE') >= 0
+              ? (this.warpTunnelOk ? 'MASQUE 443 运行中' : '未连通（可能 UDP 限速）')
+              : 'WireGuard 运行中')
+              .fontSize(10)
+              .fontColor(this.warpTunnelOk ? $r('app.color.delay_good') : $r('app.color.log_warn'))
+          } else if (this.starting) {
+            Text(this.activeConfig.indexOf('MASQUE') >= 0 ? 'MASQUE 443 启动中' : 'WireGuard 启动中')
+              .fontSize(10).fontColor(TEXT_DIM)
+          } else {
+            Text(this.activeConfig.indexOf('MASQUE') >= 0 ? 'MASQUE 443 已停止' : 'WireGuard 已停止')
+              .fontSize(10).fontColor(TEXT_DIM)
+          }
         }
       }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
       Blank()
       this.Icon($r('app.media.ic_chevron'), 15, 0.35)
     }
     .width('100%')
-    .height(56)
-    .padding({ left: 16, right: 16 })
+    .constraintSize({ minHeight: 70 })
+    .padding({ left: 16, right: 16, top: 8, bottom: 8 })
     .onClick(() => {
       this.openWarp();
     })
   }
 
   @Builder
-  ToolRowAction(img: Resource, label: string, action: number, hint: string = '') {
+  ToolRowAction(img: Resource, label: string, action: number, desc: string = '', hint: string = '') {
     Row({ space: 14 }) {
       this.Icon(img, 19, 1)
-      Text(label).fontSize(16).fontColor(TEXT)
-      if (hint !== '') {
-        Text(hint).fontSize(11).fontColor(TEXT_DIM).margin({ left: 8 })
+      Column({ space: 3 }) {
+        Row({ space: 8 }) {
+          Text(label).fontSize(16).fontColor(TEXT)
+          if (hint.length > 0) {
+            Text(hint)
+              .fontSize(9)
+              .fontColor(hint === '可用' || hint === '实时' ? ACCENT : TEXT_DIM)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(6)
+              .backgroundColor(hint === '可用' || hint === '实时'
+                ? $r('app.color.accent_soft') : CARD_BTN)
+          }
+        }
+        if (desc.length > 0) {
+          Text(desc)
+            .fontSize(11)
+            .fontColor(TEXT_DIM)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
       }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
       Blank()
       this.Icon($r('app.media.ic_chevron'), 15, 0.35)
     }
     .width('100%')
-    .height(56)
-    .padding({ left: 16, right: 16 })
+    .constraintSize({ minHeight: 68 })
+    .padding({ left: 16, right: 16, top: 8, bottom: 8 })
     .onClick(() => {
       if (action === 1) {
         this.openSubPage('quality');
@@ -2350,28 +2435,28 @@ struct Index {
         .padding({ top: 18, bottom: 4 })
 
         Column() {
-          this.SettingRow($r('app.media.ic_info_a'), '应用', 2)
+          this.SettingRow($r('app.media.ic_info_a'), '应用', 2, '版本、缓存、通知与更新偏好')
           this.Hairline()
-          this.SettingRow($r('app.media.ic_settings_a'), '核心', 3)
+          this.SettingRow($r('app.media.ic_settings_a'), '核心', 3, '内核切换、核心版本与工作目录')
           this.Hairline()
-          this.SettingRow($r('app.media.ic_server_a'), '服务', 4)
+          this.SettingRow($r('app.media.ic_server_a'), '服务', 4, '服务模式、VPN 状态、节点延迟与绕过选项')
           this.Hairline()
-          this.SettingRow($r('app.media.ic_filter_a'), '配置覆盖', 5)
+          this.SettingRow($r('app.media.ic_filter_a'), '配置覆盖', 5, '自动重定向与分应用代理（当前仅保存偏好）')
           this.Hairline()
-          this.SettingRow($r('app.media.ic_broadcast_a'), '远程控制', 6)
+          this.SettingRow($r('app.media.ic_broadcast_a'), '远程控制', 6, '保存远程 Clash API 记录（控制协议尚未接入）')
           this.Hairline()
-          this.SettingRow($r('app.media.ic_shield_a'), '特权增强', 7)
+          this.SettingRow($r('app.media.ic_shield_a'), '特权增强', 7, 'VPN 检测；HarmonyOS 无 ROOT / LSPosed 增强')
         }
         .backgroundColor(CARD)
         .borderRadius(20)
 
         Text('关于').fontSize(13).fontColor(TEXT_DIM).width('100%')
         Column() {
-          this.LinkRow($r('app.media.ic_doc_a'), '文档', 'https://sing-box.sagernet.org/zh/')
+          this.LinkRow($r('app.media.ic_doc_a'), '文档', 'https://sing-box.sagernet.org/zh/', 'sing-box 官方中文文档')
           this.Hairline()
-          this.LinkRow($r('app.media.ic_code_a'), '源代码', 'https://github.com/SagerNet/sing-box')
+          this.LinkRow($r('app.media.ic_code_a'), '源代码', 'https://github.com/SagerNet/sing-box', 'GitHub 开源仓库')
           this.Hairline()
-          this.LinkRow($r('app.media.ic_heart_a'), '赞助', 'https://sing-box.sagernet.org/zh/sponsors/')
+          this.LinkRow($r('app.media.ic_heart_a'), '赞助', 'https://sing-box.sagernet.org/zh/sponsors/', '支持上游项目开发')
         }
         .backgroundColor(CARD)
         .borderRadius(20)
@@ -2389,16 +2474,52 @@ struct Index {
   }
 
   @Builder
-  SettingRow(img: Resource, label: string, action: number) {
+  SettingRow(img: Resource, label: string, action: number, desc: string = '') {
     Row({ space: 14 }) {
       this.Icon(img, 19, 1)
-      Text(label).fontSize(16).fontColor(TEXT)
-      Blank()
+      Column({ space: 3 }) {
+        Row({ space: 8 }) {
+          Text(label).fontSize(16).fontColor(TEXT)
+          Blank()
+          if (action === 2 && this.appVersion.length > 0) {
+            Text('v' + this.appVersion).fontSize(10).fontColor(TEXT_DIM)
+          } else if (action === 3) {
+            Text((this.activeKernel === KERNEL_OFFICIAL ? '官方' : 'reF1nd') +
+              (this.coreVersion.length > 0 ? ' ' + this.coreVersion : ''))
+              .fontSize(10)
+              .fontColor(ACCENT)
+              .maxLines(1)
+          } else if (action === 4) {
+            Text(this.vpnOn ? 'VPN 运行中' : ((this.running || this.starting) ? '运行中' : '未启动'))
+              .fontSize(10)
+              .fontColor(this.vpnOn ? $r('app.color.delay_good') : TEXT_DIM)
+          } else if (action === 5) {
+            Text('仅偏好').fontSize(10).fontColor(TEXT_DIM)
+          } else if (action === 6) {
+            Text(this.remoteServers.length > 0 ? this.remoteServers.length + ' 个记录' : '未接入')
+              .fontSize(10)
+              .fontColor(TEXT_DIM)
+          } else if (action === 7) {
+            Text('部分可用').fontSize(10).fontColor(TEXT_DIM)
+          }
+        }
+        .width('100%')
+        if (desc.length > 0) {
+          Text(desc)
+            .fontSize(11)
+            .fontColor(TEXT_DIM)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
       this.Icon($r('app.media.ic_chevron'), 15, 0.35)
     }
     .width('100%')
-    .height(56)
-    .padding({ left: 16, right: 16 })
+    .constraintSize({ minHeight: 68 })
+    .padding({ left: 16, right: 16, top: 8, bottom: 8 })
     .onClick(() => {
       if (action === 2) {
         this.openSubPage('app');
@@ -2417,16 +2538,22 @@ struct Index {
   }
 
   @Builder
-  LinkRow(img: Resource, label: string, url: string) {
+  LinkRow(img: Resource, label: string, url: string, desc: string = '') {
     Row({ space: 14 }) {
       this.Icon(img, 19, 1)
-      Text(label).fontSize(16).fontColor(TEXT)
-      Blank()
+      Column({ space: 3 }) {
+        Text(label).fontSize(16).fontColor(TEXT).width('100%')
+        if (desc.length > 0) {
+          Text(desc).fontSize(11).fontColor(TEXT_DIM).width('100%')
+        }
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
       Text('↗').fontSize(15).fontColor(TEXT_DIM)
     }
     .width('100%')
-    .height(56)
-    .padding({ left: 16, right: 16 })
+    .constraintSize({ minHeight: desc.length > 0 ? 64 : 56 })
+    .padding({ left: 16, right: 16, top: 8, bottom: 8 })
     .onClick(() => {
       this.openUrl(url);
     })
@@ -2495,6 +2622,8 @@ struct Index {
       .backgroundColor(CARD_INNER)
       .onClick(() => {
         this.pickedGroup = '';
+        this.groupHistory = [];
+        this.showNodeDetail = false;
         this.showGroups = true;
         this.loadGroups();
       })
@@ -2548,6 +2677,9 @@ struct Index {
     .backgroundColor(this.tab === index ? $r('app.color.tab_selected') : Color.Transparent)
     .onClick(() => {
       this.tab = index;
+      if (index === 3) {
+        this.refreshSettingsSummary();
+      }
       if (index === 1 && !this.logPaused) {
         this.loadLog();
         this.scrollLogToEnd();
@@ -2680,6 +2812,7 @@ struct Index {
             .fontColor(TEXT)
             .onClick(() => {
               this.showGroups = false;
+              this.showNodeDetail = false;
             })
         }
         .width('100%')
@@ -2687,8 +2820,7 @@ struct Index {
         if (this.pickedGroup !== '') {
           Row({ space: 6 }) {
             Text('‹ 返回').fontSize(13).fontColor(ACCENT).onClick(() => {
-              this.exitNodeSelect();
-              this.pickedGroup = '';
+              this.backToGroupParent();
             })
             Blank()
             Text('当前：' + this.groupNow(this.pickedGroup)).fontSize(11).fontColor(TEXT_DIM).maxLines(1)
@@ -2703,18 +2835,49 @@ struct Index {
           List({ space: 6 }) {
             ForEach(this.groups, (item: ProxyEntry) => {
               ListItem() {
-                Row({ space: 10 }) {
-                  Text(item.name).fontSize(15).fontColor(TEXT).layoutWeight(1).maxLines(1)
-                  Text(item.now).fontSize(12).fontColor(TEXT_DIM).maxLines(1).constraintSize({ maxWidth: 220 })
-                  Image($r('app.media.ic_chevron')).width(14).height(14).opacity(0.4)
+                Column({ space: 6 }) {
+                  Row({ space: 8 }) {
+                    Text(item.name)
+                      .fontSize(15)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(TEXT)
+                      .layoutWeight(1)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Text(this.delayLabel(this.nodeDelay(item.now)))
+                      .fontSize(11)
+                      .fontColor(this.delayColor(this.nodeDelay(item.now)))
+                    Image($r('app.media.ic_chevron')).width(14).height(14).opacity(0.4)
+                  }
+                  .width('100%')
+                  Row({ space: 6 }) {
+                    Text(this.groupTypeShort(item.type))
+                      .fontSize(10)
+                      .fontColor(ACCENT)
+                      .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                      .borderRadius(6)
+                      .backgroundColor($r('app.color.selected_bg'))
+                    Text(item.all.length + ' 个节点').fontSize(10).fontColor(TEXT_DIM)
+                    Blank()
+                    Text('当前 ' + (item.now.length > 0 ? item.now : '—'))
+                      .fontSize(11)
+                      .fontColor(TEXT_DIM)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .constraintSize({ maxWidth: 230 })
+                  }
+                  .width('100%')
                 }
                 .width('100%')
-                .height(54)
-                .padding({ left: 14, right: 14 })
+                .constraintSize({ minHeight: 66 })
+                .justifyContent(FlexAlign.Center)
+                .padding({ left: 14, right: 14, top: 8, bottom: 8 })
                 .borderRadius(12)
                 .backgroundColor(CARD_INNER)
                 .onClick(() => {
                   this.exitNodeSelect();
+                  this.showNodeDetail = false;
+                  this.groupHistory = [];
                   this.pickedGroup = item.name;
                 })
               }
@@ -2726,38 +2889,89 @@ struct Index {
           List({ space: 6 }) {
             ForEach(this.groupItems(this.pickedGroup), (node: string) => {
               ListItem() {
-                Row({ space: 8 }) {
+                Row({ space: 10 }) {
                   if (this.nodeSelectMode) {
                     Text(this.selectedNodes.indexOf(node) >= 0 ? '✓' : '○')
                       .fontSize(15)
                       .fontColor(this.selectedNodes.indexOf(node) >= 0 ? ACCENT : TEXT_DIM)
-                  } else {
-                    Image($r('app.media.ic_chevron')).width(14).height(14).opacity(0.4)
                   }
-                  Text(node).fontSize(15).fontColor(TEXT).layoutWeight(1).maxLines(1)
-                  if (this.testingNode === node) {
-                    Text('测试中…').fontSize(11).fontColor(ACCENT)
-                  } else {
-                    Text(this.delayLabel(this.nodeDelay(node)))
-                      .fontSize(11)
-                      .fontColor(this.delayColor(this.nodeDelay(node)))
-                    if (!this.nodeSelectMode) {
-                      Text('测')
-                        .fontSize(11)
-                        .fontColor(ACCENT)
-                        .padding({ left: 8, right: 2, top: 4, bottom: 4 })
-                        .onClick(() => {
-                          this.testOneNode(node);
-                        })
+                  Column({ space: 4 }) {
+                    Row({ space: 6 }) {
+                      Text(node)
+                        .fontSize(15)
+                        .fontColor(TEXT)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .layoutWeight(1)
+                      if (!this.nodeSelectMode && this.groupNow(this.pickedGroup) === node) {
+                        Text('当前')
+                          .fontSize(10)
+                          .fontColor(ACCENT)
+                          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                          .borderRadius(6)
+                          .backgroundColor($r('app.color.selected_bg'))
+                      }
                     }
+                    .width('100%')
+                    Row({ space: 6 }) {
+                      Text(this.nodeTypeShort(node)).fontSize(10).fontColor(TEXT_DIM)
+                      if (this.isPolicyGroup(node)) {
+                        Text('策略组')
+                          .fontSize(10)
+                          .fontColor(ACCENT)
+                          .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                          .borderRadius(5)
+                          .backgroundColor($r('app.color.selected_bg'))
+                      } else {
+                        Text('节点').fontSize(10).fontColor(TEXT_DIM).opacity(0.75)
+                      }
+                      if (!this.nodeSelectMode) {
+                        Text('点击查看详情').fontSize(10).fontColor(TEXT_DIM).opacity(0.75)
+                      }
+                    }
+                    .width('100%')
                   }
-                  if (!this.nodeSelectMode && this.groupNow(this.pickedGroup) === node) {
-                    Text('✓').fontSize(15).fontColor(ACCENT)
+                  .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
+                  if (this.nodeSelectMode) {
+                    if (this.testingNode === node) {
+                      Text('测试中…').fontSize(11).fontColor(ACCENT)
+                    } else {
+                      Text(this.delayLabel(this.nodeDelay(node)))
+                        .fontSize(11)
+                        .fontColor(this.delayColor(this.nodeDelay(node)))
+                    }
+                    Text('ⓘ')
+                      .fontSize(17)
+                      .fontColor(ACCENT)
+                      .padding({ left: 6, right: 2, top: 4, bottom: 4 })
+                      .onClick(() => {
+                        this.openNodeDetail(node);
+                      })
+                  } else {
+                    Column({ space: 2 }) {
+                      if (this.testingNode === node) {
+                        Text('测试中…').fontSize(11).fontColor(ACCENT)
+                      } else {
+                        Text(this.delayLabel(this.nodeDelay(node)))
+                          .fontSize(11)
+                          .fontColor(this.delayColor(this.nodeDelay(node)))
+                        Text('测')
+                          .fontSize(11)
+                          .fontColor(ACCENT)
+                          .padding({ left: 8, right: 2, top: 2, bottom: 2 })
+                          .onClick(() => {
+                            this.testOneNode(node);
+                          })
+                      }
+                    }
+                    .alignItems(HorizontalAlign.End)
+                    Image($r('app.media.ic_chevron')).width(14).height(14).opacity(0.4)
                   }
                 }
                 .width('100%')
-                .height(52)
-                .padding({ left: 14, right: 14 })
+                .constraintSize({ minHeight: 66 })
+                .padding({ left: 14, right: 14, top: 8, bottom: 8 })
                 .borderRadius(12)
                 .backgroundColor(this.nodeSelectMode
                   ? (this.selectedNodes.indexOf(node) >= 0 ? $r('app.color.selected_bg') : CARD_INNER)
@@ -2766,8 +2980,7 @@ struct Index {
                   if (this.nodeSelectMode) {
                     this.toggleNodeSelect(node);
                   } else {
-                    this.applySelection(this.pickedGroup, node);
-                    this.showGroups = false;
+                    this.openNodeDetail(node);
                   }
                 })
               }
@@ -2776,6 +2989,250 @@ struct Index {
           .constraintSize({ maxHeight: 380 })
           .scrollBar(BarState.Off)
         }
+      }
+      .width('90%')
+      .padding(16)
+      .backgroundColor(CARD)
+      .borderRadius(22)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor($r('app.color.scrim'))
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN)
+  }
+
+  @Builder
+  NodeDetailRow(label: string, value: string) {
+    Row({ space: 10 }) {
+      Text(label)
+        .fontSize(12)
+        .fontColor(TEXT_DIM)
+        .width(76)
+      Text(value === '' ? '—' : value)
+        .fontSize(13)
+        .fontColor(TEXT)
+        .layoutWeight(1)
+        .copyOption(CopyOptions.LocalDevice)
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Top)
+  }
+
+  /** 详情里会随测速刷新的行：在 UI 表达式内直接读取状态，不能按值传入 Builder */
+  @Builder
+  NodeDetailLiveRow(label: string, kind: string) {
+    Row({ space: 10 }) {
+      Text(label)
+        .fontSize(12)
+        .fontColor(TEXT_DIM)
+        .width(76)
+      if (kind === 'delayQuality') {
+        Text(this.detailDelayQuality())
+          .fontSize(13)
+          .fontColor(TEXT)
+          .layoutWeight(1)
+          .copyOption(CopyOptions.LocalDevice)
+      } else if (kind === 'historyText') {
+        Text(this.detailHistoryText())
+          .fontSize(13)
+          .fontColor(TEXT)
+          .layoutWeight(1)
+          .copyOption(CopyOptions.LocalDevice)
+      } else if (kind === 'historyStats') {
+        Text(this.detailHistoryStats())
+          .fontSize(13)
+          .fontColor(TEXT)
+          .layoutWeight(1)
+          .copyOption(CopyOptions.LocalDevice)
+      }
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Top)
+  }
+
+  @Builder
+  NodeDetailPanel() {
+    Column() {
+      Column({ space: 12 }) {
+        Row() {
+          Text('‹ 返回')
+            .fontSize(14)
+            .fontColor(ACCENT)
+            .padding({ top: 4, bottom: 4, right: 8 })
+            .onClick(() => {
+              this.showNodeDetail = false;
+            })
+          Blank()
+          Text('节点详情').fontSize(17).fontColor(TEXT)
+          Blank()
+          Text('关闭')
+            .fontSize(14)
+            .fontColor(TEXT_DIM)
+            .padding({ top: 4, bottom: 4, left: 8 })
+            .onClick(() => {
+              this.showNodeDetail = false;
+              this.showGroups = false;
+            })
+        }
+        .width('100%')
+
+        Scroll() {
+          Column({ space: 12 }) {
+            Column({ space: 8 }) {
+              Row({ space: 8 }) {
+                Text(this.detailNode)
+                  .fontSize(19)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(TEXT)
+                  .layoutWeight(1)
+                Text(this.detailTypeBadge())
+                  .fontSize(10)
+                  .fontColor(ACCENT)
+                  .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                  .borderRadius(8)
+                  .backgroundColor($r('app.color.selected_bg'))
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Top)
+
+              Row({ space: 8 }) {
+                Text(this.detailProtocolHint())
+                  .fontSize(12)
+                  .fontColor(TEXT_DIM)
+                  .layoutWeight(1)
+                if (this.detailIsCurrent()) {
+                  Text('当前使用中')
+                    .fontSize(11)
+                    .fontColor(ACCENT)
+                }
+                Text(this.delayLabel(this.nodeDelay(this.detailNode)))
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.delayColor(this.nodeDelay(this.detailNode)))
+              }
+              .width('100%')
+            }
+            .width('100%')
+            .padding(14)
+            .borderRadius(16)
+            .backgroundColor(CARD_INNER)
+            .alignItems(HorizontalAlign.Start)
+
+            Row({ space: 8 }) {
+              Button(this.testingNode === this.detailNode ? '测速中…' : '测试延迟')
+                .height(40)
+                .layoutWeight(1)
+                .fontSize(13)
+                .fontColor(TEXT)
+                .backgroundColor(CARD_BTN)
+                .borderRadius(12)
+                .enabled(this.testingNode !== this.detailNode)
+                .onClick(() => {
+                  this.testOneNode(this.detailNode);
+                })
+              if (this.canSetDetailNode()) {
+                Button(this.detailIsCurrent() ? '当前使用中' : '设为当前节点')
+                  .height(40)
+                  .layoutWeight(1)
+                  .fontSize(13)
+                  .fontColor(Color.White)
+                  .backgroundColor(ACCENT)
+                  .borderRadius(12)
+                  .enabled(!this.detailIsCurrent())
+                  .onClick(() => {
+                    this.useDetailNode();
+                  })
+              }
+            }
+            .width('100%')
+
+            if (this.isPolicyGroup(this.detailNode)) {
+              Button('进入该策略组 ›')
+                .width('100%')
+                .height(40)
+                .fontSize(13)
+                .fontColor(ACCENT)
+                .backgroundColor(CARD_BTN)
+                .borderRadius(12)
+                .onClick(() => {
+                  const parent: string = this.pickedGroup;
+                  if (parent.length > 0 && parent !== this.detailNode) {
+                    const history: string[] = this.groupHistory.slice();
+                    history.push(parent);
+                    this.groupHistory = history;
+                  }
+                  this.exitNodeSelect();
+                  this.pickedGroup = this.detailNode;
+                  this.showNodeDetail = false;
+                })
+            }
+
+            if (this.detailActionHint().length > 0) {
+              Text(this.detailActionHint())
+                .fontSize(11)
+                .fontColor(TEXT_DIM)
+                .width('100%')
+                .textAlign(TextAlign.Center)
+            }
+
+            Column({ space: 10 }) {
+              Text('基本信息')
+                .fontSize(12)
+                .fontColor(TEXT_DIM)
+                .width('100%')
+              this.NodeDetailRow('类型', this.detailProtocolHint())
+              this.NodeDetailRow('当前状态', this.detailStatusText())
+              this.NodeDetailLiveRow('延迟质量', 'delayQuality')
+              this.NodeDetailRow('UDP 中继', this.detailUdpText())
+              if (this.isPolicyGroup(this.detailNode)) {
+                this.NodeDetailRow('成员数量', this.detailGroupCountText())
+                this.NodeDetailRow('当前指向', this.detailGroupNowText())
+              } else {
+                if (this.detailServer.length > 0) {
+                  this.NodeDetailRow('服务器', this.detailServer)
+                }
+                if (this.detailTls.length > 0) {
+                  this.NodeDetailRow('TLS', this.detailTls)
+                }
+                if (this.detailTransport.length > 0) {
+                  this.NodeDetailRow('传输', this.detailTransport)
+                }
+                if (this.detailExtra.length > 0) {
+                  this.NodeDetailRow('参数', this.detailExtra)
+                }
+              }
+              ForEach(this.detailFields, (field: NodeDetailField) => {
+                this.NodeDetailRow(field.label, field.value)
+              }, (field: NodeDetailField) => field.label + '=' + field.value)
+              this.NodeDetailRow('所属策略组', this.detailParentsText())
+            }
+            .width('100%')
+            .padding(14)
+            .borderRadius(16)
+            .backgroundColor(CARD_INNER)
+            .alignItems(HorizontalAlign.Start)
+
+            Column({ space: 10 }) {
+              Text('测速历史')
+                .fontSize(12)
+                .fontColor(TEXT_DIM)
+                .width('100%')
+              this.NodeDetailLiveRow('最近记录', 'historyText')
+              if (this.detailHistoryCount() > 0) {
+                this.NodeDetailLiveRow('统计', 'historyStats')
+              }
+            }
+            .width('100%')
+            .padding(14)
+            .borderRadius(16)
+            .backgroundColor(CARD_INNER)
+            .alignItems(HorizontalAlign.Start)
+          }
+          .width('100%')
+        }
+        .constraintSize({ maxHeight: 590 })
+        .scrollBar(BarState.Off)
       }
       .width('90%')
       .padding(16)
@@ -3465,6 +3922,19 @@ struct Index {
       this.appVersion = info.versionName;
     } catch (e) {
       this.appVersion = '1.0.0';
+    }
+  }
+
+  /** 设置页摘要依赖安装版本与当前内核版本，进入设置页时同步刷新 */
+  private refreshSettingsSummary(): void {
+    this.loadAppVersion();
+    try {
+      const v: string = this.kb().sbVersion();
+      if (v.length > 0 && v !== 'unknown') {
+        this.coreVersion = v;
+      }
+    } catch (e) {
+      // 保留已有版本号
     }
   }
 
@@ -7743,8 +8213,8 @@ struct Index {
       if (this.disposed) {
         return;
       }
-      this.groups = snap.groups;
-      this.nodes = snap.nodes;
+      this.groups = this.mergeProxyHistory(snap.groups, this.groups);
+      this.nodes = this.mergeProxyHistory(snap.nodes, this.nodes);
       return;
     } catch (e) {
       // 非 VPN 模式也可能暂时连不上内核，回退读文件
@@ -7758,8 +8228,8 @@ struct Index {
     try {
       const raw: string = fs.readTextSync(this.ctxDir() + '/proxies.json');
       const snap2 = parseProxies(raw);
-      this.groups = snap2.groups;
-      this.nodes = snap2.nodes;
+      this.groups = this.mergeProxyHistory(snap2.groups, this.groups);
+      this.nodes = this.mergeProxyHistory(snap2.nodes, this.nodes);
     } catch (e) {
       // 文件还没生成时保持旧数据
     }
@@ -7791,6 +8261,493 @@ struct Index {
       }
     }
     return [];
+  }
+
+  /** 在策略组与叶子节点里查找一个代理条目 */
+  private proxyEntry(name: string): ProxyEntry | undefined {
+    for (let i = 0; i < this.groups.length; i++) {
+      if (this.groups[i].name === name) {
+        return this.groups[i];
+      }
+    }
+    for (let i = 0; i < this.nodes.length; i++) {
+      if (this.nodes[i].name === name) {
+        return this.nodes[i];
+      }
+    }
+    return undefined;
+  }
+
+  private isPolicyGroup(name: string): boolean {
+    for (let i = 0; i < this.groups.length; i++) {
+      if (this.groups[i].name === name) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private groupTypeShort(type: string): string {
+    const t: string = type.toLowerCase();
+    if (t === 'selector') { return '手动选择'; }
+    if (t === 'urltest') { return '自动测速'; }
+    if (t === 'fallback') { return '故障转移'; }
+    if (t === 'loadbalance') { return '负载均衡'; }
+    if (t === 'relay') { return '链式代理'; }
+    return type.length > 0 ? type : '策略组';
+  }
+
+  private nodeTypeShort(name: string): string {
+    const e: ProxyEntry | undefined = this.proxyEntry(name);
+    if (e === undefined || e.type.length === 0) {
+      return '未知类型';
+    }
+    if (e.all.length > 0) {
+      return this.groupTypeShort(e.type) + '策略组';
+    }
+    const t: string = e.type.toLowerCase();
+    if (t === 'direct') { return '直连出站'; }
+    if (t === 'reject' || t === 'rejectdrop' || t === 'drop') { return '拦截出站'; }
+    return e.type;
+  }
+
+  private detailTypeBadge(): string {
+    const e: ProxyEntry | undefined = this.proxyEntry(this.detailNode);
+    if (e === undefined || e.type.length === 0) {
+      return '未知';
+    }
+    return e.type;
+  }
+
+  private detailProtocolHint(): string {
+    return this.nodeTypeShort(this.detailNode);
+  }
+
+  private detailIsCurrent(): boolean {
+    return this.pickedGroup.length > 0 && this.groupNow(this.pickedGroup) === this.detailNode;
+  }
+
+  private canSetDetailNode(): boolean {
+    return this.pickedGroup.length > 0 && this.groupType(this.pickedGroup).toLowerCase() === 'selector';
+  }
+
+  private detailActionHint(): string {
+    if (this.detailNode.length === 0) {
+      return '';
+    }
+    if (this.isPolicyGroup(this.detailNode)) {
+      return '这是一个策略组，可进入查看它的成员';
+    }
+    if (!this.canSetDetailNode()) {
+      return '该组由内核自动选择，不能手动指定成员';
+    }
+    if (this.detailIsCurrent()) {
+      return '当前已在「' + this.pickedGroup + '」中使用';
+    }
+    return '';
+  }
+
+  private detailStatusText(): string {
+    if (this.detailIsCurrent()) {
+      return '当前选中（' + this.pickedGroup + '）';
+    }
+    if (this.isPolicyGroup(this.detailNode)) {
+      return '策略组';
+    }
+    return this.canSetDetailNode() ? '可选节点' : '自动策略组成员（不可手动指定）';
+  }
+
+  private detailDelayQuality(): string {
+    const ms: number = this.nodeDelay(this.detailNode);
+    if (ms <= 0) {
+      return '暂无测速结果';
+    }
+    if (ms < 100) { return '很快 · ' + ms + ' ms'; }
+    if (ms < 200) { return '良好 · ' + ms + ' ms'; }
+    if (ms < 400) { return '一般 · ' + ms + ' ms'; }
+    return '较慢 · ' + ms + ' ms';
+  }
+
+  private detailUdpText(): string {
+    const e: ProxyEntry | undefined = this.proxyEntry(this.detailNode);
+    if (e === undefined) {
+      return '未知';
+    }
+    return e.udp ? '支持 UDP' : '不支持 UDP（仅 TCP）';
+  }
+
+  private detailGroupCountText(): string {
+    const e: ProxyEntry | undefined = this.proxyEntry(this.detailNode);
+    return e === undefined ? '—' : e.all.length + ' 个成员';
+  }
+
+  private detailGroupNowText(): string {
+    const e: ProxyEntry | undefined = this.proxyEntry(this.detailNode);
+    if (e === undefined || e.now.length === 0) {
+      return '—';
+    }
+    return e.now;
+  }
+
+  private detailParentsText(): string {
+    const names: string[] = [];
+    for (let i = 0; i < this.groups.length; i++) {
+      if (this.groups[i].all.indexOf(this.detailNode) >= 0) {
+        names.push(this.groups[i].name);
+      }
+    }
+    return names.length > 0 ? names.join('、') : '未被策略组直接引用';
+  }
+
+  private detailHistoryDelays(): number[] {
+    const vals: number[] = [];
+    const e: ProxyEntry | undefined = this.proxyEntry(this.detailNode);
+    if (e === undefined) {
+      return vals;
+    }
+    for (let i = 0; i < e.history.length; i++) {
+      if (e.history[i].delay > 0) {
+        vals.push(e.history[i].delay);
+      }
+    }
+    return vals;
+  }
+
+  private detailHistoryCount(): number {
+    return this.detailHistoryDelays().length;
+  }
+
+  private detailHistoryText(): string {
+    const vals: number[] = this.detailHistoryDelays();
+    if (vals.length === 0) {
+      return '暂无记录，点击「测试延迟」后可查看';
+    }
+    const start: number = Math.max(0, vals.length - 6);
+    const parts: string[] = [];
+    for (let i = start; i < vals.length; i++) {
+      parts.push(vals[i] + ' ms');
+    }
+    return parts.join('  →  ');
+  }
+
+  private detailHistoryStats(): string {
+    const vals: number[] = this.detailHistoryDelays();
+    if (vals.length === 0) {
+      return '';
+    }
+    let min: number = vals[0];
+    let max: number = vals[0];
+    let sum: number = 0;
+    for (let i = 0; i < vals.length; i++) {
+      const v: number = vals[i];
+      if (v < min) { min = v; }
+      if (v > max) { max = v; }
+      sum += v;
+    }
+    return '最低 ' + min + ' ms · 平均 ' + Math.round(sum / vals.length) + ' ms · 最高 ' + max + ' ms · 共 ' +
+      vals.length + ' 次';
+  }
+
+  private openNodeDetail(name: string): void {
+    this.detailNode = name;
+    this.detailServer = '';
+    this.detailTls = '';
+    this.detailTransport = '';
+    this.detailExtra = '';
+    this.detailFields = [];
+    this.loadNodeConfigDetail(name);
+    this.showNodeDetail = true;
+  }
+
+  private useDetailNode(): void {
+    if (!this.canSetDetailNode() || this.detailIsCurrent()) {
+      return;
+    }
+    this.applySelection(this.pickedGroup, this.detailNode);
+    this.showNodeDetail = false;
+    this.showGroups = false;
+  }
+
+  private backToGroupParent(): void {
+    this.exitNodeSelect();
+    if (this.groupHistory.length > 0) {
+      const history: string[] = this.groupHistory.slice();
+      const parent: string = history.pop() ?? '';
+      this.groupHistory = history;
+      this.pickedGroup = parent;
+      return;
+    }
+    this.pickedGroup = '';
+  }
+
+  /** 从当前内核活动配置补充节点的服务器、TLS、传输等详情（不展示密码/UUID 等敏感字段） */
+  private loadNodeConfigDetail(name: string): void {
+    let text: string = '';
+    try {
+      text = fs.readTextSync(this.ctxDir() + '/vpn-active.json');
+    } catch (e) {
+      return;
+    }
+    let parsed: Object;
+    try {
+      parsed = JSON.parse(text) as Object;
+    } catch (e) {
+      return;
+    }
+    if (parsed === null || parsed === undefined || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return;
+    }
+    const root: Record<string, Object> = parsed as Record<string, Object>;
+    const rawOutbounds: Object | undefined = root['outbounds'];
+    if (rawOutbounds === undefined || rawOutbounds === null || !Array.isArray(rawOutbounds)) {
+      return;
+    }
+    const outbounds: Object[] = rawOutbounds as Object[];
+    let found: Record<string, Object> | undefined = undefined;
+    for (let i = 0; i < outbounds.length; i++) {
+      const item: Object = outbounds[i];
+      if (item === null || item === undefined || typeof item !== 'object' || Array.isArray(item)) {
+        continue;
+      }
+      const rec: Record<string, Object> = item as Record<string, Object>;
+      const tag: Object | undefined = rec['tag'];
+      if (tag !== undefined && tag !== null && tag.toString() === name) {
+        found = rec;
+        break;
+      }
+    }
+    if (found === undefined) {
+      return;
+    }
+    const srvRaw: Object | undefined = found['server'];
+    if (srvRaw !== undefined && srvRaw !== null) {
+      let server: string = srvRaw.toString();
+      const portRaw: Object | undefined = found['server_port'];
+      if (portRaw !== undefined && portRaw !== null) {
+        const ps: string = portRaw.toString();
+        if (ps.length > 0) {
+          server += ':' + ps;
+        }
+      }
+      this.detailServer = server;
+    }
+    const tlsRaw: Object | undefined = found['tls'];
+    if (tlsRaw !== undefined && tlsRaw !== null && typeof tlsRaw === 'object' && !Array.isArray(tlsRaw)) {
+      const tls: Record<string, Object> = tlsRaw as Record<string, Object>;
+      const tlsParts: string[] = [];
+      if (tls['enabled'] === true) {
+        tlsParts.push('已启用');
+      } else if (tls['enabled'] === false) {
+        tlsParts.push('未启用');
+      }
+      const sniRaw: Object | undefined = tls['server_name'];
+      if (sniRaw !== undefined && sniRaw !== null && sniRaw.toString().length > 0) {
+        tlsParts.push('SNI ' + sniRaw.toString());
+      }
+      if (tls['insecure'] === true) {
+        tlsParts.push('跳过证书校验');
+      }
+      const alpnRaw: Object | undefined = tls['alpn'];
+      if (alpnRaw !== undefined && alpnRaw !== null && Array.isArray(alpnRaw)) {
+        const alpnArr: Object[] = alpnRaw as Object[];
+        const alpnNames: string[] = [];
+        for (let i = 0; i < alpnArr.length; i++) {
+          if (alpnArr[i] !== undefined && alpnArr[i] !== null) {
+            alpnNames.push(alpnArr[i].toString());
+          }
+        }
+        if (alpnNames.length > 0) {
+          tlsParts.push('ALPN ' + alpnNames.join('/'));
+        }
+      }
+      const utlsRaw: Object | undefined = tls['utls'];
+      if (utlsRaw !== undefined && utlsRaw !== null && typeof utlsRaw === 'object' && !Array.isArray(utlsRaw)) {
+        const utls: Record<string, Object> = utlsRaw as Record<string, Object>;
+        const fpRaw: Object | undefined = utls['fingerprint'];
+        if (fpRaw !== undefined && fpRaw !== null && fpRaw.toString().length > 0) {
+          tlsParts.push('uTLS ' + fpRaw.toString());
+        }
+      }
+      const realityRaw: Object | undefined = tls['reality'];
+      if (realityRaw !== undefined && realityRaw !== null && typeof realityRaw === 'object' &&
+        !Array.isArray(realityRaw)) {
+        const reality: Record<string, Object> = realityRaw as Record<string, Object>;
+        if (reality['enabled'] === true) {
+          tlsParts.push('Reality');
+        }
+      }
+      this.detailTls = tlsParts.join(' · ');
+    }
+    const trRaw: Object | undefined = found['transport'];
+    if (trRaw !== undefined && trRaw !== null && typeof trRaw === 'object' && !Array.isArray(trRaw)) {
+      const tr: Record<string, Object> = trRaw as Record<string, Object>;
+      const trParts: string[] = [];
+      const typeRaw: Object | undefined = tr['type'];
+      if (typeRaw !== undefined && typeRaw !== null && typeRaw.toString().length > 0) {
+        trParts.push(typeRaw.toString());
+      }
+      const pathRaw: Object | undefined = tr['path'];
+      if (pathRaw !== undefined && pathRaw !== null && pathRaw.toString().length > 0) {
+        trParts.push('path ' + pathRaw.toString());
+      }
+      const hostRaw: Object | undefined = tr['host'];
+      if (hostRaw !== undefined && hostRaw !== null) {
+        if (Array.isArray(hostRaw)) {
+          const hosts: string[] = [];
+          const hostArr: Object[] = hostRaw as Object[];
+          for (let i = 0; i < hostArr.length; i++) {
+            if (hostArr[i] !== undefined && hostArr[i] !== null) {
+              hosts.push(hostArr[i].toString());
+            }
+          }
+          if (hosts.length > 0) {
+            trParts.push('host ' + hosts.join(','));
+          }
+        } else if (hostRaw.toString().length > 0) {
+          trParts.push('host ' + hostRaw.toString());
+        }
+      }
+      const serviceRaw: Object | undefined = tr['service_name'];
+      if (serviceRaw !== undefined && serviceRaw !== null && serviceRaw.toString().length > 0) {
+        trParts.push('service ' + serviceRaw.toString());
+      }
+      const headersRaw: Object | undefined = tr['headers'];
+      if (headersRaw !== undefined && headersRaw !== null && typeof headersRaw === 'object' &&
+        !Array.isArray(headersRaw)) {
+        const headers: Record<string, Object> = headersRaw as Record<string, Object>;
+        const headerNames: string[] = Object.keys(headers);
+        for (let i = 0; i < headerNames.length; i++) {
+          const lower: string = headerNames[i].toLowerCase();
+          if (lower !== 'host' && lower !== 'user-agent') {
+            continue;
+          }
+          const headerValue: Object | undefined = headers[headerNames[i]];
+          if (headerValue === undefined || headerValue === null) {
+            continue;
+          }
+          if (Array.isArray(headerValue)) {
+            const values: string[] = [];
+            const valueArr: Object[] = headerValue as Object[];
+            for (let j = 0; j < valueArr.length; j++) {
+              if (valueArr[j] !== undefined && valueArr[j] !== null) {
+                values.push(valueArr[j].toString());
+              }
+            }
+            if (values.length > 0) {
+              trParts.push((lower === 'host' ? 'Host ' : 'User-Agent ') + values.join(','));
+            }
+          } else if (headerValue.toString().length > 0) {
+            trParts.push((lower === 'host' ? 'Host ' : 'User-Agent ') + headerValue.toString());
+          }
+        }
+      }
+      this.detailTransport = trParts.join(' · ');
+    }
+    const extras: string[] = [];
+    const flowRaw: Object | undefined = found['flow'];
+    if (flowRaw !== undefined && flowRaw !== null && flowRaw.toString().length > 0) {
+      extras.push('Flow ' + flowRaw.toString());
+    }
+    const packetRaw: Object | undefined = found['packet_encoding'];
+    if (packetRaw !== undefined && packetRaw !== null && packetRaw.toString().length > 0) {
+      extras.push('Packet ' + packetRaw.toString());
+    }
+    const pluginRaw: Object | undefined = found['plugin'];
+    if (pluginRaw !== undefined && pluginRaw !== null && pluginRaw.toString().length > 0) {
+      extras.push('Plugin ' + pluginRaw.toString());
+    }
+    const networkRaw: Object | undefined = found['network'];
+    if (networkRaw !== undefined && networkRaw !== null && networkRaw.toString().length > 0) {
+      extras.push('Network ' + networkRaw.toString());
+    }
+    this.detailExtra = extras.join(' · ');
+
+    // 协议专属参数与策略组参数（只展示非敏感配置）
+    const fields: NodeDetailField[] = [];
+    const typeRawCfg: Object | undefined = found['type'];
+    const cfgType: string = typeRawCfg === undefined || typeRawCfg === null ?
+      '' : typeRawCfg.toString().toLowerCase();
+    if (cfgType === 'urltest' || cfgType === 'fallback' || cfgType === 'loadbalance') {
+      const urlRaw: Object | undefined = found['url'];
+      if (urlRaw !== undefined && urlRaw !== null && urlRaw.toString().length > 0) {
+        fields.push({ label: '测试地址', value: urlRaw.toString() });
+      }
+      const intervalRaw: Object | undefined = found['interval'];
+      if (intervalRaw !== undefined && intervalRaw !== null && intervalRaw.toString().length > 0) {
+        fields.push({ label: '测试间隔', value: intervalRaw.toString() });
+      }
+      const toleranceRaw: Object | undefined = found['tolerance'];
+      if (toleranceRaw !== undefined && toleranceRaw !== null && toleranceRaw.toString().length > 0) {
+        fields.push({ label: '容差', value: toleranceRaw.toString() + ' ms' });
+      }
+      const idleRaw: Object | undefined = found['idle_timeout'];
+      if (idleRaw !== undefined && idleRaw !== null && idleRaw.toString().length > 0) {
+        fields.push({ label: '空闲超时', value: idleRaw.toString() });
+      }
+    }
+    if (cfgType === 'selector') {
+      const defaultRaw: Object | undefined = found['default'];
+      if (defaultRaw !== undefined && defaultRaw !== null && defaultRaw.toString().length > 0) {
+        fields.push({ label: '默认选择', value: defaultRaw.toString() });
+      }
+    }
+    if (cfgType === 'shadowsocks') {
+      const methodRaw: Object | undefined = found['method'];
+      if (methodRaw !== undefined && methodRaw !== null && methodRaw.toString().length > 0) {
+        fields.push({ label: '加密方式', value: methodRaw.toString() });
+      }
+    }
+    if (cfgType === 'shadowtls' || cfgType === 'snell') {
+      const versionRaw: Object | undefined = found['version'];
+      if (versionRaw !== undefined && versionRaw !== null && versionRaw.toString().length > 0) {
+        fields.push({ label: '协议版本', value: (cfgType === 'snell' ? 'Snell v' : 'ShadowTLS v') + versionRaw.toString() });
+      }
+    }
+    if (cfgType === 'hysteria') {
+      const upText: Object | undefined = found['up'];
+      const downText: Object | undefined = found['down'];
+      const upMbps: Object | undefined = found['up_mbps'];
+      const downMbps: Object | undefined = found['down_mbps'];
+      const upValue: string = upText !== undefined && upText !== null ? upText.toString() :
+        (upMbps !== undefined && upMbps !== null ? upMbps.toString() + ' Mbps' : '');
+      const downValue: string = downText !== undefined && downText !== null ? downText.toString() :
+        (downMbps !== undefined && downMbps !== null ? downMbps.toString() + ' Mbps' : '');
+      if (upValue.length > 0 || downValue.length > 0) {
+        fields.push({ label: '带宽', value: '↑ ' + (upValue.length > 0 ? upValue : '—') + ' · ↓ ' +
+          (downValue.length > 0 ? downValue : '—') });
+      }
+    }
+    if (cfgType === 'tuic') {
+      const congestionRaw: Object | undefined = found['congestion_control'];
+      if (congestionRaw !== undefined && congestionRaw !== null && congestionRaw.toString().length > 0) {
+        fields.push({ label: '拥塞控制', value: congestionRaw.toString() });
+      }
+    }
+    if (cfgType === 'vmess') {
+      const securityRaw: Object | undefined = found['security'];
+      if (securityRaw !== undefined && securityRaw !== null && securityRaw.toString().length > 0) {
+        fields.push({ label: '加密安全', value: securityRaw.toString() });
+      }
+      const alterRaw: Object | undefined = found['alter_id'];
+      if (alterRaw !== undefined && alterRaw !== null) {
+        fields.push({ label: 'Alter ID', value: alterRaw.toString() });
+      }
+    }
+    if (cfgType === 'vless') {
+      const encryptionRaw: Object | undefined = found['encryption'];
+      if (encryptionRaw !== undefined && encryptionRaw !== null && encryptionRaw.toString().length > 0) {
+        fields.push({ label: '加密', value: encryptionRaw.toString() });
+      }
+    }
+    const detourRaw: Object | undefined = found['detour'];
+    if (detourRaw !== undefined && detourRaw !== null && detourRaw.toString().length > 0) {
+      fields.push({ label: '前置出站', value: detourRaw.toString() });
+    }
+    const dialerProxyRaw: Object | undefined = found['dialer-proxy'];
+    if (dialerProxyRaw !== undefined && dialerProxyRaw !== null && dialerProxyRaw.toString().length > 0) {
+      fields.push({ label: '拨号代理', value: dialerProxyRaw.toString() });
+    }
+    this.detailFields = fields;
   }
 
   /** 顺着选择链跟到真正的叶子节点（不截断，用于查延迟） */
@@ -7835,6 +8792,12 @@ struct Index {
     for (let i = 0; i < this.nodes.length; i++) {
       if (this.nodes[i].name === name) {
         return this.nodes[i].delay;
+      }
+    }
+    // 嵌套策略组也有自己的最近测速结果（raw /proxies 的 history）
+    for (let i = 0; i < this.groups.length; i++) {
+      if (this.groups[i].name === name) {
+        return this.groups[i].delay;
       }
     }
     return 0;
@@ -8074,13 +9037,58 @@ struct Index {
     return ok;
   }
 
+  /**
+   * 内核 /proxies 的 history 只保留最新一条；界面需要跨多轮快照累积测速样本。
+   * 以 time+delay 去重，兼容内核一次返回完整历史与仅返回最新一条两种情况。
+   */
+  private mergeDelayHistory(previous: ProxyHistoryPoint[], incoming: ProxyHistoryPoint[]): ProxyHistoryPoint[] {
+    const merged: ProxyHistoryPoint[] = previous.slice();
+    for (let i = 0; i < incoming.length; i++) {
+      const point: ProxyHistoryPoint = incoming[i];
+      let exists: boolean = false;
+      for (let j = 0; j < merged.length; j++) {
+        if (merged[j].time === point.time && merged[j].delay === point.delay) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        merged.push(point);
+      }
+    }
+    if (merged.length > 20) {
+      merged.splice(0, merged.length - 20);
+    }
+    return merged;
+  }
+
+  private mergeProxyHistory(incoming: ProxyEntry[], previous: ProxyEntry[]): ProxyEntry[] {
+    const merged: ProxyEntry[] = [];
+    for (let i = 0; i < incoming.length; i++) {
+      const cur: ProxyEntry = incoming[i];
+      let oldHistory: ProxyHistoryPoint[] = [];
+      for (let j = 0; j < previous.length; j++) {
+        if (previous[j].name === cur.name) {
+          oldHistory = previous[j].history;
+          break;
+        }
+      }
+      merged.push({
+        name: cur.name, type: cur.type, now: cur.now, all: cur.all, delay: cur.delay,
+        udp: cur.udp, history: this.mergeDelayHistory(oldHistory, cur.history)
+      });
+    }
+    return merged;
+  }
+
   private updateNodeDelay(name: string, delay: number): void {
     const updated: ProxyEntry[] = [];
     for (let i = 0; i < this.nodes.length; i++) {
       const item: ProxyEntry = this.nodes[i];
       if (item.name === name) {
         updated.push({
-          name: item.name, type: item.type, now: item.now, all: item.all, delay: delay
+          name: item.name, type: item.type, now: item.now, all: item.all, delay: delay,
+          udp: item.udp, history: item.history.slice()
         });
       } else {
         updated.push(item);
@@ -11555,7 +12563,7 @@ struct Index {
     return out;
   }
 
-  /** 压到「关键信息」一行放下：去前缀、重写连接事件，超过 56 字符从中间截断；完整原文留给详情弹窗 */
+  /** 压缩日志前缀并重写连接事件；正文最多保留 140 字符，完整原文仍可在详情弹窗查看 */
   private compactLog(line: string): string {
     let s: string = line;
     s = s.replace(/^[+-]\d{4} \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} /, '');
@@ -11631,10 +12639,10 @@ struct Index {
     s = s.replace('tun: started at tun', 'tun: started');
     // connection: connection download finished → download finished
     s = s.replace(/^connection: connection /, '');
-    // 超长时从中间截：行尾通常是目标地址，一刀切尾巴会把最有用的信息切掉
-    if (s.length > 56) {
-      const head: number = 25;
-      const tail: number = 56 - 1 - head;
+    // 放宽到两行可读长度；超长时仍从中间截，保留行尾常见的目标地址/错误详情
+    if (s.length > 140) {
+      const head: number = 64;
+      const tail: number = 140 - 1 - head;
       s = s.substring(0, head) + '…' + s.substring(s.length - tail);
     }
     return s;
@@ -11704,11 +12712,23 @@ struct Index {
     const out: string[] = [];
     const orig: string[] = [];
     const q: string = this.logQuery.trim().toLowerCase();
+    let visibleAll: number = 0;
+    let errors: number = 0;
+    let warns: number = 0;
     for (let i = 0; i < this.allLogLines.length; i++) {
       const l: string = this.allLogLines[i];
       const lvl: number = this.lineLevel(l);
       if (this.logHideProbe && this.isProbeLog(l)) {
         continue;
+      }
+      // 概览统计按当前「隐藏测速」口径计算，不受级别/搜索筛选影响；
+      // 切到「错误」后仍能看到其它级别数量。
+      visibleAll++;
+      if (lvl === 4) {
+        errors++;
+      }
+      if (lvl >= 3) {
+        warns++;
       }
       if (this.logLevel > 0 && lvl > 0 && lvl < this.logLevel) {
         continue;
@@ -11720,6 +12740,9 @@ struct Index {
       orig.push(l);
     }
     this.logTotal = this.allLogLines.length;
+    this.logAllLevelCount = visibleAll;
+    this.logErrorCount = errors;
+    this.logWarnCount = warns;
     this.logLines = out;
     this.logOriginals = orig;
     this.logSource.setItems(out);
@@ -11755,6 +12778,30 @@ struct Index {
       return opts[this.logLevel];
     }
     return '全部';
+  }
+
+  private logSummaryCount(level: number): number {
+    if (level === 0) {
+      return this.logAllLevelCount;
+    }
+    if (level === 4) {
+      return this.logErrorCount;
+    }
+    return this.logWarnCount;
+  }
+
+  private logSummaryColor(level: number): ResourceColor {
+    if (this.logLevel === level) {
+      return ACCENT;
+    }
+    const n: number = this.logSummaryCount(level);
+    if (level === 4 && n > 0) {
+      return $r('app.color.log_error');
+    }
+    if (level === 3 && n > 0) {
+      return $r('app.color.log_warn');
+    }
+    return TEXT_DIM;
   }
 
   private toggleLogPause(): void {
@@ -12182,6 +13229,9 @@ struct Index {
     this.logLines = [];
     this.logOriginals = [];
     this.logTotal = 0;
+    this.logAllLevelCount = 0;
+    this.logErrorCount = 0;
+    this.logWarnCount = 0;
     this.lastLogRaw = '';
     // 文件已被截断/删除：水位复位，否则内核重新写回同样长度时会被判成「没变化」
     this.lastLogSize = -1;

@@ -71,8 +71,30 @@ check('parseProxies(坏条目与坏字段)', () => {
   };
 }, {
   proxies: 3, groups: 1, nodes: 2,
-  g: { name: 'g', type: '', now: '', all: ['A', '3'], delay: 0 },
+  g: { name: 'g', type: '', now: '', all: ['A', '3'], delay: 0, udp: false, history: [] },
   nDelay: 12, negDelay: 0
+});
+
+check('parseProxies(udp 与测速历史)', () => {
+  const s = mod.parseProxies(JSON.stringify({ proxies: {
+    n: {
+      type: 'Naive',
+      udp: false,
+      history: [
+        { time: '2026-12-28T03:59:00.000Z', delay: 500 },
+        { time: '2026-12-28T03:59:25.954Z', delay: 408 }
+      ]
+    }
+  } }));
+  const n = s.nodes.find(p => p.name === 'n');
+  return { udp: n.udp, delay: n.delay, history: n.history };
+}, {
+  udp: false,
+  delay: 408,
+  history: [
+    { time: '2026-12-28T03:59:00.000Z', delay: 500 },
+    { time: '2026-12-28T03:59:25.954Z', delay: 408 }
+  ]
 });
 
 process.exitCode = failed > 0 ? 1 : 0;

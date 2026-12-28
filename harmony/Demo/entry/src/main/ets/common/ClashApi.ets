@@ -1,12 +1,19 @@
 import { http } from '@kit.NetworkKit';
 import { promptAction } from '@kit.ArkUI';
 
+export interface ProxyHistoryPoint {
+  time: string;
+  delay: number;
+}
+
 export interface ProxyEntry {
   name: string;
   type: string;
   now: string;
   all: string[];
   delay: number;
+  udp: boolean;
+  history: ProxyHistoryPoint[];
 }
 
 export interface KernelSnapshot {
@@ -173,6 +180,7 @@ export function parseProxies(raw: string): KernelSnapshot {
     const rawNow: Object | undefined = item['now'];
     const type: string = rawType === undefined || rawType === null ? '' : rawType.toString();
     const now: string = rawNow === undefined || rawNow === null ? '' : rawNow.toString();
+    const udp: boolean = item['udp'] === true;
     let options: string[] = [];
     if (item['all'] !== undefined && item['all'] !== null && Array.isArray(item['all'])) {
       const arr: Object[] = item['all'] as Object[];
@@ -184,22 +192,39 @@ export function parseProxies(raw: string): KernelSnapshot {
       }
     }
     let delay: number = 0;
+    const history: ProxyHistoryPoint[] = [];
     if (item['history'] !== undefined && item['history'] !== null && Array.isArray(item['history'])) {
       const hist: Object[] = item['history'] as Object[];
-      if (hist.length > 0) {
-        const rawLast: Object = hist[hist.length - 1];
-        // history 末项必须是对象：内核可能回 [null] 或 [0]
-        if (rawLast !== null && rawLast !== undefined && typeof rawLast === 'object' && !Array.isArray(rawLast)) {
-          const last: Record<string, Object> = rawLast as Record<string, Object>;
-          if (last['delay'] !== undefined && last['delay'] !== null) {
-            const n: number = Number(last['delay']);
-            // NaN/负数会让界面显示异常延迟，退化成 0（未知）
-            delay = Number.isFinite(n) && n > 0 ? n : 0;
+      for (let k = 0; k < hist.length; k++) {
+        const rawPoint: Object | undefined = hist[k];
+        // history 每项必须是对象：内核可能回 null / 数字等异常值
+        if (rawPoint === null || rawPoint === undefined || typeof rawPoint !== 'object' ||
+          Array.isArray(rawPoint)) {
+          if (k === hist.length - 1) {
+            delay = 0;
           }
+          continue;
+        }
+        const point: Record<string, Object> = rawPoint as Record<string, Object>;
+        const rawDelay: Object | undefined = point['delay'];
+        const n: number = rawDelay === undefined || rawDelay === null ? NaN : Number(rawDelay);
+        if (Number.isFinite(n) && n > 0) {
+          const rawTime: Object | undefined = point['time'];
+          history.push({
+            time: rawTime === undefined || rawTime === null ? '' : rawTime.toString(),
+            delay: n
+          });
+        }
+        if (k === hist.length - 1) {
+          // 当前延迟只看最后一项；最后一项无效时显示 0（未知）
+          delay = Number.isFinite(n) && n > 0 ? n : 0;
         }
       }
+      if (history.length > 20) {
+        history.splice(0, history.length - 20);
+      }
     }
-    all.push({ name: name, type: type, now: now, all: options, delay: delay });
+    all.push({ name: name, type: type, now: now, all: options, delay: delay, udp: udp, history: history });
   }
   const groups: ProxyEntry[] = all.filter((p: ProxyEntry) => p.all.length > 0);
   const nodes: ProxyEntry[] = all.filter((p: ProxyEntry) => p.all.length === 0);

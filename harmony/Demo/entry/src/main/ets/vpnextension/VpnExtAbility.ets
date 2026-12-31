@@ -8,7 +8,7 @@ import { http } from '@kit.NetworkKit';
 // 第 33 轮：不再静态 import 两个内核 .so（那样 :vpn 进程启动即同时映射 libentry.so + libkernel_official.so），
 // 改为 onCreate 里按当前内核异步动态加载，见 common/KernelModules.ets。
 import { loadKernelApi } from '../common/KernelModules';
-import { prepareKernelConfig, trimKernelLogs, withKernelLog, VPN_ACTIVE_NAME, getActiveKernel, kernelDir, KERNEL_OFFICIAL, KERNEL_REF1ND, KernelApi, fixLegacyPaths, trimRuntimeLog, trimCacheFile, trimLogsByTable, vpnClashApiBase, clashAuthHeader } from '../common/KernelConfig';
+import { prepareKernelConfig, buildVpnConfigFromActive, vpnActiveConfigUsable, trimKernelLogs, withKernelLog, VPN_ACTIVE_NAME, getActiveKernel, kernelDir, KERNEL_OFFICIAL, KERNEL_REF1ND, KernelApi, fixLegacyPaths, trimRuntimeLog, trimCacheFile, trimLogsByTable, vpnClashApiBase, clashAuthHeader } from '../common/KernelConfig';
 import { writeVpnState, writeTextAtomic, isUiBackground, cleanupStaleTempFiles,
   VPN_PHASE_STARTING, VPN_PHASE_RUNNING, VPN_PHASE_FAILED, VPN_PHASE_STOPPED } from '../common/VpnState';
 import { consumeRestartBudget, resetRestartBudget, selfHealLog } from '../common/Resilience';
@@ -25,10 +25,17 @@ const LOG_MAX_BYTES: number = 512 * 1024;
  */
 const KERNEL_PROBE_TIMEOUT_MS: number = 2500;
 const KERNEL_PROBE_MAX_FAIL: number = 3;
+const KERNEL_PROBE_FORCE_HEAL: number = 10;
+const KERNEL_PROBE_STUCK_MS: number = KERNEL_PROBE_TIMEOUT_MS * 4;
 /** 自愈后给内核的稳定期：这段时间内不再自愈，避免抖动时连环重启 */
 const SELF_HEAL_COOLDOWN_MS: number = 45 * 1000;
 /** 原地自愈的上限（10 分钟内），超过就上报 failed 让界面重建整个 VPN 会话 */
 const SELF_HEAL_MAX: number = 3;
+
+interface PendingSleep {
+  id: number;
+  resolve: () => void;
+}
 
 export default class VpnExtAbility extends VpnExtensionAbility {
   private tailscaleNotifications: TailscaleNotifications = new TailscaleNotifications();
@@ -73,6 +80,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private timers: number[] = [];
   /** 退避重连用的 setTimeout 句柄：销毁后必须取消，不能在无主进程里继续拉起连接 */
   private retryTimers: number[] = [];
+  /** 正在 await 的 sleep 记录：销毁清定时器时必须同时 resolve，避免 Promise 永久 pending 泄漏闭包 */
+  private sleeps: PendingSleep[] = [];
 
   // ---------------- 自愈（内核崩溃/挂死自动原地重启） ----------------
   /** 内核存活探针连续失败次数 */
@@ -99,6 +108,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   private tunFd: number = -1;
   /** 内核存活探针是否在途 */
   private probeInFlight: boolean = false;
+  private probeSeq: number = 0;
+  private probeStartedAt: number = 0;
   /** 上一次统计请求（/connections）成功的时间：它成功即等于内核活着，可复用为存活证据 */
   private lastStatsOkAt: number = 0;
   /** 本轮会话是否已经做过「稳定后清空预算」，避免每秒钟都去写文件 */
@@ -154,7 +165,20 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     } catch (e) {
       this.log('init state failed: ' + (e as Error).message);
     }
-    this.tailscaleNotifications.start(this.dirPath, true);
+    try {
+      // VpnExtensionContext 没有 abilityInfo；ApplicationInfo.name 就是当前包名（与 Watchdog 一致）
+      const info = this.context.applicationInfo;
+      if (info !== undefined && info.name !== undefined && info.name.length > 0) {
+        this.tailscaleNotifications.setBundleName(info.name);
+      }
+    } catch (e) {
+      // 取不到时保留默认包名
+    }
+    try {
+      this.tailscaleNotifications.start(this.dirPath, true);
+    } catch (e) {
+      this.log('tailscale notification start failed: ' + (e as Error).message);
+    }
     this.writeStateNow();
     this.addTimer(setInterval(() => {
       this.writeStateNow();
@@ -166,17 +190,34 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     // 加载完成前：writeStateNow 写 kernel=0、healthCheck 因 phase 不是 RUNNING 直接返回；
     // 加载完成（通常几十毫秒）后走 onKernelModuleReady 做原 onCreate 后半段的清旧内核 / 抓网卡 / 建连接。
     const official: boolean = this.isOfficial();
+    // 启动总超时必须从 onCreate 就生效：loadKernelApi 的 Promise 若一直不 settle，
+    // phase 会永久停在 starting 且心跳每 2 秒刷新，看门狗只看「心跳新鲜 + starting」会误判存活。
+    this.armStartGuard('启动超时（内核模块加载无响应）');
     loadKernelApi(official ? KERNEL_OFFICIAL : KERNEL_REF1ND).then((api: KernelApi) => {
-      if (this.destroying) {
+      if (this.destroying || this.phase === VPN_PHASE_FAILED) {
         return;
       }
       this.api = api;
       this.log('kernel module loaded lazily (official=' + official + ')');
+      // 写版本缓存供 UI 设置摘要读取：UI 因此无需为了显示版本号而在 UI 进程 dlopen 内核库
+      this.rememberKernelVersion();
       this.onKernelModuleReady();
     }).catch((e: Object) => {
       this.log('kernel module load failed: ' + JSON.stringify(e));
       this.fail('内核模块加载失败：' + JSON.stringify(e));
     });
+  }
+
+  /** 写当前内核版本缓存（仅用于 UI 展示，失败不影响 VPN） */
+  private rememberKernelVersion(): void {
+    try {
+      const v: string = this.k().sbVersion();
+      if (v.length > 0 && v !== 'unknown') {
+        writeTextAtomic(this.dirPath + '/kernel-version.json', JSON.stringify({ version: v, ts: Date.now() }));
+      }
+    } catch (e) {
+      // ignore
+    }
   }
 
   /** 第 33 轮：当前内核模块加载完成后的启动流程（原 onCreate 后半段：清理旧内核 → 抓物理网卡 → 建 VPN 连接） */
@@ -218,19 +259,23 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       running = 0;
     }
     if (running === 1 && attempt < 10) {
-      this.addRetryTimer(setTimeout(() => {
+      this.scheduleRetry(100, () => {
         if (this.destroying) {
           return;
         }
         this.openConnectionAfterStaleStop(attempt + 1);
-      }, 100));
+      });
       return;
     }
     this.openConnection(0);
   }
 
   onDestroy(): void {
-    this.tailscaleNotifications.stop(true);
+    try {
+      this.tailscaleNotifications.stop(true);
+    } catch (e) {
+      this.log('tailscale notification stop failed: ' + (e as Error).message);
+    }
     this.destroying = true;
     this.log('VpnExtAbility onDestroy');
     this.clearTimers();
@@ -270,6 +315,22 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     }
   }
 
+  /** 启动总超时守护（模块加载阶段与建连阶段共用；新一轮启动会覆盖上一轮计时） */
+  private armStartGuard(message: string): void {
+    if (this.startGuardTimer >= 0) {
+      clearTimeout(this.startGuardTimer);
+      this.startGuardTimer = -1;
+    }
+    this.startGuardTimer = setTimeout(() => {
+      this.startGuardTimer = -1;
+      if (this.destroying || this.phase === VPN_PHASE_RUNNING || this.phase === VPN_PHASE_FAILED) {
+        return;
+      }
+      this.log('start guard timeout: still ' + this.phase + ' after 40s');
+      this.fail(message);
+    }, 40000);
+  }
+
   private openConnection(attempt: number): void {
     if (this.destroying) {
       return;
@@ -279,24 +340,10 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     // 避免旧回调回头调 fail() 或 onKernelRunning() 干扰新轮次。
     this.connGen++;
     const gen: number = this.connGen;
-    if (this.startGuardTimer >= 0) {
-      clearTimeout(this.startGuardTimer);
-      this.startGuardTimer = -1;
-    }
     // 启动总超时：conn.create / protectProcessNet 若一直不 settle，旧实现会永久停在 STARTING
     // （healthCheck 在非 RUNNING 直接 return、看门狗又把 starting 当活着 → 没有任何人收口）。
     // 40 秒还没进入 RUNNING 就走 fail()，界面/看门狗按失败处理。
-    this.startGuardTimer = setTimeout(() => {
-      this.startGuardTimer = -1;
-      if (this.destroying || gen !== this.connGen) {
-        return;
-      }
-      if (this.phase === VPN_PHASE_RUNNING || this.phase === VPN_PHASE_FAILED) {
-        return;
-      }
-      this.log('start guard timeout: still ' + this.phase + ' after 40s');
-      this.fail('启动超时（系统 VPN 接口无响应）');
-    }, 40000);
+    this.armStartGuard('启动超时（系统 VPN 接口无响应）');
     // 防御：若还残留旧连接（正常路径都先 drop 过），先销毁再 create，
     // 否则系统会以 2203002（VPN exist already）拒绝新连接。
     if (this.connection !== null) {
@@ -361,13 +408,13 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         }
         if (attempt < 2) {
           // 开机/切换网络瞬间系统 VPN 服务可能还没准备好，退避后重建
-          this.addRetryTimer(setTimeout(() => {
+          this.scheduleRetry(1200 * (attempt + 1), () => {
             if (this.destroying || gen !== this.connGen) {
               // 期间已经升级到新轮次：这次重试作废，别去覆盖新连接
               return;
             }
             this.openConnection(attempt + 1);
-          }, 1200 * (attempt + 1)));
+          });
         } else {
           this.fail('系统 VPN 接口创建失败：' + JSON.stringify(e));
         }
@@ -376,12 +423,12 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       this.log('onCreate exception: ' + (e as Error).message);
       this.dropConnection(this.connection);
       if (attempt < 2) {
-        this.addRetryTimer(setTimeout(() => {
+        this.scheduleRetry(1200 * (attempt + 1), () => {
           if (this.destroying || gen !== this.connGen) {
             return;
           }
           this.openConnection(attempt + 1);
-        }, 1200 * (attempt + 1)));
+        });
       } else {
         this.fail('系统 VPN 接口创建异常：' + (e as Error).message);
       }
@@ -412,6 +459,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   /** 保护本进程出站流量，失败会形成 tun 自环，必须多重试几次 */
   private async protectProcess(conn: vpnExtension.VpnConnection): Promise<boolean> {
     for (let i = 0; i < 5; i++) {
+      if (this.destroying) {
+        return false;
+      }
       try {
         await conn.protectProcessNet();
         this.log('protectProcessNet ok');
@@ -437,20 +487,37 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       prepareKernelConfig(this.dirPath, ctx.resourceManager);
       // bbolt 的 cache.db 不会自己缩容：太大就在启动前删掉重建（fakeip 会重新解析，代价很小）
       trimCacheFile(this.dirPath + '/cache.db', 8 * 1024 * 1024);
-      // 优先用界面按「当前配置」派生的 vpn-active.json（切配置/订阅都能生效），
-      // 没有时退回随包的 vpn-config.json。
+      // 优先用界面按「当前配置」派生的 vpn-active.json（切配置/订阅都能生效）。
+      // 没有时绝不能再裸用随包 vpn-config.json：那份文件没有 clash_api.secret、没有
+      // local DNS→UDP 改写、没有 cache_file/规则路径规范化，会让控制 API 无鉴权地监听在
+      // loopback，且 type=local DNS 在 VPN 下查询回环超时。
+      // 这里调用与 UI 相同的 buildVpnConfigFromActive，用随包 config.json + vpn-config.json
+      // 生成并落盘一份完整规范化的 vpn-active.json 再启动。
       const activePath: string = this.dirPath + '/' + VPN_ACTIVE_NAME;
-      const fallbackPath: string = this.dirPath + '/vpn-config.json';
-      let path: string = fallbackPath;
+      let configText: string = '';
       try {
         if (fs.accessSync(activePath)) {
-          path = activePath;
+          configText = fs.readTextSync(activePath);
         }
       } catch (e) {
-        path = fallbackPath;
+        configText = '';
       }
+      if (configText.length > 0 && !vpnActiveConfigUsable(configText, this.dirPath)) {
+        // 旧版本/半截/未规范化的 vpn-active.json（缺 secret、local DNS、无 tun 等）
+        // 绝不能直接交给内核：否则控制 API 可能无鉴权、DNS 回环、启动失败后还反复重试同一坏文件。
+        this.log('vpn-active.json invalid or not normalized, rebuild normalized fallback');
+        configText = '';
+      }
+      let path: string = activePath;
+      if (configText.length === 0) {
+        configText = buildVpnConfigFromActive(this.dirPath, ctx.resourceManager, '__vpn_fallback_no_active_config__');
+        path = this.dirPath + '/' + VPN_ACTIVE_NAME;
+        this.log('kernel config: generated normalized fallback vpn-active.json');
+      }
+      // active 配置可能刚从旧端口重建为 9090/ephemeral，onCreate 里的缓存已过期。
+      // 在 sbStart 前按最终落盘的 active 配置刷新，所有探针/统计/动作请求才会打对端口。
+      this.clashApiBase = vpnClashApiBase(this.dirPath);
       this.log('kernel config: ' + path);
-      let configText: string = fs.readTextSync(path);
       configText = configText.split('"file_descriptor": 0').join('"file_descriptor": ' + fd);
       configText = configText.split('"file_descriptor":0').join('"file_descriptor":' + fd);
       configText = withKernelLog(configText, this.dirPath);
@@ -479,6 +546,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         return;
       }
       this.phase = VPN_PHASE_STARTING;
+      this.since = Date.now();
       this.writeStateNow();
       this.pollKernelState(fd, attempt);
     } catch (e) {
@@ -516,13 +584,13 @@ export default class VpnExtAbility extends VpnExtensionAbility {
           // 失败后 sing-box 可能已 close 掉 tun fd，fd 号会被日志/原子写复用；
           // 复用同一个 fd 再启动会读错对象。销毁连接、重建拿新 fd，并把 attempt 传下去。
           this.dropConnection(this.connection);
-          this.addRetryTimer(setTimeout(() => {
+          this.scheduleRetry(1500 + attempt * 1500, () => {
             if (this.destroying || gen !== this.connGen) {
               // 期间已升级到新轮次（healRebuild 重建了连接）：旧重试作废
               return;
             }
             this.openConnection(attempt + 1);
-          }, 1500 + attempt * 1500));
+          });
         } else {
           this.fail('内核启动失败：' + err);
         }
@@ -556,6 +624,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.lastError = '';
     this.session++;
     // 自愈/重建后重置探针：新内核需要一点时间把 Clash API 拉起来
+    this.probeSeq++;
+    this.probeInFlight = false;
     this.probeFail = 0;
     this.lastProbeOkAt = Date.now();
     this.lastStatsOkAt = 0;
@@ -596,9 +666,12 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     }
     this.dropConnection(this.connection);
     this.tunFd = -1;
+    this.probeSeq++;
+    this.probeInFlight = false;
     this.probeFail = 0;
     this.selfHealing = false;
     this.healLevel = 0;
+    this.clearHealGuard();
     this.healSeq++;
     // 让旧轮次还在飞的异步回调（create/protect/poll）失效：fail 之后它们不应再改状态
     this.connGen++;
@@ -638,7 +711,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       if (st !== 2) {
         this.log('kernel lost while running, state=' + st);
         // 复用 fail() 的语义，但先尝试自愈：fd 失效时 selfHeal 会退回 fail()
-        this.selfHeal('内核意外停止 (state=' + st + ')');
+        this.selfHeal('内核意外停止 (state=' + st + ')', true);
         return;
       }
     } catch (e) {
@@ -662,9 +735,19 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     }
     // 上一个探针还没回来就跳过这一轮，避免请求堆积
     if (this.probeInFlight) {
+      if (Date.now() - this.probeStartedAt <= KERNEL_PROBE_STUCK_MS) {
+        return;
+      }
+      this.log('kernel probe stuck, treat as failed');
+      this.probeSeq++;
+      this.probeInFlight = false;
+      this.onProbeFail('probe stuck');
       return;
     }
     this.probeInFlight = true;
+    this.probeSeq++;
+    const seq: number = this.probeSeq;
+    this.probeStartedAt = Date.now();
     let client: http.HttpRequest | null = null;
     try {
       client = http.createHttp();
@@ -676,8 +759,11 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         header: clashAuthHeader(this.dirPath),
         expectDataType: http.HttpDataType.STRING
       }).then((resp) => {
-        this.probeInFlight = false;
         req.destroy();
+        if (seq !== this.probeSeq) {
+          return;
+        }
+        this.probeInFlight = false;
         if (this.destroying || this.phase !== VPN_PHASE_RUNNING) {
           return;
         }
@@ -688,8 +774,11 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         }
         this.onProbeFail('HTTP ' + resp.responseCode);
       }).catch((e: Object) => {
-        this.probeInFlight = false;
         req.destroy();
+        if (seq !== this.probeSeq) {
+          return;
+        }
+        this.probeInFlight = false;
         if (this.destroying || this.phase !== VPN_PHASE_RUNNING) {
           return;
         }
@@ -723,7 +812,8 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       return;
     }
     this.log('kernel unresponsive, probe failed ' + this.probeFail + ' times: ' + reason);
-    this.selfHeal('内核无响应（Clash API 连续失败：' + reason + '）');
+    this.selfHeal('内核无响应（Clash API 连续失败：' + reason + '）',
+      this.probeFail >= KERNEL_PROBE_FORCE_HEAL);
   }
 
   /**
@@ -744,12 +834,12 @@ export default class VpnExtAbility extends VpnExtensionAbility {
    *
    * 三层防死循环：冷却（45s）→ 窗口内次数上限（3 次）→ 持久化预算（10 分钟 5 次，严格模式）。
    */
-  private selfHeal(reason: string): void {
+  private selfHeal(reason: string, force: boolean = false): void {
     if (this.destroying || this.selfHealing) {
       return;
     }
     const now: number = Date.now();
-    if (now - this.lastSelfHealAt < SELF_HEAL_COOLDOWN_MS) {
+    if (!force && now - this.lastSelfHealAt < SELF_HEAL_COOLDOWN_MS) {
       this.log('self-heal skipped (cooldown): ' + reason);
       return;
     }
@@ -775,6 +865,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.appendSelfHealLog('self-heal #' + this.selfHeals + ' (window ' + this.selfHealsInWindow +
       '/' + SELF_HEAL_MAX + ') start: ' + reason);
     this.phase = VPN_PHASE_STARTING;
+    // phase 的起始时刻必须同步刷新；否则已运行很久的会话在自愈时仍把旧 since 写给
+    // 看门狗，会被误判为 starting 卡死而重复拉起扩展。
+    this.since = Date.now();
     this.writeStateNow();
     this.healRebuild(this.healSeq, 1);
   }
@@ -788,6 +881,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       return;
     }
     this.appendSelfHealLog('heal round ' + round + ': rebuild vpn connection');
+    // 作废上一轮所有 poll/create/retry 回调：此轮先停内核并销毁连接，在下一轮
+    // openConnection 真正执行前存在空窗，旧 poll 若只校验 connGen 可能把空壳写回 RUNNING。
+    this.connGen++;
     // 先停掉僵死内核（会关掉旧 tun fd，之后旧 fd 一律作废）
     try {
       this.k().sbStop();
@@ -800,7 +896,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.dropConnection(this.connection);
     // 给系统 VPN 服务一点时间回收旧通道，再重建
     const delay: number = round === 1 ? 700 : 1200;
-    this.addRetryTimer(setTimeout(() => {
+    this.scheduleRetry(delay, () => {
       if (this.destroying || seq !== this.healSeq) {
         return;
       }
@@ -831,7 +927,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
           this.fail('自愈失败：重建 VPN 会话后内核仍未运行');
         }
       }, 30000);
-    }, delay));
+    });
   }
 
   /**
@@ -957,6 +1053,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       return;
     }
     this.statsInFlight = true;
+    const gen: number = this.connGen;
     let client: http.HttpRequest | null = null;
     try {
       client = http.createHttp();
@@ -969,6 +1066,11 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         // 不声明 STRING 时二进制响应会 toString() 成 "[object ArrayBuffer]" 并写进 traffic.json
         expectDataType: http.HttpDataType.STRING
       }).then((resp) => {
+        if (this.destroying || gen !== this.connGen) {
+          this.statsInFlight = false;
+          req.destroy();
+          return;
+        }
         if (resp.responseCode === 200) {
           // 统计请求本身就是内核活着的证据：探针失败计数直接清零，
           // 避免「健康检查恰好赶上内核忙」被误判成挂死
@@ -1045,6 +1147,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       return;
     }
     this.proxiesInFlight = true;
+    const gen: number = this.connGen;
     let client: http.HttpRequest | null = null;
     try {
       client = http.createHttp();
@@ -1057,6 +1160,11 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         // 同上：proxies.json 被写成垃圾会让界面的延迟/分组全部失效
         expectDataType: http.HttpDataType.STRING
       }).then((resp) => {
+        if (this.destroying || gen !== this.connGen || this.phase !== VPN_PHASE_RUNNING) {
+          this.proxiesInFlight = false;
+          req.destroy();
+          return;
+        }
         if (resp.responseCode === 200) {
           const body: string = resp.result.toString();
           let missing: boolean = false;
@@ -1180,6 +1288,10 @@ export default class VpnExtAbility extends VpnExtensionAbility {
           break;
         }
         const delay: number = await this.delayOne(names[i]);
+        if (this.destroying || this.phase !== VPN_PHASE_RUNNING) {
+          cancelled = true;
+          break;
+        }
         parts.push('{"name":' + JSON.stringify(names[i]) + ',"delay":' + delay + '}');
         // 每测完一个就落盘，界面能一个接一个地刷新，不用等整批
         writeTextAtomic(resPath, '{"id":' + id + ',"done":' + (i === names.length - 1) +
@@ -1187,7 +1299,10 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       }
       if (cancelled) {
         // 不伪装成完整结果：done=false + cancelled=true，界面停止等待并明确提示「测速被中断」。
-        writeTextAtomic(resPath, '{"id":' + id + ',"done":false,"cancelled":true,"results":[' + parts.join(',') + ']}');
+        // 已销毁时不再写任何文件，避免旧扩展实例覆盖新实例的结果。
+        if (!this.destroying) {
+          writeTextAtomic(resPath, '{"id":' + id + ',"done":false,"cancelled":true,"results":[' + parts.join(',') + ']}');
+        }
         this.log('delay test cancelled (phase left RUNNING)');
       } else {
         this.log('delay test done: ' + names.length + ' node(s)');
@@ -1316,6 +1431,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       return;
     }
     this.actionInFlight = true;
+    const actionGen: number = this.connGen;
     let client: http.HttpRequest | null = null;
     try {
       client = http.createHttp();
@@ -1331,11 +1447,19 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       req.request(url, opts).then((resp) => {
         this.actionInFlight = false;
         req.destroy();
+        // 自愈/重启/销毁后迟到的回调不能再写 action-res.json：否则会覆盖新会话的结果，
+        // 界面误以为切换成功/失败。代次、phase、destroying 三者必须同时满足。
+        if (this.destroying || actionGen !== this.connGen || this.phase !== VPN_PHASE_RUNNING) {
+          return;
+        }
         const ok: boolean = resp.responseCode === 200 || resp.responseCode === 204;
         this.writeActionResult(id, ok, ok ? '' : ('HTTP ' + resp.responseCode));
       }).catch((e: Object) => {
         this.actionInFlight = false;
         req.destroy();
+        if (this.destroying || actionGen !== this.connGen || this.phase !== VPN_PHASE_RUNNING) {
+          return;
+        }
         this.writeActionResult(id, false, JSON.stringify(e));
       });
     } catch (e) {
@@ -1347,7 +1471,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       } catch (e2) {
         // ignore
       }
-      this.writeActionResult(id, false, (e as Error).message);
+      if (!this.destroying && actionGen === this.connGen && this.phase === VPN_PHASE_RUNNING) {
+        this.writeActionResult(id, false, (e as Error).message);
+      }
     }
   }
 
@@ -1370,6 +1496,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       return;
     }
     this.providersInFlight = true;
+    const gen: number = this.connGen;
     let client: http.HttpRequest | null = null;
     try {
       client = http.createHttp();
@@ -1383,6 +1510,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       }).then((resp) => {
         this.providersInFlight = false;
         req.destroy();
+        if (this.destroying || gen !== this.connGen || this.phase !== VPN_PHASE_RUNNING) {
+          return;
+        }
         if (resp.responseCode === 200) {
           const body: string = resp.result.toString();
           if (body !== this.lastProvidersText) {
@@ -1417,6 +1547,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       return;
     }
     this.configInFlight = true;
+    const gen: number = this.connGen;
     let client: http.HttpRequest | null = null;
     try {
       client = http.createHttp();
@@ -1433,6 +1564,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       }).then((resp) => {
         this.configInFlight = false;
         req.destroy();
+        if (this.destroying || gen !== this.connGen || this.phase !== VPN_PHASE_RUNNING) {
+          return;
+        }
         if (resp.responseCode === 200) {
           try {
             const o: Record<string, Object> = JSON.parse(resp.result.toString()) as Record<string, Object>;
@@ -1472,6 +1606,19 @@ export default class VpnExtAbility extends VpnExtensionAbility {
     this.retryTimers.push(id);
   }
 
+  /** 一次性重试定时器：触发时先从 retryTimers 自注销，长期运行不积累失效句柄 */
+  private scheduleRetry(delayMs: number, fn: () => void): void {
+    let id: number = -1;
+    id = setTimeout(() => {
+      const at: number = this.retryTimers.indexOf(id);
+      if (at >= 0) {
+        this.retryTimers.splice(at, 1);
+      }
+      fn();
+    }, delayMs);
+    this.addRetryTimer(id);
+  }
+
   /** 清掉自愈兜底定时器（自愈成功、失败升级、销毁时都要调，避免残留一个 30 秒空转） */
   private clearHealGuard(): void {
     if (this.healGuardTimer >= 0) {
@@ -1502,6 +1649,17 @@ export default class VpnExtAbility extends VpnExtensionAbility {
       }
     }
     this.retryTimers = [];
+    // 清掉 sleep 定时器后必须主动 resolve 对应 Promise；否则 await sleep 的异步闭包
+    // 会永远 pending（进程不退出时持续持有 this/回调上下文，同进程重建 ability 会累积旧实例）。
+    const pending: PendingSleep[] = this.sleeps;
+    this.sleeps = [];
+    for (let i = 0; i < pending.length; i++) {
+      try {
+        pending[i].resolve();
+      } catch (e) {
+        // 已 resolve 或回调异常不影响清理
+      }
+    }
   }
 
   private writeStateNow(): void {
@@ -1527,17 +1685,21 @@ export default class VpnExtAbility extends VpnExtensionAbility {
 
   private sleep(ms: number): Promise<void> {
     return new Promise<void>((resolve: () => void) => {
-      // 必须登记句柄：onDestroy 里 clearTimers 会把它清掉。
-      // 旧实现是裸 setTimeout，扩展被销毁后这个定时器仍然会到期并把 promise resolve，
-      // 于是「等 500ms 再继续」的异步流程会在已销毁的 ability 上继续往下跑
-      // （只靠调用处的 destroying 守卫兜，守卫漏一处就是崩溃/幽灵重连）。
+      // 必须登记句柄：onDestroy 里 clearTimers 会把它清掉，并主动 resolve 挂起的 Promise。
+      const entry: PendingSleep = { id: -1, resolve: resolve };
       const id: number = setTimeout(() => {
         const at: number = this.retryTimers.indexOf(id);
         if (at >= 0) {
           this.retryTimers.splice(at, 1);
         }
+        const si: number = this.sleeps.indexOf(entry);
+        if (si >= 0) {
+          this.sleeps.splice(si, 1);
+        }
         resolve();
       }, ms);
+      entry.id = id;
+      this.sleeps.push(entry);
       this.addRetryTimer(id);
     });
   }

@@ -12,6 +12,8 @@ function notificationID(key: string): number {
 }
 export class TailscaleNotifications {
   onActivity: () => void = () => {};
+  /** 通知点击要拉起的包名：官方变体包 bundleName 与之不同，必须由 EntryAbility/VpnExtAbility 注入 */
+  private bundleName: string = 'com.singuedene.singbox';
   private rootDirectory: string = '';
   private epoch: number = 0;
   private vpnOwner: boolean = false;
@@ -20,7 +22,14 @@ export class TailscaleNotifications {
   private timer: number = -1;
   private inFlight: boolean = false;
   private disabledNotificationsCleared: boolean = false;
+  /** 通知从关闭/暂停恢复后的首个启用周期只给现存任务建基线，不把历史终态当新事件重播 */
+  private jobsBaselinePending: boolean = true;
   private seen: Map<string, string> = new Map();
+  setBundleName(name: string): void {
+    if (name.length > 0) {
+      this.bundleName = name;
+    }
+  }
   startAuto(root: string): void { this.start(kernelDir(root, getActiveKernel(root))); this.rootDirectory = root; }
   start(directory: string, vpnOwner: boolean = false): void {
     this.vpnOwner = vpnOwner;
@@ -38,6 +47,7 @@ export class TailscaleNotifications {
     this.epoch++; clearInterval(this.timer); this.timer = -1;
     const keys: string[] = Array.from(this.seen.keys());
     this.seen.clear();
+    this.jobsBaselinePending = true;
     if (clearNotifications) {
       for (const key of keys) {
         try { notificationManager.cancel(this.id(key)).catch(() => {}); } catch (_) {}
@@ -51,9 +61,10 @@ export class TailscaleNotifications {
   }
   private async publish(key: string, tag: string, title: string, text: string, page: string, jobID: string = '', ongoing: boolean = false): Promise<void> {
     const epoch: number = this.epoch;
+    try {
     if (!tailscaleNotificationsEnabled(this.directory) || !await notificationManager.isNotificationEnabled() || this.timer < 0) { return; }
     const agent = await wantAgent.getWantAgent({
-      wants: [{ bundleName: 'com.singuedene.singbox', abilityName: 'EntryAbility', parameters: { tailscaleTag: tag, tailscalePage: page, tailscaleJobID: jobID, tailscaleRemote: this.directory.endsWith('/remote-control') ? 'true' : 'false' } }],
+      wants: [{ bundleName: this.bundleName, abilityName: 'EntryAbility', parameters: { tailscaleTag: tag, tailscalePage: page, tailscaleJobID: jobID, tailscaleRemote: this.directory.endsWith('/remote-control') ? 'true' : 'false' } }],
       actionType: wantAgent.OperationType.START_ABILITY, requestCode: this.id(key), actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
     });
     const request: notificationManager.NotificationRequest = {
@@ -72,25 +83,35 @@ export class TailscaleNotifications {
     };
     if (ongoing && jobID) {
       const stop = await wantAgent.getWantAgent({
-        wants: [{ bundleName: 'com.singuedene.singbox', abilityName: 'EntryAbility', parameters: { tailscaleTag: tag, tailscalePage: 'cancel', tailscaleJobID: jobID, tailscaleRemote: this.directory.endsWith('/remote-control') ? 'true' : 'false' } }],
+        wants: [{ bundleName: this.bundleName, abilityName: 'EntryAbility', parameters: { tailscaleTag: tag, tailscalePage: 'cancel', tailscaleJobID: jobID, tailscaleRemote: this.directory.endsWith('/remote-control') ? 'true' : 'false' } }],
         actionType: wantAgent.OperationType.START_ABILITY, requestCode: this.id(key + '-cancel'), actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
       });
       request.actionButtons = [{ title: '停止', wantAgent: stop }];
     }
     if (epoch === this.epoch && this.timer >= 0 && tailscaleNotificationsEnabled(this.directory)) { await notificationManager.publish(request); }
+    } catch (_) {
+      // changed() 在 publish 之前已经把状态写入 seen；发布抛错（系统通知服务繁忙、
+      // WantAgent 创建失败等）若不回滚，后续 tick 会认为已通知过而永久漏发。
+      this.seen.delete(key);
+    }
   }
   private async applyNotificationPreference(): Promise<boolean> {
     const enabled: boolean = tailscaleNotificationsEnabled(this.directory);
     if (enabled) { this.disabledNotificationsCleared = false; return true; }
     this.seen.clear();
+    this.jobsBaselinePending = true;
     if (!this.disabledNotificationsCleared) {
+      let allCleared: boolean = true;
       try {
         const active: notificationManager.NotificationRequest[] = await notificationManager.getActiveNotifications();
         for (const request of active) {
-          if (request.groupName === 'tailscale' && request.id !== undefined) { try { await notificationManager.cancel(request.id); } catch (_) {} }
+          if (request.groupName === 'tailscale' && request.id !== undefined) {
+            try { await notificationManager.cancel(request.id); } catch (_) { allCleared = false; }
+          }
         }
-        this.disabledNotificationsCleared = true;
-      } catch (_) { /* Notification permission failures must not stop local badges/status. */ }
+        // 只有本轮所有 cancel 都成功才算清干净；任一失败保持 false，下一 tick 重试残留通知。
+        this.disabledNotificationsCleared = allCleared;
+      } catch (_) { this.disabledNotificationsCleared = false; }
     }
     return false;
   }
@@ -104,12 +125,19 @@ export class TailscaleNotifications {
     try {
       if (this.rootDirectory) {
         const directory: string = kernelDir(this.rootDirectory, getActiveKernel(this.rootDirectory));
-        if (directory !== this.directory) { this.directory = directory; this.client = new TailscaleClient(directory); this.seen.clear(); }
+        if (directory !== this.directory) {
+          // 通知 ID 含旧目录路径，直接 seen.clear() 后旧通知永远无法被取消：
+          // 切换内核目录前先按旧目录 ID 撤回本实例发布的通知。
+          await this.cancelSeen();
+          this.directory = directory; this.client = new TailscaleClient(directory); this.seen.clear();
+          this.jobsBaselinePending = true;
+        }
       }
       const notificationsEnabled: boolean = await this.applyNotificationPreference();
       if (!this.client.available()) {
         // 服务已停止时把本实例发布过的 Tailscale 通知一并撤回，避免「正在发送」等常驻通知留在通知栏。
         await this.cancelSeen();
+        this.jobsBaselinePending = true;
         AppStorage.setOrCreate(this.directory.endsWith('/remote-control') ? 'tailscaleRemoteBadge' : 'tailscaleLocalBadge', '');
         AppStorage.setOrCreate(this.directory.endsWith('/remote-control') ? 'tailscaleRemoteBusy' : 'tailscaleLocalBusy', false);
         this.onActivity(); return;
@@ -123,12 +151,34 @@ export class TailscaleNotifications {
       const failed: boolean = (result.Jobs ?? []).some((job: TailscaleJob) => job.Kind === 'send' && !!job.Error && job.Error !== 'Cancelled');
       const count: number = (result.Endpoints ?? []).reduce((sum: number, endpoint: TailscaleEndpoint) => sum + (endpoint.UnreadFileCount ?? 0), 0);
       AppStorage.setOrCreate(this.directory.endsWith('/remote-control') ? 'tailscaleRemoteBadge' : 'tailscaleLocalBadge', failed ? '!' : count > 0 ? count.toString() : '');
-      if (!notificationsEnabled || !await notificationManager.isNotificationEnabled()) { this.seen.clear(); return; }
+      if (!notificationsEnabled || !await notificationManager.isNotificationEnabled()) {
+        this.seen.clear(); this.jobsBaselinePending = true; return;
+      }
       if (!this.vpnOwner && vpn?.phase === 'running' && Date.now() - vpn.ts < 6000) { return; }
-      for (const endpoint of result.Endpoints ?? []) { await this.endpoint(endpoint); }
-      for (const job of result.Jobs ?? []) { await this.job(job); }
+      const liveKeys: Set<string> = new Set<string>();
+      for (const endpoint of result.Endpoints ?? []) {
+        liveKeys.add(endpoint.Tag + '-auth'); liveKeys.add(endpoint.Tag + '-approval');
+        liveKeys.add(endpoint.Tag + '-inbox'); liveKeys.add(endpoint.Tag + '-receiving');
+        await this.endpoint(endpoint);
+      }
+      const baseline: boolean = this.jobsBaselinePending;
+      const jobs: TailscaleJob[] = result.Jobs ?? [];
+      for (const job of jobs) {
+        if (job.Kind === 'send') { liveKeys.add(job.ID); }
+        if (job.Kind === 'ssh') {
+          if (job.NoticeSerial > 0) { liveKeys.add(job.ID + '-notice'); }
+          if (job.Done) { liveKeys.add(job.ID + '-exit'); }
+        }
+        if (baseline) { this.seedJobBaseline(job); } else { await this.job(job); }
+      }
+      this.jobsBaselinePending = false;
+      // 已被服务端移除/淘汰的任务：撤回常驻通知并删除 seen，避免历史 key 永久堆积。
+      await this.pruneSeen(liveKeys);
     } catch (_) {
-      if (!statusLoaded) {
+      // status IPC 瞬时失败不能把上一轮确认的忙状态写成 false：
+      // EntryAbility 会据此误判无需后台保活，正在传输/SSH 的进程随后被冻结。
+      // 只有确认服务已不可用（socket 不存在）时才清空 Busy/Badge。
+      if (!statusLoaded && !this.client.available()) {
         AppStorage.setOrCreate(this.directory.endsWith('/remote-control') ? 'tailscaleRemoteBusy' : 'tailscaleLocalBusy', false);
         AppStorage.setOrCreate(this.directory.endsWith('/remote-control') ? 'tailscaleRemoteBadge' : 'tailscaleLocalBadge', '');
       }
@@ -184,8 +234,29 @@ export class TailscaleNotifications {
       // 与 NoticeSerial 同理：先判断前台可见性再记 changed，避免前台结束时把“已提醒”记账，
       // 用户切到后台后退出通知永远不再发布。
       if (isUiBackground(root) && this.changed(job.ID + '-exit', 'done')) {
-        await this.publish(job.ID, job.Tag, 'SSH 会话已结束', job.Name + ' · ' + (job.Error || 'exit ' + job.ExitCode.toString()), 'terminals', job.ID);
+        await this.publish(job.ID + '-exit', job.Tag, 'SSH 会话已结束', job.Name + ' · ' + (job.Error || 'exit ' + job.ExitCode.toString()), 'terminals', job.ID);
       }
+    }
+  }
+
+  /** 首次启用/从通知关闭恢复：把现存任务状态记为已见但不发布历史终态。 */
+  private seedJobBaseline(job: TailscaleJob): void {
+    if (job.Kind === 'send') {
+      const progress: number = job.Size > 0 ? Math.floor(job.Progress / job.Size * 100) : 0;
+      this.seen.set(job.ID, job.Phase + '-' + job.Done.toString() + '-' + Math.floor(progress / 10).toString());
+    } else if (job.Kind === 'ssh') {
+      if (job.NoticeSerial > 0) { this.seen.set(job.ID + '-notice', job.NoticeSerial.toString()); }
+      if (job.Done) { this.seen.set(job.ID + '-exit', 'done'); }
+    }
+  }
+
+  /** seen 中没有对应现存对象的通知：取消并从账本删除（endpoint 四种 key 由调用方加入 liveKeys）。 */
+  private async pruneSeen(liveKeys: Set<string>): Promise<void> {
+    const keys: string[] = Array.from(this.seen.keys());
+    for (const key of keys) {
+      if (liveKeys.has(key)) { continue; }
+      this.seen.delete(key);
+      try { await notificationManager.cancel(this.id(key)); } catch (_) {}
     }
   }
 }

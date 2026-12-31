@@ -42,13 +42,13 @@ function methodBody(src, signature) {
 }
 
 // ---------------- 版本号 ----------------
-check('V27-1 版本号提升到 1.1.14 / 1000030（三处同步）', () => ({
-  appCode: /versionCode:\s*1000030\b/.test(appJson),
-  appName: /versionName:\s*"1\.1\.20"/.test(appJson),
-  profileCode: /versionCode:\s*1000030\b/.test(profile),
-  profileName: /versionName:\s*'1\.1\.20'/.test(profile),
-  signedCode: /versionCode:\s*1000030\b/.test(signedBak),
-  signedName: /versionName:\s*'1\.1\.20'/.test(signedBak)
+check('V27-1 版本号提升到 1.1.14 / 1000032（三处同步）', () => ({
+  appCode: /versionCode:\s*1000032\b/.test(appJson),
+  appName: /versionName:\s*"1\.1\.22"/.test(appJson),
+  profileCode: /versionCode:\s*1000032\b/.test(profile),
+  profileName: /versionName:\s*'1\.1\.22'/.test(profile),
+  signedCode: /versionCode:\s*1000032\b/.test(signedBak),
+  signedName: /versionName:\s*'1\.1\.22'/.test(signedBak)
 }), { appCode: true, appName: true, profileCode: true, profileName: true, signedCode: true, signedName: true });
 
 // ---------------- F27-1 内存详情实时刷新 ----------------
@@ -149,12 +149,15 @@ check('F27-6 onAppear 先恢复 ui-settings 的 activeConfig 再加载节点表/
   const uiAt = appearBlock.indexOf('this.loadUiSettings();');
   const nodesAt = appearBlock.indexOf('this.loadNodeServers();');
   const dashAt = appearBlock.indexOf('this.loadDash();');
+  const configsAt = appearBlock.indexOf('this.refreshConfigs();');
   return {
-    settingsBeforeNodes: uiAt > subsAt && nodesAt > uiAt,
+    settingsBeforeNodes: uiAt >= 0 && nodesAt > uiAt,
     settingsBeforeDash: dashAt > uiAt,
-    configsBeforeSettings: appearBlock.indexOf('this.refreshConfigs();') < uiAt
+    // 第 37 轮：refreshState 需要先知道 localProxyOnly 才能避免在 VPN 模式加载内核库，
+    // 因而 loadUiSettings 提前到 refreshState 之前（也早于 refreshConfigs）。
+    settingsBeforeConfigs: uiAt >= 0 && configsAt > uiAt
   };
-}, { settingsBeforeNodes: true, settingsBeforeDash: true, configsBeforeSettings: true });
+}, { settingsBeforeNodes: true, settingsBeforeDash: true, settingsBeforeConfigs: true });
 
 console.log('\nround27 audit: ' + passed + ' passed, ' + failed + ' failed');
 if (failed > 0) {

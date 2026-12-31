@@ -58,13 +58,13 @@ function methodBody(src, signature) {
   }
 
   // ---------------- 版本号 ----------------
-  check('V30-1 版本号提升到 1.1.14 / 1000030（三处同步）', () => ({
-    appCode: /versionCode:\s*1000030\b/.test(appJson),
-    appName: /versionName:\s*"1\.1\.20"/.test(appJson),
-    profileCode: /versionCode:\s*1000030\b/.test(profile),
-    profileName: /versionName:\s*'1\.1\.20'/.test(profile),
-    signedCode: /versionCode:\s*1000030\b/.test(signedBak),
-    signedName: /versionName:\s*'1\.1\.20'/.test(signedBak)
+  check('V30-1 版本号提升到 1.1.14 / 1000032（三处同步）', () => ({
+    appCode: /versionCode:\s*1000032\b/.test(appJson),
+    appName: /versionName:\s*"1\.1\.22"/.test(appJson),
+    profileCode: /versionCode:\s*1000032\b/.test(profile),
+    profileName: /versionName:\s*'1\.1\.22'/.test(profile),
+    signedCode: /versionCode:\s*1000032\b/.test(signedBak),
+    signedName: /versionName:\s*'1\.1\.22'/.test(signedBak)
   }), { appCode: true, appName: true, profileCode: true, profileName: true, signedCode: true, signedName: true });
 
   // ---------------- F30-1 终端轮询定时器生命周期 ----------------
@@ -278,7 +278,9 @@ function methodBody(src, signature) {
     pendingCleared: 0,
     refreshed: 1,
     staleTransferError: '',
-    stalePending: 1,
+    // 发送一开始就消费本批 pendingURIs（无论成功/失败/取消都不残留），
+    // 否则失败后返回会因 pendingURIs 仍在而自动弹回分享页。
+    stalePending: 0,
     staleRefresh: 0
   });
 
@@ -313,7 +315,7 @@ function methodBody(src, signature) {
 
   // ---------------- F30-5 终端设置保存失败回滚 ----------------
   check('F30-5 终端设置 save 校验/写盘失败时重新加载磁盘偏好，界面不保留未落盘值', () => {
-    const saveBody = methodBody(terminalSettings, '  private save(): void {');
+    const saveBody = methodBody(terminalSettings, '  private save(): boolean {');
     const persisted = { lightTheme: 'Paper', marker: 'persisted' };
     const toasts = [];
     let savedCalls = 0;

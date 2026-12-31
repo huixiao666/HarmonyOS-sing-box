@@ -9,7 +9,8 @@ import { window } from '@kit.ArkUI';
 import { isVpnDesired, setUiBackground, cleanupStaleTempFiles } from '../common/VpnState';
 import { watchdogLog, clearAllRestartBudget } from '../common/Resilience';
 import { writeAllText } from '../common/AsyncControl';
-import { registerWatchdog, unregisterWatchdog } from '../common/WatchdogWork';
+import { registerWatchdog, unregisterWatchdog, verifyWatchdogWork } from '../common/WatchdogWork';
+import { isLocalProxyActive } from '../common/LocalKernelActive';
 
 const DOMAIN: number = 0x0000;
 const TAG: string = 'DemoAbility';
@@ -38,9 +39,10 @@ const KEEPALIVE_RENEW_MS: number = 5 * 60 * 1000;
 /** 被系统取消后的重试间隔与次数：太频繁会被系统判为滥用 */
 const KEEPALIVE_RETRY_DELAY_MS: number = 15000;
 const KEEPALIVE_RETRY_MAX: number = 3;
-/** 刚点启动就切后台：VPN 期望状态晚于 onBackground 落盘时的复查窗口（每 1s 一次，最多 15 次） */
+const KEEPALIVE_OP_TIMEOUT_MS: number = 20000;
+/** 刚点启动就切后台：VPN/本机代理期望状态晚于 onBackground 落盘的复查窗口（每 1s 一次，最多 60 次） */
 const BG_DESIRED_POLL_MS: number = 1000;
-const BG_DESIRED_POLL_MAX: number = 15;
+const BG_DESIRED_POLL_MAX: number = 60;
 /** 长时任务类型：字符串形式的重载才能拿回 continuousTaskId（用于原地续期） */
 const BG_MODES: string[] = ['dataTransfer'];
 
@@ -68,6 +70,8 @@ export default class EntryAbility extends UIAbility {
   private dataTransferProgressTick: number = 0;
   /** 看门狗是否已注册：避免每次前后台切换都重复 startWork */
   private watchdogRegistered: boolean = false;
+  /** desired=false 时是否已做过一次陈旧任务清理（上个进程可能留下持久化 workScheduler 任务） */
+  private watchdogStaleCleanupDone: boolean = false;
   /**
    * 用户在通知栏主动取消了长时任务（USER_CANCEL / 移除通知）。
    * 这是用户明确撤销，不能在本后台周期内自动重申请或原地续期，否则通知反复弹出、抗拒用户操作。
@@ -100,7 +104,20 @@ export default class EntryAbility extends UIAbility {
     this.handleTailscaleWant(want);
     this.tailscaleNotifications.onActivity = () => { this.reconcileTailscaleBackground(); };
     remoteTailscaleNotifications.onActivity = () => { this.reconcileTailscaleBackground(); };
-    this.tailscaleNotifications.startAuto(this.context.filesDir);
+    try {
+      // 通知点击/停止按钮的 WantAgent 必须使用当前包名：
+      // 官方变体包 bundleName 不是硬编码的 com.singuedene.singbox，否则点通知拉不起本应用。
+      const bundle: string = this.context.abilityInfo.bundleName;
+      this.tailscaleNotifications.setBundleName(bundle);
+      remoteTailscaleNotifications.setBundleName(bundle);
+    } catch (e) {
+      // 取不到时保留默认包名
+    }
+    try {
+      this.tailscaleNotifications.startAuto(this.context.filesDir);
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'tailscaleNotifications.startAuto failed: %{public}s', JSON.stringify(e));
+    }
     this.installCrashGuard(launchParam);
     this.registerCancelListener();
     // 用户期望 VPN 开着就顺手把看门狗挂上：即使界面进程之后被回收，
@@ -297,7 +314,7 @@ export default class EntryAbility extends UIAbility {
       // 刚点「启动」就切后台的窗口：此时 startVpnExtensionAbility 还没 resolve，
       // writeVpnDesired(true) 还没落盘，onBackground 这一瞬间读到 desired=false。
       // 旧实现只延迟复查一次（3s）：首次拉起扩展慢于 3s 时复查仍为 false，之后不再重排，
-      // 整个后台周期都没有长时任务、续期定时器与看门狗。改为有界轮询（每 1s，最多 15 次）。
+      // 整个后台周期都没有长时任务、续期定时器与看门狗。改为有界轮询（每 1s，最多 60 次）。
       this.pollDesiredAfterBackground();
     }
   }
@@ -477,7 +494,10 @@ export default class EntryAbility extends UIAbility {
         }
       }
     } catch (e) {
-      // 写不进去就按允许处理
+      // 写盘失败（磁盘满/权限/IO 错误）无法记录本次崩溃：必须 fail-closed，
+      // 旧实现「写不进去就按允许处理」会让每次崩溃重启都重新放行，崩溃环保护失效。
+      hilog.warn(DOMAIN, TAG, 'recovery state write failed, disable auto recovery: %{public}s', JSON.stringify(e));
+      return false;
     }
     return recent.length <= 3;
   }
@@ -582,8 +602,39 @@ export default class EntryAbility extends UIAbility {
 
   /** 所有 start/stop 都进同一个 Promise 链：保证「最后一次操作」的意图最终生效 */
   private queueKeepAlive(op: () => Promise<void>): void {
-    this.keepAliveChain = this.keepAliveChain.then(op).catch((e: Object) => {
+    this.keepAliveChain = this.keepAliveChain.then((): Promise<void> => {
+      return this.withKeepAliveTimeout(op());
+    }).catch((e: Object) => {
       hilog.warn(DOMAIN, TAG, 'keepalive op failed: %{public}s', JSON.stringify(e));
+    });
+  }
+
+  private withKeepAliveTimeout(op: Promise<void>): Promise<void> {
+    return new Promise<void>((resolve: () => void) => {
+      let done: boolean = false;
+      const timer: number = setTimeout(() => {
+        if (done) {
+          return;
+        }
+        done = true;
+        this.logKeepAlive('keepalive op timeout');
+        resolve();
+      }, KEEPALIVE_OP_TIMEOUT_MS);
+      op.then(() => {
+        if (done) {
+          return;
+        }
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      }).catch((e: Object) => {
+        if (!done) {
+          done = true;
+          clearTimeout(timer);
+        }
+        hilog.warn(DOMAIN, TAG, 'keepalive op failed: %{public}s', JSON.stringify(e));
+        resolve();
+      });
     });
   }
 
@@ -607,12 +658,22 @@ export default class EntryAbility extends UIAbility {
   }
 
   private needsBackground(): boolean {
-    return isVpnDesired(this.context.filesDir) || AppStorage.get<boolean>('tailscaleLocalBusy') === true || AppStorage.get<boolean>('tailscaleRemoteBusy') === true;
+    // 第 37 轮：本机代理模式下内核跑在 UI 进程内，切后台时同样需要 dataTransfer 长时任务
+    // 才能不被冻结/回收；标记带启动进程 pid，进程重启后旧标记自动失效。
+    return isVpnDesired(this.context.filesDir) || isLocalProxyActive(this.context.filesDir) ||
+      AppStorage.get<boolean>('tailscaleLocalBusy') === true || AppStorage.get<boolean>('tailscaleRemoteBusy') === true;
   }
   private reconcileTailscaleBackground(): void {
     if (this.destroyed || this.foreground) { return; }
-    if (this.needsBackground()) { this.startKeepAlive(); this.startRenewTimer(); }
-    else { this.stopKeepAlive(); this.stopRenewTimer(); }
+    if (this.needsBackground()) {
+      if (!this.keepAliveOn) {
+        this.startKeepAlive();
+      }
+      this.startRenewTimer();
+    } else {
+      this.stopKeepAlive();
+      this.stopRenewTimer();
+    }
   }
 
   private stopKeepAlive(): void {
@@ -637,22 +698,20 @@ export default class EntryAbility extends UIAbility {
       // 用户主动取消后的同一后台周期：不重建任务（等待下次新的后台周期）。
       return;
     }
-    if (this.keepAliveOn) {
-      return;
-    }
     if (this.foreground || !this.needsBackground()) {
       return;
     }
-    // 对账：keepAliveOn=false 但系统里可能仍有本 ability 的长时任务（start 成功但通知/回调丢失、
-    // 或多个 ability 实例并存）。直接再 start 会被系统以「已有任务」拒绝，之后永远起不来也停不掉。
-    // getAllContinuousTasks(context) 自 API 20 可用（本项目 compatibleSdkVersion 26）。
+    // 对账：keepAliveOn 可能陈旧（系统已删除任务但 cancel 事件未送达，或 stop 失败保留了 true）。
+    // 必须在 keepAliveOn 早退之前对账，否则后续 renew 会一直 update 失败→stop 失败→start 早退。
     let existingId: number = -1;
+    let reconcileChecked: boolean = false;
     // 刚收到取消事件后的 3 秒内不信任列表：被取消的任务可能尚未从系统列表中移除，
     // 误把它当成「仍在运行的任务」会导致既没清掉旧任务、也不再申请新任务。
     if (Date.now() - this.lastCancelAt > 3000) {
       try {
         const tasks: backgroundTaskManager.ContinuousTaskInfo[] =
           await backgroundTaskManager.getAllContinuousTasks(this.context);
+        reconcileChecked = true;
         if (Array.isArray(tasks) && tasks.length > 0) {
           const first: backgroundTaskManager.ContinuousTaskInfo = tasks[0];
           if (first.continuousTaskId !== undefined && first.continuousTaskId !== null) {
@@ -668,7 +727,7 @@ export default class EntryAbility extends UIAbility {
           this.logKeepAlive('continuous task reconcile: existing id=' + existingId + ' count=' + tasks.length);
         }
       } catch (e) {
-        // 查询失败不阻断正常申请流程（例如低版本权限受限）；按无任务处理，沿用旧行为。
+        // 查询失败不能断言系统没有任务：保留旧标志，交给下一轮续期继续尝试。
         hilog.warn(DOMAIN, TAG, 'getAllContinuousTasks failed: %{public}s', JSON.stringify(e));
         this.logKeepAlive('continuous task reconcile failed: ' + JSON.stringify(e));
       }
@@ -680,9 +739,19 @@ export default class EntryAbility extends UIAbility {
       this.keepAliveOn = true;
       return;
     }
+    if (this.keepAliveOn) {
+      if (!reconcileChecked) {
+        return;
+      }
+      this.keepAliveOn = false;
+      this.continuousTaskId = -1;
+      this.continuousNotificationId = -1;
+      this.logKeepAlive('continuous task stale flag cleared (system has no task)');
+    }
     try {
       const agent: WantAgent | null = await this.buildWantAgent();
       if (agent === null) {
+        this.maybeRetryKeepAlive();
         return;
       }
       // 等 WantAgent 期间状态可能已变：回前台、销毁、VPN/Tailscale 已不需要后台、或用户已主动取消。
@@ -691,8 +760,27 @@ export default class EntryAbility extends UIAbility {
       }
       // 用字符串数组形式的重载：它能返回 ContinuousTaskNotification（带 continuousTaskId），
       // 而 BackgroundMode 枚举那个重载返回 Promise<void>，拿不到 ID 就没法原地续期。
+      const startRequestedAt: number = Date.now();
       const notif: backgroundTaskManager.ContinuousTaskNotification =
         await backgroundTaskManager.startBackgroundRunning(this.context, BG_MODES, agent);
+      // await 期间可能切前台/销毁/用户取消/系统取消（lastCancelAt 更新）：
+      // 旧实现只在 await 前检查，随后仍置 keepAliveOn=true 并留下无人停止的孤儿任务；
+      // 排队执行的取消清理只清本地标志不 stop 系统任务，前台也会误以为没任务可停。
+      if (this.destroyed || this.foreground || this.userCancelledKeepAlive || !this.needsBackground() ||
+        this.lastCancelAt >= startRequestedAt) {
+        try {
+          if (notif !== undefined && notif !== null && notif.continuousTaskId !== undefined &&
+            notif.continuousTaskId !== null && notif.continuousTaskId >= 0) {
+            await backgroundTaskManager.stopBackgroundRunning(this.context, notif.continuousTaskId);
+          } else {
+            await backgroundTaskManager.stopBackgroundRunning(this.context);
+          }
+          this.logKeepAlive('continuous task stopped after late cancellation');
+        } catch (_e) {
+          // 取消失败交给后续 reconcile/foreground stop 兜底，不能覆盖主流程
+        }
+        return;
+      }
       this.keepAliveOn = true;
       // 记下任务 ID：续期时用它做 updateBackgroundRunning，避免 stop+start 的空窗
       if (notif !== undefined && notif !== null && notif.continuousTaskId !== undefined) {
@@ -708,6 +796,7 @@ export default class EntryAbility extends UIAbility {
       // 失败不影响 VPN：隧道本体在 vpn 扩展进程里，由系统托管
       hilog.warn(DOMAIN, TAG, 'start continuous task failed: %{public}s', JSON.stringify(e));
       this.logKeepAlive('continuous task start failed: ' + JSON.stringify(e));
+      this.maybeRetryKeepAlive();
     }
   }
 
@@ -950,8 +1039,31 @@ export default class EntryAbility extends UIAbility {
     this.queueKeepAlive(async (): Promise<void> => {
       await this.doRenewKeepAlive();
     });
-    // 顺带同步一次看门狗（用户可能刚在页面里关掉又开）
-    this.syncWatchdog();
+    // 顺带核对看门狗（用户可能刚在页面里关掉又开，或系统已清掉任务）
+    this.verifyWatchdog();
+  }
+
+  private verifyWatchdog(): void {
+    if (this.destroyed || !isVpnDesired(this.context.filesDir)) {
+      return;
+    }
+    if (!this.watchdogRegistered) {
+      this.syncWatchdog();
+      return;
+    }
+    try {
+      verifyWatchdogWork().then((ok: boolean) => {
+        if (this.destroyed || ok || !isVpnDesired(this.context.filesDir)) {
+          return;
+        }
+        this.watchdogRegistered = registerWatchdog(this.context.filesDir, this.context.abilityInfo.bundleName);
+        this.logKeepAlive('watchdog work missing in system, re-registered=' + String(this.watchdogRegistered));
+      }).catch((e: Object) => {
+        hilog.warn(DOMAIN, TAG, 'verify watchdog failed: %{public}s', JSON.stringify(e));
+      });
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'verify watchdog exception: %{public}s', JSON.stringify(e));
+    }
   }
 
   private maybeRetryKeepAlive(): void {
@@ -986,9 +1098,12 @@ export default class EntryAbility extends UIAbility {
       }
       const bundle: string = this.context.abilityInfo.bundleName;
       this.watchdogRegistered = registerWatchdog(dir, bundle);
-    } else if (this.watchdogRegistered) {
+    } else if (this.watchdogRegistered || !this.watchdogStaleCleanupDone) {
+      // 即使本进程从未注册过也要清理一次：旧进程可能留下 isPersisted 的 4101/4102 任务，
+      // 只按本地 watchdogRegistered 判断会永远不注销（每 2 小时空转）。
       unregisterWatchdog(dir, this.context.abilityInfo.bundleName);
       this.watchdogRegistered = false;
+      this.watchdogStaleCleanupDone = true;
       clearAllRestartBudget(dir);
     }
   }

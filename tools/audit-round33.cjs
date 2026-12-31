@@ -63,13 +63,13 @@ function methodBody(src, signature) {
   }
 
   // ---------------- 版本号 ----------------
-  check('V33-1 版本号提升到 1.1.20 / 1000030（三处同步）', () => ({
-    appCode: /versionCode:\s*1000030\b/.test(appJson),
-    appName: /versionName:\s*"1\.1\.20"/.test(appJson),
-    profileCode: /versionCode:\s*1000030\b/.test(profile),
-    profileName: /versionName:\s*'1\.1\.20'/.test(profile),
-    signedCode: /versionCode:\s*1000030\b/.test(signedBak),
-    signedName: /versionName:\s*'1\.1\.20'/.test(signedBak)
+  check('V33-1 版本号提升到 1.1.22 / 1000032（三处同步）', () => ({
+    appCode: /versionCode:\s*1000032\b/.test(appJson),
+    appName: /versionName:\s*"1\.1\.22"/.test(appJson),
+    profileCode: /versionCode:\s*1000032\b/.test(profile),
+    profileName: /versionName:\s*'1\.1\.22'/.test(profile),
+    signedCode: /versionCode:\s*1000032\b/.test(signedBak),
+    signedName: /versionName:\s*'1\.1\.22'/.test(signedBak)
   }), { appCode: true, appName: true, profileCode: true, profileName: true, signedCode: true, signedName: true });
 
   // ---------------- F33-1 :vpn 进程不再静态导入两个内核库 ----------------
@@ -187,21 +187,23 @@ function methodBody(src, signature) {
   // ---------------- F33-3 Tailscale / UI / 构建配置 ----------------
   const kbBody = methodBody(index, '  private kb(): KernelApi {');
   const tsCallBody = methodBody(tailscale, '  async call(action: string, request: TailscaleRequest = new TailscaleRequest()): Promise<TailscaleSnapshot> {');
-  check('F33-3a TailscaleClient.call 动态 import libentry.so；UI 进程保持静态 import（本轮不改 UI）', () => ({
-    indexStillStatic: /import nativeProbe from 'libentry\.so';/.test(index) && /import officialProbe from 'libkernel_official\.so';/.test(index),
-    kbUnchanged: kbBody.indexOf('(officialProbe as KernelApi) : (nativeProbe as KernelApi)') >= 0,
+  check('F33-3a TailscaleClient.call 动态 import libentry.so；UI 进程第37轮改为按需同步加载（不再静态映射两套内核）', () => ({
+    indexNoStatic: !/import nativeProbe from 'libentry\.so';/.test(index) && !/import officialProbe from 'libkernel_official\.so';/.test(index),
+    kbUsesLazyLoader: kbBody.indexOf('loadUiKernelApi(this.activeKernel)') >= 0,
+    uiSyncLoaderFile: fs.readFileSync(path.join(R, 'common/KernelUiModules.ets'), 'utf8').indexOf('loadNativeModule(') >= 0,
     tailscaleDyn: tsCallBody.indexOf("await import('libentry.so')") >= 0 && tsCallBody.indexOf('ns.default') >= 0,
     tailscaleCallsProbe: tsCallBody.indexOf('probe.tailscaleRequest(') >= 0
   }), {
-    indexStillStatic: true, kbUnchanged: true, tailscaleDyn: true, tailscaleCallsProbe: true
+    indexNoStatic: true, kbUsesLazyLoader: true, uiSyncLoaderFile: true, tailscaleDyn: true, tailscaleCallsProbe: true
   });
 
-  check('F33-3b entry 构建配置：oh-package 依赖别名存在；未引入 runtimeOnly（常量动态 import 不需要）', () => ({
+  check('F33-3b entry 构建配置：oh-package 依赖别名存在；第37轮为 loadNativeModule 补 runtimeOnly 声明', () => ({
     depNative: entryOhPkg.indexOf('"libentry.so": "file:./src/main/cpp/types/libentry"') >= 0,
     depOfficial: entryOhPkg.indexOf('"libkernel_official.so": "file:./src/main/cpp/types/libkernel_official"') >= 0,
-    noRuntimeOnly: entryProfile.indexOf('runtimeOnly') < 0,
+    runtimeOnly: entryProfile.indexOf('runtimeOnly') >= 0 &&
+      entryProfile.indexOf('"libentry.so"') >= 0 && entryProfile.indexOf('"libkernel_official.so"') >= 0,
     keepsNativeOptions: entryProfile.indexOf('externalNativeOptions') >= 0
-  }), { depNative: true, depOfficial: true, noRuntimeOnly: true, keepsNativeOptions: true });
+  }), { depNative: true, depOfficial: true, runtimeOnly: true, keepsNativeOptions: true });
 
   console.log('\nround33: ' + passed + ' passed, ' + failed + ' failed');
   if (failed > 0) {

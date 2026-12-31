@@ -155,12 +155,23 @@ function transferFixture(t, options) {
       return {};
     }
   };
+  let realTempFd = null;
   const io = Object.assign(fileIo(), {
     OpenMode: { CREATE: 1, READ_ONLY: 2, READ_WRITE: 3, TRUNC: 4 },
     statSync: p => ({ size: fs.statSync(p === 'input' ? state.source : p).size }),
-    openSync: p => ({ fd: p === state.source ? 'input' : 'target', name: path.basename(p) }),
-    closeSync: () => { state.closed++; },
-    unlinkSync: p => { state.unlinked = p; fs.unlinkSync(p); },
+    openSync: p => {
+      if (p === state.source) { return { fd: 'input', name: path.basename(p) }; }
+      if (p === state.target) { return { fd: 'target', name: path.basename(p) }; }
+      // 第 38 轮起下载先写同目录唯一临时文件；临时文件必须落到真实磁盘，成功后再 rename。
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      realTempFd = fs.openSync(p, 'w+');
+      return { fd: 'temp', name: path.basename(p) };
+    },
+    closeSync: file => {
+      state.closed++;
+      if (file && file.fd === 'temp' && realTempFd !== null) { fs.closeSync(realTempFd); realTempFd = null; }
+    },
+    unlinkSync: p => { state.unlinked = p; if (fs.existsSync(p)) fs.unlinkSync(p); },
     readSync: (fd, buffer, opt) => {
       assert.equal(fd, 'input');
       state.reads.push({ offset: opt?.offset ?? 0, length: opt?.length ?? 0 });
@@ -172,8 +183,9 @@ function transferFixture(t, options) {
       return length;
     },
     writeSync: (fd, data) => {
-      assert.equal(fd, 'target');
       const view = data instanceof ArrayBuffer ? new Uint8Array(data) : Buffer.from(data);
+      if (fd === 'temp') { return fs.writeSync(realTempFd, view); }
+      assert.equal(fd, 'target');
       return fs.writeSync(state.targetFd, view, 0, view.byteLength, fs.fstatSync(state.targetFd).size);
     }
   });
@@ -233,9 +245,11 @@ test('download writes every byte and removes a partial file on failure', async t
   assert.equal(ok.state.closed, 1, 'target descriptor is closed');
 
   const bad = transferFixture(t, { wrongOffset: true });
+  fs.writeFileSync(bad.state.target, Buffer.from('keep-existing-target'));
   await assert.rejects(() => bad.files.download(bad.client, 'tag', 'name', bad.state.target), /偏移/);
-  assert.equal(bad.state.unlinked, bad.state.target, 'partial download is deleted');
-  assert.equal(fs.existsSync(bad.state.target), false);
+  assert.equal(bad.state.unlinked.includes('.taildrop-part-'), true, 'only the temporary partial download is deleted');
+  assert.equal(fs.readFileSync(bad.state.target, 'utf8'), 'keep-existing-target', 'failed download leaves existing target intact');
+  assert.deepEqual(fs.readdirSync(path.dirname(bad.state.target)).filter(name => name.includes('.taildrop-part-')), [], 'no staging file remains');
 });
 
 test('download stops on a stalled offset instead of looping forever', async t => {
@@ -415,15 +429,23 @@ function node(input) {
 
 const UUID = '11111111-1111-1111-1111-111111111111';
 
-test('node links with an out-of-range port fall back instead of breaking the whole config', () => {
-  // 端口越界会让 sing-box 拒绝整份配置，从而连累订阅里所有节点
+test('node links with an out-of-range port are skipped instead of breaking the whole config', () => {
+  // 端口越界会让 sing-box 拒绝整份配置：显式写了非法端口的节点直接跳过，不静默改端口。
   for (const bad of ['70000', '65536', '999999999']) {
-    assert.equal(node(`vless://${UUID}@a.example.com:${bad}#n1`)[0].server_port, 443,
-      `端口 ${bad} 必须退回默认 443`);
+    assert.equal(node(`vless://${UUID}@a.example.com:${bad}#n1`).length, 0,
+      `端口 ${bad} 的节点必须跳过`);
   }
   assert.equal(node(`vless://${UUID}@a.example.com:65535#n1`)[0].server_port, 65535);
-  assert.equal(node(`trojan://pass@a.example.com:80000#t1`)[0].server_port, 443);
-  assert.equal(node(`ss://${Buffer.from('aes-128-gcm:pass').toString('base64')}@a.example.com:90000#s1`)[0].server_port, 8388);
+  assert.equal(node(`trojan://pass@a.example.com:80000#t1`).length, 0);
+  assert.equal(node(`ss://${Buffer.from('aes-128-gcm:pass').toString('base64')}@a.example.com:90000#s1`).length, 0);
+  // 一颗坏节点不能拖垮同一份订阅里的其它好节点
+  const mixed = node([
+    `vless://${UUID}@a.example.com:70000#bad1`,
+    `vless://${UUID}@a.example.com:443#good1`,
+    `trojan://pass@a.example.com:80000#bad2`,
+    `trojan://pass@b.example.com:443#good2`
+  ].join('\n'));
+  assert.deepEqual(Array.from(mixed, o => o.tag), ['good1', 'good2']);
 });
 
 test('a malformed percent escape in the node name does not drop the node', () => {

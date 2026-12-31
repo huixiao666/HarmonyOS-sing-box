@@ -6,6 +6,8 @@ import { getActiveKernel, kernelDir } from '../common/KernelConfig';
 
 /** 单条文本分享的落盘上限：分享面板可以塞进任意大的文本，不设上限会把 cacheDir 撑爆 */
 const MAX_SHARED_TEXT_BYTES: number = 8 * 1024 * 1024;
+/** 一次分享会话所有文本的总落盘预算：单条 8MB × 100 条不能变成 800MB 缓存炸弹 */
+const MAX_SHARED_TOTAL_BYTES: number = 16 * 1024 * 1024;
 /** 落盘临时文件的前缀：每次进入分享页前清理上一次的残留 */
 const SHARED_TMP_PREFIX: string = 'shared-';
 /** 临时文本至少保留这么久才允许被下一次分享会话回收：活动会话可能还在逐条发送刚生成的文件 */
@@ -61,6 +63,7 @@ export default class TaildropShareAbility extends ShareExtensionAbility {
       const records: systemShare.SharedRecord[] = data.getRecords();
       const baseStamp: number = Date.now();
       let textIndex: number = 0;
+      let totalTextBytes: number = 0;
       for (let i = 0; i < records.length; i++) {
         if (uris.length >= SHARED_MAX_RECORDS) {
           warning = '分享内容超过 ' + SHARED_MAX_RECORDS + ' 项，超出部分已忽略';
@@ -74,6 +77,11 @@ export default class TaildropShareAbility extends ShareExtensionAbility {
           // 中文/emoji 在 UTF-8 里占 3~4 字节，用 length 判断会让上限实际放宽到 ~24 MB。
           // 这里按 UTF-8 实际编码长度判断。
           const content: string = record.content;
+          // UTF-8 字节数 >= UTF-16 码元数：先在字符串层面挡掉明显超限内容，避免先分配巨大 Buffer。
+          if (content.length > MAX_SHARED_TEXT_BYTES) {
+            warning = '部分文本超过 8 MB，已跳过';
+            continue;
+          }
           // 用与写入同一个编码器得到 UTF-8 字节：长度上限与实际落盘字节严格一致，
           // 旧实现只测长度、写字符串，既可能短写截断也无法控制精确字节数。
           const enc: buffer.Buffer = buffer.from(content, 'utf-8');
@@ -81,6 +89,11 @@ export default class TaildropShareAbility extends ShareExtensionAbility {
             warning = '部分文本超过 8 MB，已跳过';
             continue;
           }
+          if (totalTextBytes + enc.length > MAX_SHARED_TOTAL_BYTES) {
+            warning = '分享文本总量超过 16 MB，超出部分已忽略';
+            break;
+          }
+          totalTextBytes += enc.length;
           const exact: ArrayBuffer = new ArrayBuffer(enc.length);
           if (enc.length > 0) {
             new Uint8Array(exact, 0, enc.length).set(new Uint8Array(enc.buffer, enc.byteOffset, enc.length));

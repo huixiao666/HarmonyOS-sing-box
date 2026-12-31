@@ -51,13 +51,13 @@ function check(label, fn, expected) {
 }
 
 // ---------------- 版本号 ----------------
-check('V34-1 版本号提升到 1.1.20 / 1000030（三处同步）', () => ({
-  appCode: /versionCode:\s*1000030\b/.test(appJson),
-  appName: /versionName:\s*"1\.1\.20"/.test(appJson),
-  profileCode: /versionCode:\s*1000030\b/.test(profile),
-  profileName: /versionName:\s*'1\.1\.20'/.test(profile),
-  signedCode: /versionCode:\s*1000030\b/.test(signedBak),
-  signedName: /versionName:\s*'1\.1\.20'/.test(signedBak)
+check('V34-1 版本号提升到 1.1.22 / 1000032（三处同步）', () => ({
+  appCode: /versionCode:\s*1000032\b/.test(appJson),
+  appName: /versionName:\s*"1\.1\.22"/.test(appJson),
+  profileCode: /versionCode:\s*1000032\b/.test(profile),
+  profileName: /versionName:\s*'1\.1\.22'/.test(profile),
+  signedCode: /versionCode:\s*1000032\b/.test(signedBak),
+  signedName: /versionName:\s*'1\.1\.22'/.test(signedBak)
 }), { appCode: true, appName: true, profileCode: true, profileName: true, signedCode: true, signedName: true });
 
 // ---------------- F34-1 链式看门狗调度修复 ----------------

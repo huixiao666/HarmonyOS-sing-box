@@ -1,6 +1,7 @@
 # build outputs
 **/build/
 **/.hvigor/
+**/.cache/
 **/.cxx/
 **/oh_modules/
 **/.idea/

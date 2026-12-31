@@ -6,10 +6,9 @@ import { common, Want } from '@kit.AbilityKit';
 import { bundleManager } from '@kit.AbilityKit';
 import { BusinessError, zlib } from '@kit.BasicServicesKit';
 import { KeyboardAvoidMode, promptAction } from '@kit.ArkUI';
-// 注：UI 进程仍静态 import 两个内核 .so（本轮懒加载只做在 :vpn 扩展进程 —— 它才是被系统 LowMemoryKill 回收的进程；
-// 且 loadNativeModule 是仅 UI 主线程可用的全局接口，轻量 linter 的 SDK 声明里没有它）。
-import nativeProbe from 'libentry.so';
-import officialProbe from 'libkernel_official.so';
+// 第 37 轮（存活优先）：UI 进程不再静态 import 两套内核 .so。
+// 旧写法让 UI 一启动就映射 libentry.so + libkernel_official.so（真机空载 RSS ~141 MB / PSS ~80 MB），
+// LowMemoryKill 风险显著升高；现在由 KernelUiModules 在当前内核真正被用到时按需同步加载。
 import { http, vpnExtension, connection, statistics, socket } from '@kit.NetworkKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
@@ -19,7 +18,7 @@ import { hidebug } from '@kit.PerformanceAnalysisKit';
 import { FaultLogger } from '@kit.PerformanceAnalysisKit';
 import { ClashApi, ProxyEntry, ProxyHistoryPoint, toast, parseProxies } from '../common/ClashApi';
 import { prepareKernelConfig, trimKernelLogs, getKernelLogLevel, setKernelLogLevel,
-  buildVpnConfigFromActive, proxyOnlyConfig, getActiveKernel, setActiveKernel, kernelDir, migrateLegacyLayout, fixLegacyPaths,
+  buildVpnConfigFromActive, proxyOnlyConfig, localProxyPort, getActiveKernel, setActiveKernel, kernelDir, migrateLegacyLayout, fixLegacyPaths,
   validateKernelConfig,
   trimRuntimeLog, trimCacheFile, trimLogsByTable, vpnClashApiBase, vpnClashController,
   KERNEL_REF1ND, KERNEL_OFFICIAL, KernelApi, readClashSecret } from '../common/KernelConfig';
@@ -28,7 +27,7 @@ import { SubItem, loadSubscriptions, saveSubscriptions, buildSubscriptionConfig,
   formatBytes, parseNodeLinks, buildStaticSubscriptionConfig, sanitizeTag, normalizeInterval, looksLikeProviderNodes,
   applyUsageSnapshot, cleanupSubscriptionFiles, firstInvalidGroupDefault } from '../common/Subscriptions';
 import { downloadOvpnText, convertOvpnToSingBoxConfig, isOvpnText, resolveOvpnHosts } from '../common/OvpnImport';
-import { VpnStateInfo, readVpnState, isVpnDesired, writeVpnDesired, isUiBackground,
+import { VpnStateInfo, readVpnState, isVpnDesired, writeVpnDesired, isUiBackground, setUiBackground,
   writeTextAtomic,
 VPN_PHASE_STARTING, VPN_PHASE_RUNNING, VPN_PHASE_FAILED, VPN_PHASE_STOPPED, cleanupStaleTempFiles } from '../common/VpnState';
 import { registerWatchdog, unregisterWatchdog } from '../common/WatchdogWork';
@@ -38,6 +37,8 @@ import { WarpEndpoint, WarpPoll, WARP_STATE_IDLE, WARP_STATE_RUNNING,
   WARP_STATE_DONE, WARP_STATE_FAILED, buildWarpMasqueConfig, resolveWarpConfigName } from '../common/Warp';
 import { BpSize, BreakpointWatcher, breakpointOf, screenWidthVp } from '../common/Breakpoints';
 import { PollGate, utf8LogTail, writeAllText, writeAllBytesView } from '../common/AsyncControl';
+import { loadUiKernelApi, cachedUiKernelApi } from '../common/KernelUiModules';
+import { isLocalProxyActive, wasLocalProxyActive, writeLocalProxyActive } from '../common/LocalKernelActive';
 
 // 语义色全部走资源（base 为浅色、dark 为深色），跟随系统深浅色自动切换
 const BG: ResourceColor = $r('app.color.bg');
@@ -267,6 +268,8 @@ struct Index {
    * 又保证严格单调递增。
    */
   private actionSerial: number = 0;
+  /** VPN 文件下单是单槽邮箱（action-req.json）：并发请求必须串行，否则后单覆盖前单。 */
+  private vpnActionChain: Promise<void> = Promise.resolve();
   private nextActionId(): number {
     this.actionSerial = (this.actionSerial + 1) % 1000;
     return Date.now() * 1000 + this.actionSerial;
@@ -379,7 +382,8 @@ struct Index {
   @State dataText: string = '—';
   @State logSizeText: string = '—';
   @State appVersion: string = '';
-  @State coreVersion: string = '1.15.0-alpha.12';
+  // 内核版本首选项从持久化缓存读取（扩展/本机内核启动时写入），避免仅为了显示版本就在 UI 进程加载内核库
+  @State coreVersion: string = '';
   @State updateSource: string = '应用市场';
   @State updateChannel: string = 'Beta';
   @State ghToken: string = '';
@@ -389,6 +393,7 @@ struct Index {
   @State hideVpn: boolean = false;
   @State renameIfaces: boolean = false;
   @State privilegeText: string = '';
+  @State keepAliveText: string = '';
   @State remoteServers: RemoteServer[] = [];
   @State showRemoteDialog: boolean = false;
   @State remoteNameDraft: string = '';
@@ -490,6 +495,8 @@ struct Index {
   @State kernelLogLevel: string = 'info';
 
   private api: ClashApi = new ClashApi('http://127.0.0.1:9090');
+  /** 本机代理当前实际使用的本地入站端口（质量测试/自检走这个端口，不再假定 7890） */
+  private localProxyPort: number = 7890;
   private nodeServers: NodeServer[] = [];
   private timerId: number = -1;
   /** 网络变化监听（connection.createNetConnection）：VPN 扩展被系统回收时系统会切默认网络，用它秒级感知掉线 */
@@ -545,6 +552,7 @@ struct Index {
   // 系统网卡流量（与状态栏右上角的速率同源）
   private ifaceName: string = '';
   private ifaceRefreshAt: number = 0;
+  private ifaceSeq: number = 0;
   private lastIfaceRx: number = -1;
   private lastIfaceTx: number = -1;
   private lastIfaceMs: number = 0;
@@ -590,6 +598,7 @@ struct Index {
    * 而本地模式不该走 stopVpn（那会调 stopVpnExtensionAbility 并写 desired=false）。
    */
   private vpnStarting: boolean = false;
+  private localHealAt: number = 0;
 
   /**
    * 启动响应式断点监听。
@@ -602,25 +611,30 @@ struct Index {
    * 窗口宽度和屏幕宽度在分屏/自由窗口下不一样，以窗口为准。
    */
   aboutToAppear(): void {
-    // 启动时回收超过一天的原子写遗留临时/备份文件，避免异常退出累积垃圾文件
-    cleanupStaleTempFiles(this.ctxDir());
-    const initialWidth: number = screenWidthVp();
-    this.windowWidthVp = initialWidth;
-    this.bpSize = breakpointOf(initialWidth);
-    this.bpWatcher = new BreakpointWatcher(getContext(this), (bp: BpSize, widthVp: number): void => {
-      if (this.disposed) {
-        return;
-      }
-      this.bpSize = bp;
-      this.windowWidthVp = widthVp;
-    });
-    // start() 是 async：失败只会在内部降级为 SM，不影响主流程
-    this.bpWatcher.start();
+    try {
+      // 启动时回收超过一天的原子写遗留临时/备份文件，避免异常退出累积垃圾文件
+      cleanupStaleTempFiles(this.ctxDir());
+      const initialWidth: number = screenWidthVp();
+      this.windowWidthVp = initialWidth;
+      this.bpSize = breakpointOf(initialWidth);
+      this.bpWatcher = new BreakpointWatcher(getContext(this), (bp: BpSize, widthVp: number): void => {
+        if (this.disposed) {
+          return;
+        }
+        this.bpSize = bp;
+        this.windowWidthVp = widthVp;
+      });
+      // start() 是 async：失败只会在内部降级为 SM，不影响主流程
+      this.bpWatcher.start();
+    } catch (e) {
+      this.logWatchdog('aboutToAppear failed: ' + (e as Error).message);
+    }
   }
 
   aboutToDisappear(): void {
     // 先置销毁标记，再清定时器：即使有回调正在排队，也不会继续更新已销毁页面的状态
     this.disposed = true;
+    this.vpnSession++;
     // 解绑窗口尺寸监听，否则窗口销毁后仍会回调到已销毁页面
     if (this.bpWatcher !== undefined) {
       this.bpWatcher.stop();
@@ -674,7 +688,7 @@ struct Index {
   }
 
   private resumeUiPolls(): void {
-    if (this.disposed || this.timerId >= 0 || !this.layoutReady) {
+    if (this.disposed || this.timerId >= 0) {
       return;
     }
     this.renderGate.resume();
@@ -688,8 +702,21 @@ struct Index {
       // 由 tick() 的后台分支做心跳判活 / 低频恢复（见 tick 内的 !renderGate.active 分支），不做任何界面刷新。
       // 第 32 轮：判据从 `this.vpnOn` 扩成 vpnDesiredOrOn() —— 后台重启落空或冷却期间 vpnOn 可能是 false，
       // 旧门禁会让 500ms 定时器空转、不再进 tick()，后台看护从此断掉（直到切回 App）。
-      if (this.renderGate.active || this.vpnDesiredOrOn()) {
-        this.tick();
+      try {
+        if (this.renderGate.active || this.vpnDesiredOrOn()) {
+          this.tick();
+        }
+      } catch (e) {
+        this.logWatchdog('ui tick failed: ' + (e as Error).message);
+        try {
+          if (this.vpnOn) {
+            this.syncVpnState();
+          } else if (this.vpnDesiredOrOn()) {
+            this.restoreVpnState();
+          }
+        } catch (e2) {
+          // ignore
+        }
       }
     }, 500);
   }
@@ -697,6 +724,9 @@ struct Index {
   /** 后台 tick 门禁：VPN 开着 / 正在启动 / 用户仍期望 VPN 开着（vpn-desired.json=true）三者任一成立 */
   private vpnDesiredOrOn(): boolean {
     if (this.vpnOn || this.vpnStarting || this.starting) {
+      return true;
+    }
+    if (this.localProxyOnly && this.running) {
       return true;
     }
     try {
@@ -711,7 +741,19 @@ struct Index {
     // 所以必须先把渲染门恢复，否则回到前台后一直停在后台分支、界面不刷新。
     this.renderGate.resume();
     this.resumeUiPolls();
-    this.onPageShowVpnKick();
+    try {
+      try {
+        setUiBackground(this.filesRoot(), false);
+      } catch (e) {
+        // 标记清理失败不能阻断页面显示与 VPN 恢复
+      }
+      this.onPageShowVpnKick();
+      if (this.subPage === 'keepalive') {
+        this.loadKeepAliveStatus();
+      }
+    } catch (e) {
+      this.logWatchdog('onPageShow failed: ' + (e as Error).message);
+    }
   }
 
   /**
@@ -721,7 +763,7 @@ struct Index {
    * 旧实现 onPageShow 只恢复渲染门，这个态下即使切回 App 也不会自动拉起，只能手动点「启动」。
    */
   private onPageShowVpnKick(): void {
-    if (this.disposed) {
+    if (this.disposed || this.factoryBusy || this.localProxyOnly) {
       return;
     }
     if (this.vpnCooldownUntil > 0) {
@@ -1067,26 +1109,33 @@ struct Index {
       // 页面重新可见时恢复可写状态（onAppear 可能多次触发）
       this.disposed = false;
       try {
-        this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
+        try {
+          this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
+        } catch (e) {
+          // 旧版本 SDK 没有该接口时忽略
+        }
+        // 持久化设置里的服务模式决定 refreshState 是否需要探测本机内核，
+        // 必须在 refreshState 之前加载（旧顺序在其后，refreshState 无法区分 VPN/本机代理）。
+        this.loadUiSettings();
+        this.refreshState();
+        this.restoreVpnState();
+        this.startupTrim();
+        this.refreshConfigs();
+        // 配置卡片要显示「本地 / 远程 + 更新时间」：确保订阅账本已加载
+        this.subs = loadSubscriptions(this.ctxDir());
+        // 先恢复持久化的 activeConfig，再读节点/仪表数据：
+        // 旧顺序先 loadNodeServers（此时 activeConfig 还是默认 config.json）再 loadUiSettings，
+        // 冷启动后服务页「节点延迟」会拿错配置文件，直到打开连接面板才重新加载。
+        this.loadNodeServers();
+        this.loadDash();
+        this.kernelLogLevel = getKernelLogLevel(this.ctxDir());
+        this.loadLog();
       } catch (e) {
-        // 旧版本 SDK 没有该接口时忽略
+        this.logWatchdog('onAppear init failed: ' + (e as Error).message);
       }
-      this.refreshState();
-      this.restoreVpnState();
-      this.startupTrim();
-      this.refreshConfigs();
-      // 配置卡片要显示「本地 / 远程 + 更新时间」：确保订阅账本已加载
-      this.subs = loadSubscriptions(this.ctxDir());
-      // 先恢复持久化的 activeConfig，再读节点/仪表数据：
-      // 旧顺序先 loadNodeServers（此时 activeConfig 还是默认 config.json）再 loadUiSettings，
-      // 冷启动后服务页「节点延迟」会拿错配置文件，直到打开连接面板才重新加载。
-      this.loadUiSettings();
-      this.loadNodeServers();
-      this.loadDash();
-      this.kernelLogLevel = getKernelLogLevel(this.ctxDir());
-      this.loadLog();
       // 监听系统网络变化：VPN 扩展被系统回收后默认网络会切走，用来秒级发现掉线并重启
       this.watchNetChanges();
+      this.restoreLocalProxyState();
       if (this.timerId >= 0) {
         clearInterval(this.timerId);
         this.timerId = -1;
@@ -2413,11 +2462,17 @@ struct Index {
 
   @Builder
   Hairline() {
-    Row()
-      .width('100%')
-      .height(0.5)
-      .backgroundColor(HAIRLINE)
-      .margin({ left: 49 })
+    // 旧写法 width('100%') + margin(left:49) 会让总宽超出父容器 49，
+    // 分隔线向右溢出卡片并在圆角外露出半截，看起来就是“白线歪了”。
+    // 改为外层定宽 100%，用 padding 缩进，内层宽度只占剩余空间。
+    Row() {
+      Row()
+        .width('100%')
+        .height(0.5)
+        .backgroundColor(HAIRLINE)
+    }
+    .width('100%')
+    .padding({ left: 49 })
   }
 
   // ---------------- 设置 ----------------
@@ -2440,6 +2495,8 @@ struct Index {
           this.SettingRow($r('app.media.ic_settings_a'), '核心', 3, '内核切换、核心版本与工作目录')
           this.Hairline()
           this.SettingRow($r('app.media.ic_server_a'), '服务', 4, '服务模式、VPN 状态、节点延迟与绕过选项')
+          this.Hairline()
+          this.SettingRow($r('app.media.ic_bolt_a'), '保活与电池优化', 8, '长时任务、看门狗与系统后台/电池设置')
           this.Hairline()
           this.SettingRow($r('app.media.ic_filter_a'), '配置覆盖', 5, '自动重定向与分应用代理（当前仅保存偏好）')
           this.Hairline()
@@ -2490,9 +2547,9 @@ struct Index {
               .fontColor(ACCENT)
               .maxLines(1)
           } else if (action === 4) {
-            Text(this.vpnOn ? 'VPN 运行中' : ((this.running || this.starting) ? '运行中' : '未启动'))
+            Text(this.serviceSummaryText())
               .fontSize(10)
-              .fontColor(this.vpnOn ? $r('app.color.delay_good') : TEXT_DIM)
+              .fontColor(this.serviceSummaryColor())
           } else if (action === 5) {
             Text('仅偏好').fontSize(10).fontColor(TEXT_DIM)
           } else if (action === 6) {
@@ -2501,6 +2558,8 @@ struct Index {
               .fontColor(TEXT_DIM)
           } else if (action === 7) {
             Text('部分可用').fontSize(10).fontColor(TEXT_DIM)
+          } else if (action === 8) {
+            Text('存活优先').fontSize(10).fontColor(ACCENT)
           }
         }
         .width('100%')
@@ -2533,6 +2592,8 @@ struct Index {
         this.openSubPage('remote');
       } else if (action === 7) {
         this.openSubPage('privilege');
+      } else if (action === 8) {
+        this.openSubPage('keepalive');
       }
     })
   }
@@ -3256,15 +3317,16 @@ struct Index {
       this.computeCacheSize();
     } else if (page === 'memtop') {
       this.loadMemTop();
+    } else if (page === 'keepalive') {
+      this.loadKeepAliveStatus();
     } else if (page === 'core') {
       this.computeDataSize();
-      try {
-        const v: string = this.kb().sbVersion();
-        if (v.length > 0 && v !== 'unknown') {
-          this.coreVersion = v;
-        }
-      } catch (e) {
-        // 用默认版本
+      const cached: string = this.readKernelVersion();
+      if (cached.length > 0) {
+        this.coreVersion = cached;
+      } else {
+        // 只有用户明确打开核心页且缓存缺失时才加载内核查询版本
+        this.rememberKernelVersion();
       }
     }
   }
@@ -3283,6 +3345,9 @@ struct Index {
     }
     if (this.subPage === 'privilege') {
       return '特权增强';
+    }
+    if (this.subPage === 'keepalive') {
+      return '保活与电池优化';
     }
     if (this.subPage === 'app') {
       return '应用';
@@ -3388,6 +3453,8 @@ struct Index {
         this.RemotePage()
       } else if (this.subPage === 'privilege') {
         this.PrivilegePage()
+      } else if (this.subPage === 'keepalive') {
+        this.KeepAlivePage()
       } else if (this.subPage === 'crash') {
         this.CrashReportPage()
       } else if (this.subPage === 'mem') {
@@ -3491,7 +3558,8 @@ struct Index {
    * 现在把两个内核都列出来，当前那个高亮，点同一个等于什么都不做。
    */
   private pickKernel(): void {
-    if (this.running || this.vpnOn || this.starting) {
+    if (this.running || this.vpnOn || this.starting || this.vpnStarting ||
+      isVpnDesired(this.filesRoot())) {
       toast('请先停止服务再切换内核');
       return;
     }
@@ -3562,13 +3630,11 @@ struct Index {
       this.qRunSeq = (this.qRunSeq ?? 0) + 1;
       this.qRunning = false;
       this.qResult = '';
-      try {
-        const v: string = this.kb().sbVersion();
-        if (v.length > 0 && v !== 'unknown') {
-          this.coreVersion = v;
-        }
-      } catch (e) {
-        // 忽略
+      // 优先读新内核目录的版本缓存；缓存不存在时留给用户打开“核心”页再按需加载，
+      // 不在切换内核时无谓地把 UI 进程的内核库映射进来。
+      const cachedVersion: string = this.readKernelVersion();
+      if (cachedVersion.length > 0) {
+        this.coreVersion = cachedVersion;
       }
       toast(next === 'official'
         ? '已切换到官方内核'
@@ -3633,7 +3699,169 @@ struct Index {
       this.showRemoteDialog = true;
     } else if (action === 'vpndetect') {
       this.privilegeText = this.vpnOn ? '已检测到 VPN 连接（内核隧道在运行）' : '未检测到 VPN（服务未启动）';
+    } else if (action === 'keepaliveRefresh') {
+      this.loadKeepAliveStatus();
+    } else if (action === 'keepaliveSettings') {
+      this.openKeepAliveSettings();
     }
+  }
+
+  /** 第 37 轮：保活中心状态汇总（只读文件/内存状态，不触发内核加载） */
+  private loadKeepAliveStatus(): void {
+    const root: string = this.filesRoot();
+    const desired: boolean = isVpnDesired(root);
+    const info: VpnStateInfo | null = readVpnState(this.ctxDir());
+    const now: number = Date.now();
+    const lines: string[] = [];
+    lines.push('保活优先级：sing-box 优先（其它应用退出不影响 VPN 扩展进程）');
+    lines.push('VPN 期望：' + (desired ? '开启（掉线自动恢复，看门狗已挂载）' : '关闭'));
+    lines.push('服务模式：' + (this.localProxyOnly ? '本机代理' : 'VPN'));
+    let svc: string = '未启动';
+    if (this.vpnOn) {
+      svc = this.statusText;
+    } else if (this.localProxyOnly && this.running) {
+      svc = '本机代理运行中';
+    } else if (this.starting || this.vpnStarting || this.statusText.indexOf('重连') >= 0 ||
+      this.statusText.indexOf('连接中断') >= 0) {
+      svc = this.statusText;
+    }
+    lines.push('服务状态：' + svc);
+    if (info !== null) {
+      lines.push('扩展心跳：' + Math.max(0, now - info.ts) + ' ms 前 · ' + info.phase + ' · 自愈 ' + (info.selfHeals ?? 0) + ' 次');
+    } else {
+      lines.push('扩展心跳：无（VPN 扩展未运行）');
+    }
+    lines.push('本机代理标记：' + (isLocalProxyActive(root) ? '活跃（本进程内）' : '无'));
+    lines.push('看门狗：' + this.watchdogStateText());
+    const tail: string = this.watchdogLastLine();
+    if (tail.length > 0) {
+      lines.push('最近保活记录：' + tail);
+    }
+    this.keepAliveText = lines.join(String.fromCharCode(10));
+  }
+
+  private watchdogStateText(): string {
+    try {
+      const raw: string = fs.readTextSync(this.filesRoot() + '/watchdog.log');
+      const lines: string[] = raw.split(String.fromCharCode(10));
+      let state: string = '未记录';
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].indexOf('watchdog registered') >= 0) {
+          state = '已注册（周期 + 链式快速任务）';
+        } else if (lines[i].indexOf('watchdog unregistered') >= 0) {
+          state = '未注册（用户已停止）';
+        }
+      }
+      return state + (this.watchdogOn ? ' · 页面已挂载' : '');
+    } catch (e) {
+      return '无日志';
+    }
+  }
+
+  private watchdogLastLine(): string {
+    try {
+      const raw: string = fs.readTextSync(this.filesRoot() + '/watchdog.log');
+      const lines: string[] = raw.split(String.fromCharCode(10));
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line: string = lines[i].trim();
+        if (line.length > 0) {
+          return line.length > 150 ? line.substring(0, 150) + '…' : line;
+        }
+      }
+    } catch (e) {
+      // 无日志
+    }
+    return '';
+  }
+
+  /** 打开系统“应用详情”页：鸿蒙不允许三方应用直接改电池白名单，只能引导用户手动允许后台活动 */
+  private openKeepAliveSettings(): void {
+    const bundleName: string = this.bundleNameSafe();
+    if (bundleName.length === 0) {
+      toast('无法读取应用包名，请手动进入：设置 → 应用和元服务 → sing-box → 耗电管理');
+      return;
+    }
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    const tries: Want[] = [
+      { bundleName: 'com.huawei.hmos.settings', abilityName: 'com.huawei.hmos.settings.MainAbility',
+        uri: 'application_info_entry', parameters: { 'pushParams': bundleName } },
+      { bundleName: 'com.huawei.hmos.settings', abilityName: 'com.huawei.hmos.settings.MainAbility',
+        uri: 'application_info_entry', parameters: { 'settingsParamBundleName': bundleName } },
+      { action: 'ohos.settings.application.details', uri: 'package:' + bundleName }
+    ];
+    this.tryStartSettings(ctx, tries, 0);
+  }
+
+  private tryStartSettings(ctx: common.UIAbilityContext, tries: Want[], idx: number): void {
+    if (idx >= tries.length) {
+      toast('无法自动打开系统设置，请手动进入：设置 → 应用和元服务 → sing-box → 耗电管理/后台活动');
+      return;
+    }
+    try {
+      ctx.startAbility(tries[idx]).then(() => {
+        // 系统设置页已拉起；不同 ROM 的入口参数略有差异，用户直接在页面中设置后台活动/省电限制
+      }).catch((e: BusinessError) => {
+        this.tryStartSettings(ctx, tries, idx + 1);
+      });
+    } catch (e) {
+      this.tryStartSettings(ctx, tries, idx + 1);
+    }
+  }
+
+  @Builder
+  KeepAlivePage() {
+    Scroll() {
+      Column({ space: 14 }) {
+        Text('存活优先').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column({ space: 0 }) {
+          this.SubValueRow('策略', 'sing-box 优先存活')
+          this.Hairline()
+          this.SubValueRow('后台保活', '长时任务 + 看门狗 + 扩展自愈')
+          this.Hairline()
+          this.SubValueRow('系统限制', '不能绕过强制停止/极端低内存')
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+
+        Text('当前状态').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Text(this.keepAliveText)
+          .fontSize(13)
+          .fontColor(TEXT)
+          .lineHeight(21)
+          .width('100%')
+          .padding(14)
+          .backgroundColor(CARD)
+          .borderRadius(16)
+
+        Text('系统保活设置建议').fontSize(13).fontColor(TEXT_DIM).width('100%')
+        Column({ space: 8 }) {
+          Text('1. 打开系统应用详情，进入“耗电管理/后台活动”，允许 sing-box 后台活动并关闭省电限制。').fontSize(12).fontColor(TEXT_DIM).width('100%')
+          Text('2. 在最近任务中锁定 sing-box（下拉卡片加锁），不要让系统一键清理。').fontSize(12).fontColor(TEXT_DIM).width('100%')
+          Text('3. 保持通知权限开启，不要手动移除“sing-box 后台运行中”的长时任务通知。').fontSize(12).fontColor(TEXT_DIM).width('100%')
+          Text('4. VPN 运行中不要点“停止”；切换 Wi-Fi/蜂窝后会自动重连。').fontSize(12).fontColor(TEXT_DIM).width('100%')
+          Text('5. 极端低内存或系统强制停止无法被任何应用绝对绕过；本应用会在进程重启后按 VPN 期望状态自动恢复。').fontSize(12).fontColor(TEXT_DIM).width('100%')
+        }
+        .width('100%')
+        .padding(14)
+        .backgroundColor(CARD)
+        .borderRadius(16)
+
+        Column({ space: 0 }) {
+          this.SubActionRow('刷新保活状态', 'keepaliveRefresh')
+          this.Hairline()
+          this.SubActionRow('打开系统应用详情（电池/后台管理）', 'keepaliveSettings')
+        }
+        .width('100%')
+        .backgroundColor(CARD)
+        .borderRadius(16)
+      }
+      .padding({ left: 20, right: 20, bottom: 20 })
+      .width('100%')
+    }
+    .layoutWeight(1)
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
   }
 
   @Builder
@@ -3795,13 +4023,13 @@ struct Index {
         this.powerReport = o['powerReport'] === true;
       }
       if (o['updateSource'] !== undefined) {
-        this.updateSource = o['updateSource'].toString();
+        if (typeof o['updateSource'] === 'string') { this.updateSource = o['updateSource'] as string; }
       }
       if (o['updateChannel'] !== undefined) {
-        this.updateChannel = o['updateChannel'].toString();
+        if (typeof o['updateChannel'] === 'string') { this.updateChannel = o['updateChannel'] as string; }
       }
       if (o['ghToken'] !== undefined) {
-        this.ghToken = o['ghToken'].toString();
+        if (typeof o['ghToken'] === 'string') { this.ghToken = o['ghToken'] as string; }
       }
       if (o['autoCheckUpdate'] !== undefined) {
         this.autoCheckUpdate = o['autoCheckUpdate'] === true;
@@ -3819,21 +4047,26 @@ struct Index {
         this.renameIfaces = o['renameIfaces'] === true;
       }
       if (o['chatTheme'] !== undefined) {
-        const theme: string = o['chatTheme'].toString();
-        if (theme === 'system' || theme === 'light' || theme === 'dark') {
-          this.chatTheme = theme;
+        if (typeof o['chatTheme'] === 'string') {
+          const theme: string = o['chatTheme'] as string;
+          if (theme === 'system' || theme === 'light' || theme === 'dark') {
+            this.chatTheme = theme;
+          }
         }
       }
       if (o['activeConfig'] !== undefined) {
-        const saved: string = o['activeConfig'].toString();
-        if (saved.length > 0 && this.listConfigs().includes(saved)) {
-          this.activeConfig = saved;
-          this.configName = saved;
+        if (typeof o['activeConfig'] === 'string') {
+          const saved: string = o['activeConfig'] as string;
+          if (saved.length > 0 && this.listConfigs().includes(saved)) {
+            this.activeConfig = saved;
+            this.configName = saved;
+          }
         }
       }
       if (o['remoteJson'] !== undefined) {
         try {
-          const remoteRaw: Object = JSON.parse(o['remoteJson'].toString()) as Object;
+          if (typeof o['remoteJson'] !== 'string') { throw new Error('remoteJson 不是字符串'); }
+          const remoteRaw: Object = JSON.parse(o['remoteJson'] as string) as Object;
           const clean: RemoteServer[] = [];
           if (Array.isArray(remoteRaw)) {
             const arr: Object[] = remoteRaw as Object[];
@@ -3925,16 +4158,76 @@ struct Index {
     }
   }
 
-  /** 设置页摘要依赖安装版本与当前内核版本，进入设置页时同步刷新 */
-  private refreshSettingsSummary(): void {
-    this.loadAppVersion();
+  /**
+   * 设置页「服务」摘要必须按真实状态机显示：
+   * vpnOn 在冷却/重连/启动失败期间仍可能是 true，不能用它直接判断为「VPN 运行中」。
+   */
+  private serviceSummaryText(): string {
+    if (this.statusText === '已启动') {
+      return this.vpnOn ? 'VPN 运行中' : '运行中';
+    }
+    if (this.starting) {
+      return this.statusText === '重连中…' ? '重连中' : '启动中';
+    }
+    if (this.statusText.indexOf('重连') >= 0 || this.statusText.indexOf('连接中断') >= 0) {
+      return '重连中';
+    }
+    if (this.statusText.indexOf('失败') >= 0 || this.statusText === '启动超时' || this.statusText === '启动异常') {
+      return '启动失败';
+    }
+    return '未启动';
+  }
+
+  private serviceSummaryColor(): ResourceColor {
+    const s: string = this.serviceSummaryText();
+    if (s === 'VPN 运行中' || s === '运行中') {
+      return $r('app.color.delay_good');
+    }
+    if (s === '启动失败') {
+      return $r('app.color.log_error');
+    }
+    return TEXT_DIM;
+  }
+
+  /** 读取扩展/本机内核上次启动时写入的版本缓存（避免 UI 为显示版本加载内核库） */
+  private readKernelVersion(): string {
+    try {
+      const raw: string = fs.readTextSync(this.ctxDir() + '/kernel-version.json');
+      if (raw.length === 0) {
+        return '';
+      }
+      const obj: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+      const v: Object | undefined = obj['version'];
+      if (v === undefined || v === null) {
+        return '';
+      }
+      const s: string = v.toString();
+      return s.length > 0 && s !== 'unknown' ? s : '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /** 记录当前内核版本：本机内核启动/核心页查询时调用，供设置摘要下次直接读取 */
+  private rememberKernelVersion(): void {
     try {
       const v: string = this.kb().sbVersion();
       if (v.length > 0 && v !== 'unknown') {
         this.coreVersion = v;
+        writeTextAtomic(this.ctxDir() + '/kernel-version.json',
+          JSON.stringify({ version: v, ts: Date.now() }));
       }
     } catch (e) {
-      // 保留已有版本号
+      // 版本号只用于展示，失败不影响服务
+    }
+  }
+
+  /** 设置页摘要依赖安装版本与当前内核版本；只读缓存，不触发内核库加载 */
+  private refreshSettingsSummary(): void {
+    this.loadAppVersion();
+    const v: string = this.readKernelVersion();
+    if (v.length > 0) {
+      this.coreVersion = v;
     }
   }
 
@@ -3999,7 +4292,31 @@ struct Index {
     return dirs;
   }
 
-  /** 启动时先裁一次历史大日志：升级上来的老用户可能留了几十 MB 的 kernel.log（此刻内核未运行） */
+  /**
+   * 该内核目录当前是否可能有内核在写日志。
+   * UI 进程被回收重开时 VPN 扩展/内核仍在运行，startupTrim 绝不能按 running=false
+   * 去截断它 O_APPEND 持有的 kernel.log / go-stderr.log。
+   */
+  private kernelDirRunning(dir: string): boolean {
+    if (dir.length === 0) {
+      return false;
+    }
+    const current: string = this.ctxDir();
+    if (dir === current && (this.running || this.vpnOn || this.vpnStarting || this.starting)) {
+      return true;
+    }
+    try {
+      const info: VpnStateInfo | null = readVpnState(dir);
+      if (info !== null && Date.now() - info.ts < 12000 && info.phase !== VPN_PHASE_STOPPED) {
+        return true;
+      }
+    } catch (e) {
+      // 读取失败按未运行处理，后面的裁剪自身会捕获单文件错误
+    }
+    return false;
+  }
+
+  /** 启动时先裁一次历史大日志；只裁确认未运行的内核目录，运行中的只裁可安全处理的 warp-trace.log */
   private startupTrim(): void {
     try {
       const dirs: string[] = this.kernelDirs();
@@ -4007,7 +4324,7 @@ struct Index {
         if (dirs[i].length === 0) {
           continue;
         }
-        trimLogsByTable(dirs[i], false);
+        trimLogsByTable(dirs[i], this.kernelDirRunning(dirs[i]));
       }
     } catch (e) {
       // 忽略
@@ -4284,13 +4601,30 @@ struct Index {
     toast('已清理 ' + removed + ' 个规则集并恢复 ' + restored + ' 个内置规则集');
   }
 
-  /** 仅备份配置、订阅原文与 UI 设置，不归档运行身份、收件、缓存或旧备份。 */
+  /**
+   * 仅备份配置、订阅原文与 UI 设置，不归档运行身份、收件、缓存或旧备份。
+   * 恢复出厂会清理 ref1nd 与 official 两套内核目录，因此备份也必须覆盖两套目录
+   * （分别放在 zip 的 ref1nd/、official/ 子目录下），不能只备份当前激活内核。
+   */
   private backupFiles(): Promise<string> {
     return new Promise<string>((resolve: (v: string) => void) => {
       const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
       const staging: string = ctx.cacheDir + '/reset-config-' + Date.now().toString();
       try {
-        stageConfigurationBackup(this.ctxDir(), staging, this.listConfigs(), this.subs.map((item: SubItem) => providerFilePath(this.ctxDir(), item)));
+        const root: string = this.filesRoot().length > 0 ? this.filesRoot() : ctx.filesDir;
+        fs.mkdirSync(staging, true);
+        const kernelNames: string[] = [KERNEL_REF1ND, KERNEL_OFFICIAL];
+        for (let i = 0; i < kernelNames.length; i++) {
+          const sourceDir: string = root + '/' + kernelNames[i];
+          if (!fs.accessSync(sourceDir)) {
+            continue;
+          }
+          const subStaging: string = staging + '/' + kernelNames[i];
+          // 子目录由 stageConfigurationBackup 自己 mkdirSync 创建（重复创建已存在目录会抛错）
+          const subList: SubItem[] = loadSubscriptions(sourceDir);
+          stageConfigurationBackup(sourceDir, subStaging, this.listConfigsIn(sourceDir),
+            subList.map((item: SubItem) => providerFilePath(sourceDir, item)));
+        }
         const out: string = ctx.cacheDir + '/sing-box-backup-' + new Date().getTime() + '.zip';
         try {
           fs.unlinkSync(out);
@@ -4402,8 +4736,9 @@ struct Index {
     if (this.factoryBusy) {
       return;
     }
-    // 菜单入口已经拦过 running/vpnOn/starting，但对话框打开期间后台恢复可能又把 VPN 拉起来
-    if (this.running || this.vpnOn || this.starting) {
+    // 菜单入口已经拦过 running/vpnOn/starting，但对话框打开期间后台恢复可能又把 VPN 拉起来；
+    // 冷却/探测恢复态（desired=true 但 vpnOn=false）同样禁止恢复出厂，避免清理过程中被自动连上。
+    if (this.running || this.vpnOn || this.starting || this.vpnStarting || isVpnDesired(this.filesRoot())) {
       this.showFactory = false;
       toast('请先停止服务再恢复出厂');
       return;
@@ -4541,7 +4876,10 @@ struct Index {
       }
       this.writeConfigBackup(dir, backup);
     } catch (e) {
-      toast('恢复内置配置或规则集失败，请检查可用存储空间');
+      // 工作目录已被清空但恢复失败：必须把 cacheDir 的唯一备份尽快搬回工作目录，
+      // 否则它含 token/凭据却只留在可被系统/用户清缓存删掉的位置。
+      this.writeConfigBackup(dir, backup);
+      toast('恢复内置配置或规则集失败，请检查可用存储空间（备份已尽量保留）');
       return;
     }
     const restored: number = fs.listFileSync(dir + '/abc').length;
@@ -4585,8 +4923,17 @@ struct Index {
   private writeConfigBackup(dir: string, backup: string): void {
     const backupName: string = backup.split('/').pop() ?? '';
     if (backupName.length === 0) { return; }
+    const target: string = dir + '/' + backupName;
     try {
-      fs.copyFileSync(backup, dir + '/' + backupName);
+      try {
+        // 同文件系统直接改名，避免在 cacheDir 留下含 token/订阅凭据的第二份明文 zip
+        fs.renameSync(backup, target);
+        return;
+      } catch (e) {
+        // cacheDir → filesDir 可能跨文件系统（EXDEV），退回复制后删除缓存源
+      }
+      fs.copyFileSync(backup, target);
+      try { fs.unlinkSync(backup); } catch (_e2) { /* 源清理失败不影响已生成的备份 */ }
     } catch (_e) {
       toast('配置已恢复，但备份副本保存失败');
     }
@@ -4729,8 +5076,10 @@ struct Index {
     Column() {
       Column({ space: 12 }) {
         Text('恢复出厂设置？').fontSize(17).fontColor(TEXT).width('100%')
-        Text('将删除工作目录下的全部内容：配置、订阅、节点缓存、规则集、日志。\n' +
-          '随后从安装包内置数据还原 config.json 与 ' + '21 个本地规则集。\n' +
+        Text('将删除两套内核目录下的全部内容：配置、订阅、节点缓存、规则集、日志。\n' +
+          '恢复前会尽量把两套内核的配置、订阅原文与设置备份到工作目录下的 ' +
+          'sing-box-backup-*.zip（备份内含凭据，请妥善保管）。\n' +
+          '随后从安装包内置数据还原 config.json 与 21 个本地规则集。\n' +
           '此操作不可撤销。')
           .fontSize(12)
           .fontColor(TEXT_DIM)
@@ -5981,6 +6330,39 @@ struct Index {
 
   // ---------------- WARP 一键出站：对话框 + 生成 / 探测 / 落盘 ----------------
 
+  /** 目标配置名是否已被现有配置（或订阅账本）占用；WARP 生成不得静默覆盖用户配置 */
+  private warpConfigNameInUse(name: string): boolean {
+    if (name.length === 0) {
+      return true;
+    }
+    const dir: string = this.ctxDir();
+    if (this.activeConfig === name || this.listConfigsIn(dir).indexOf(name) >= 0) {
+      return true;
+    }
+    const items: SubItem[] = loadSubscriptions(dir);
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].config === name) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 对话框默认名：WARP MASQUE 已存在时自动找下一个可用名，避免一打开就撞名 */
+  private uniqueWarpConfigName(): string {
+    const base: string = 'WARP MASQUE';
+    if (!this.warpConfigNameInUse(base + '.json')) {
+      return base;
+    }
+    for (let i = 2; i < 1000; i++) {
+      const name: string = base + ' ' + i.toString();
+      if (!this.warpConfigNameInUse(name + '.json')) {
+        return name;
+      }
+    }
+    return base + ' ' + Date.now().toString();
+  }
+
   private openWarp(): void {
     // 先告诉内核日志目录：WARP 的诊断日志（go-stderr / warp-trace）都写在这里
     try {
@@ -6009,7 +6391,7 @@ struct Index {
     this.warpPeerKey = '';
     this.warpReservedText = '';
     this.warpAddressText = '';
-    this.warpName = 'WARP MASQUE';
+    this.warpName = this.uniqueWarpConfigName();
     try {
       this.kb().sbWarpReset();
     } catch (e) {
@@ -6055,13 +6437,14 @@ struct Index {
       this.kernelSession++;
       this.starting = false;
     }
-    if (this.running) {
+    if (this.running && this.localProxyOnly) {
       try {
         this.kb().sbStop();
       } catch (e) {
         // 旧内核忽略
       }
       this.running = false;
+      writeLocalProxyActive(this.filesRoot(), false);
     }
     this.statusText = '已停止';
     toast('已先停止服务，正在注册 WARP…');
@@ -6082,6 +6465,11 @@ struct Index {
     // 配置名先校验：避免跑了 7 秒注册、甚至停掉现有隧道之后，才因保留名（subscriptions 等）失败
     if (resolveWarpConfigName(this.warpName, this.warpMasqueName) === '') {
       this.warpError = '配置名称不可用：不能以 . 开头、不能含 ..，不能与保留文件（subscriptions 等）同名，且不超过 80 字';
+      return;
+    }
+    // 同名冲突必须在停隧道/注册之前就拦截，不能覆盖已有本地配置或订阅配置
+    if (this.warpConfigNameInUse(resolveWarpConfigName(this.warpName, this.warpMasqueName))) {
+      this.warpError = '同名配置已存在：请换一个名称，避免覆盖现有配置';
       return;
     }
     if (this.vpnOn || this.starting || this.running) {
@@ -6316,6 +6704,11 @@ struct Index {
     const name: string = resolveWarpConfigName(this.warpName, this.warpMasqueName);
     if (name.length === 0) {
       this.warpError = '配置名称不可用：不能以 . 开头、不能含 ..，不能与保留文件（subscriptions 等）同名，且不超过 80 字';
+      return false;
+    }
+    // 生成注册期间配置列表可能变化（用户新建/删除）：写盘前再检查一次，绝不静默覆盖
+    if (this.warpConfigNameInUse(name)) {
+      this.warpError = '同名配置已存在，已取消覆盖：请换一个名称';
       return false;
     }
     try {
@@ -8082,7 +8475,7 @@ struct Index {
     };
     if (!this.vpnOn) {
       // 本地内核模式：内核在本进程，走它的 mixed-in（127.0.0.1:7890）
-      opts.usingProxy = { host: '127.0.0.1', port: 7890, exclusionList: [] };
+      opts.usingProxy = { host: '127.0.0.1', port: this.localProxyPort, exclusionList: [] };
     }
     // VPN 模式：内核在扩展进程，主进程连不上 127.0.0.1:7890（与 9090 同源）。
     // 此时不设 usingProxy —— 系统 VPN 已接管全部流量，直接请求就会进 tun 再由内核出站，
@@ -8480,40 +8873,48 @@ struct Index {
     this.pickedGroup = '';
   }
 
-  /** 从当前内核活动配置补充节点的服务器、TLS、传输等详情（不展示密码/UUID 等敏感字段） */
+  /**
+   * 从活动配置补充节点的服务器、TLS、传输等详情（不展示密码/UUID 等敏感字段）。
+   *
+   * VPN 模式优先读运行时实际使用的 vpn-active.json；本机代理模式读当前激活配置，
+   * 不能固定读 vpn-active.json —— 本机代理不生成它，残留的旧文件会把上一个 VPN
+   * 会话的节点详情错误展示出来。
+   */
   private loadNodeConfigDetail(name: string): void {
-    let text: string = '';
-    try {
-      text = fs.readTextSync(this.ctxDir() + '/vpn-active.json');
-    } catch (e) {
-      return;
-    }
-    let parsed: Object;
-    try {
-      parsed = JSON.parse(text) as Object;
-    } catch (e) {
-      return;
-    }
-    if (parsed === null || parsed === undefined || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return;
-    }
-    const root: Record<string, Object> = parsed as Record<string, Object>;
-    const rawOutbounds: Object | undefined = root['outbounds'];
-    if (rawOutbounds === undefined || rawOutbounds === null || !Array.isArray(rawOutbounds)) {
-      return;
-    }
-    const outbounds: Object[] = rawOutbounds as Object[];
+    const dir: string = this.ctxDir();
+    const candidates: string[] = this.vpnOn
+      ? [dir + '/vpn-active.json', dir + '/' + this.activeConfig]
+      : [dir + '/' + this.activeConfig, dir + '/vpn-active.json'];
     let found: Record<string, Object> | undefined = undefined;
-    for (let i = 0; i < outbounds.length; i++) {
-      const item: Object = outbounds[i];
-      if (item === null || item === undefined || typeof item !== 'object' || Array.isArray(item)) {
+    for (let c = 0; c < candidates.length && found === undefined; c++) {
+      let root: Record<string, Object> | undefined = undefined;
+      try {
+        const parsed: Object = JSON.parse(fs.readTextSync(candidates[c])) as Object;
+        if (parsed !== null && parsed !== undefined && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          root = parsed as Record<string, Object>;
+        }
+      } catch (e) {
         continue;
       }
-      const rec: Record<string, Object> = item as Record<string, Object>;
-      const tag: Object | undefined = rec['tag'];
-      if (tag !== undefined && tag !== null && tag.toString() === name) {
-        found = rec;
-        break;
+      if (root === undefined) {
+        continue;
+      }
+      const rawOutbounds: Object | undefined = root['outbounds'];
+      if (rawOutbounds === undefined || rawOutbounds === null || !Array.isArray(rawOutbounds)) {
+        continue;
+      }
+      const outbounds: Object[] = rawOutbounds as Object[];
+      for (let i = 0; i < outbounds.length; i++) {
+        const item: Object = outbounds[i];
+        if (item === null || item === undefined || typeof item !== 'object' || Array.isArray(item)) {
+          continue;
+        }
+        const rec: Record<string, Object> = item as Record<string, Object>;
+        const tag: Object | undefined = rec['tag'];
+        if (tag !== undefined && tag !== null && tag.toString() === name) {
+          found = rec;
+          break;
+        }
       }
     }
     if (found === undefined) {
@@ -9095,6 +9496,21 @@ struct Index {
       }
     }
     this.nodes = updated;
+    // 嵌套策略组同样会出现在成员列表/详情中，测速结果必须同时写回 groups，
+    // 否则详情页和列表会继续显示旧延迟，直到下一轮 /proxies 快照。
+    const updatedGroups: ProxyEntry[] = [];
+    for (let i = 0; i < this.groups.length; i++) {
+      const item: ProxyEntry = this.groups[i];
+      if (item.name === name) {
+        updatedGroups.push({
+          name: item.name, type: item.type, now: item.now, all: item.all, delay: delay,
+          udp: item.udp, history: item.history.slice()
+        });
+      } else {
+        updatedGroups.push(item);
+      }
+    }
+    this.groups = updatedGroups;
   }
 
   private loadDash(): void {
@@ -9148,11 +9564,24 @@ struct Index {
     if (this.layoutReady) {
       return;
     }
-    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
-    migrateLegacyLayout(ctx.filesDir);
-    this.activeKernel = getActiveKernel(ctx.filesDir);
-    fixLegacyPaths(kernelDir(ctx.filesDir, this.activeKernel));
-    this.layoutReady = true;
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      try {
+        migrateLegacyLayout(ctx.filesDir);
+      } catch (e) {
+        this.logWatchdog('migrate layout failed: ' + (e as Error).message);
+      }
+      this.activeKernel = getActiveKernel(ctx.filesDir);
+      try {
+        fixLegacyPaths(kernelDir(ctx.filesDir, this.activeKernel));
+      } catch (e) {
+        this.logWatchdog('fix legacy paths failed: ' + (e as Error).message);
+      }
+      this.layoutReady = true;
+    } catch (e) {
+      this.logWatchdog('ensureLayout failed: ' + (e as Error).message);
+      this.layoutReady = true;
+    }
   }
 
   /** 官方内核没有 providers 能力，订阅要转成静态节点 */
@@ -9160,11 +9589,9 @@ struct Index {
     return this.activeKernel === KERNEL_OFFICIAL;
   }
 
-  /** 当前内核模块（两套 API 完全一致） */
+  /** 当前内核模块（两套 API 完全一致）：按需同步加载，只映射选中的那一套 .so */
   private kb(): KernelApi {
-    const api: KernelApi = this.activeKernel === KERNEL_OFFICIAL ?
-      (officialProbe as KernelApi) : (nativeProbe as KernelApi);
-    return api;
+    return loadUiKernelApi(this.activeKernel);
   }
 
   private ctxDir(): string {
@@ -9172,10 +9599,19 @@ struct Index {
     if (this.ctxDirCache.length > 0) {
       return this.ctxDirCache;
     }
-    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
-    this.filesRootCache = ctx.filesDir;
-    this.ctxDirCache = kernelDir(ctx.filesDir, this.activeKernel);
-    return this.ctxDirCache;
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      this.filesRootCache = ctx.filesDir;
+      try {
+        this.ctxDirCache = kernelDir(ctx.filesDir, this.activeKernel);
+      } catch (e) {
+        this.ctxDirCache = ctx.filesDir + '/' + (this.activeKernel === KERNEL_OFFICIAL ? KERNEL_OFFICIAL : KERNEL_REF1ND);
+      }
+      return this.ctxDirCache;
+    } catch (e) {
+      this.logWatchdog('ctxDir failed: ' + (e as Error).message);
+      return '';
+    }
   }
 
   /** 本地控制 API 的鉴权头（secret 由内核目录里的 clash-secret.json 提供） */
@@ -9192,6 +9628,36 @@ struct Index {
     this.showConfigPanel = true;
   }
 
+  /** 列出指定目录下的用户配置文件（不限于当前内核目录，供恢复出厂备份另一内核） */
+  private listConfigsIn(dir: string): string[] {
+    try {
+      const names: string[] = fs.listFileSync(dir, {
+        filter: { suffix: ['.json'] }
+      });
+      const out: string[] = [];
+      for (let i = 0; i < names.length; i++) {
+        const n: string = names[i];
+        // 排除表统一在 ConfigFiles.INTERNAL_JSON（已并入 1.0.31 的 delay-req/res、action-*、
+        // clash-config、providers、warp-masque-identity 等运行时文件）。
+        if (!isKernelConfigFile(n)) {
+          continue;
+        }
+        try {
+          if (!fs.statSync(dir + '/' + n).isFile()) {
+            continue;
+          }
+        } catch (e) {
+          continue;
+        }
+        out.push(n);
+      }
+      out.sort();
+      return out;
+    } catch (e) {
+      return [];
+    }
+  }
+
   private listConfigs(): string[] {
     try {
       const names: string[] = fs.listFileSync(this.ctxDir(), {
@@ -9200,8 +9666,6 @@ struct Index {
       const out: string[] = [];
       for (let i = 0; i < names.length; i++) {
         const n: string = names[i];
-        // 排除表统一在 ConfigFiles.INTERNAL_JSON（已并入 1.0.31 的 delay-req/res、action-*、
-        // clash-config、providers、warp-masque-identity 等运行时文件）。
         if (!isKernelConfigFile(n)) {
           continue;
         }
@@ -9505,6 +9969,8 @@ struct Index {
     if (this.ovpnBusy) {
       return;
     }
+    this.ovpnBusy = true;
+    this.ovpnError = '';
     try {
       const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
       const dp: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
@@ -9515,7 +9981,14 @@ struct Index {
       if (uris.length === 0) {
         return;
       }
-      const content: string = this.readUriText(uris[0]);
+      const maxBytes: number = 2 * 1024 * 1024;
+      const content: string = this.readUriText(uris[0], maxBytes);
+      // 与下载路径一致按 UTF-8 真实字节数限制：部分 provider 的 stat.size 可能为 0
+      const contentBytes: number = new util.TextEncoder().encodeInto(content).byteLength;
+      if (contentBytes > maxBytes) {
+        this.ovpnError = '导入失败：.ovpn 文件过大（上限 2 MB）';
+        return;
+      }
       if (!isOvpnText(content)) {
         this.ovpnError = '选择的文件不是 .ovpn 配置';
         return;
@@ -9523,6 +9996,8 @@ struct Index {
       await this.commitOvpn(content, uris[0]);
     } catch (e) {
       this.ovpnError = '读取失败：' + (e as Error).message;
+    } finally {
+      this.ovpnBusy = false;
     }
   }
 
@@ -9696,9 +10171,23 @@ struct Index {
               throw new Error('订阅内容中没有可解析的节点（请检查链接或订阅格式）');
             }
           }
+          const directory: string = this.ctxDir();
           writeProviderFile(this.ctxDir(), still, dl.content);
           this.markSubUpdated(still);
           this.applySubUsage(still, dl.usage);
+          // 补下载 provider 成功后若派生配置也缺失，立即重建，避免出现
+          // 「界面显示已下载/已更新，但配置不存在、应用按钮仍不可用」的悬挂状态。
+          let hasConfig: boolean = false;
+          try { hasConfig = fs.accessSync(directory + '/' + still.config); } catch (_e) { hasConfig = false; }
+          if (!hasConfig) {
+            try {
+              const text: string = renderSubscriptionConfig(this.subConfigTemplate(), directory, still, dl.content, this.isOfficialKernel());
+              this.writeTo(still.config, text);
+            } catch (rebuildErr) {
+              this.writeTo('sub-error.log', 'provider-rebuild ' + still.config + ' err=' + (rebuildErr as Error).message);
+              toast(still.name + ' provider 已恢复，但生成配置失败：' + (rebuildErr as Error).message);
+            }
+          }
         } catch (e) {
           if (this.disposed) {
             return;
@@ -9882,6 +10371,8 @@ struct Index {
               this.subAutoTried.splice(at, 1);
             }
           }
+        }).catch((e: Object) => {
+          this.writeTo('sub-error.log', 'auto-update failed: ' + JSON.stringify(e));
         });
       }
     }
@@ -9901,6 +10392,7 @@ struct Index {
   }
 
   private async loadSubUsage(): Promise<void> {
+    try {
     // 账本里的用量快照是本地数据：服务没启动也能显示。
     // 旧实现未启动直接 return → 打开订阅页只剩一排空。
     const canQuery: boolean = this.running || this.vpnOn;
@@ -9968,11 +10460,14 @@ struct Index {
       }
       out.push(s);
     }
-    if (gen !== this.subUsageSeq) {
+    if (this.disposed || gen !== this.subUsageSeq) {
       return;
     }
     this.subUsage = out;
     this.subUsageLoaded = true;
+    } catch (e) {
+      // ignore
+    }
   }
 
   private openSubDialog(): void {
@@ -10037,8 +10532,9 @@ struct Index {
         this.subError = '订阅名不可用：不能使用保留名或含路径字符';
         return;
       }
-      if (this.listConfigs().includes(cfgName)) {
-        this.subError = '同名配置已存在，换个名称';
+      if (this.listConfigs().includes(cfgName) ||
+        loadSubscriptions(filesDir).some((entry: SubItem) => entry.config === cfgName || entry.tag === tag)) {
+        this.subError = '同名配置或订阅已存在，换个名称';
         return;
       }
 
@@ -10057,6 +10553,12 @@ struct Index {
       item.updatedAt = now;
       applyUsageSnapshot(item, dl.usage, now);
       if (filesDir !== this.ctxDir()) { throw new Error('内核已切换，请重新添加订阅'); }
+      // await 之后重新检查（TOCTOU）：下载期间用户可能新建同名本地配置/订阅，
+      // 或账本已有同名 tag 但配置文件缺失（listConfigs 看不到）。不复查会静默覆盖用户配置/产生重复账本项。
+      if (this.listConfigs().includes(cfgName) ||
+        loadSubscriptions(filesDir).some((entry: SubItem) => entry.config === cfgName || entry.tag === tag)) {
+        throw new Error('同名配置或订阅已存在（可能在下载期间创建），已取消本次添加');
+      }
       // PR: 按订阅模式（nodes / full）+ 内核类型统一渲染（官方内核为静态 outbounds）。
       const text: string = renderSubscriptionConfig(template, filesDir, item, content, this.isOfficialKernel());
       // reF1nd 内核走 local provider，渲染阶段不会解析订阅原文：写盘前做一次结构化校验，
@@ -10272,6 +10774,13 @@ struct Index {
       if (!current || current.url !== item.url || directory !== this.ctxDir()) { return 'stale'; }
       const next: SubItem = { name: current.name, url: current.url, tag: current.tag, config: current.config, interval: current.interval, mode: mode };
       next.updatedAt = Date.now();
+      // 先继承旧账本的用量快照再应用响应头：applyUsageSnapshot 只更新本轮实际下发的字段，
+      // 若不继承，部分响应头（常见仅 upload/download）会把缺失的 total/expire 落盘成 undefined→0。
+      next.usedUpload = current.usedUpload;
+      next.usedDownload = current.usedDownload;
+      next.usedTotal = current.usedTotal;
+      next.usedExpire = current.usedExpire;
+      next.usageAt = current.usageAt;
       // 时间与用量和新 provider/config 一起只提交一次账本，避免三次写入互相覆盖/半成功。
       applyUsageSnapshot(next, dl.usage, next.updatedAt);
       // Existing reF1nd node subscriptions keep user edits and hot-reload only
@@ -10285,12 +10794,16 @@ struct Index {
       } catch (_) { /* 配置可能被手工删除，按需要重建处理 */ }
       const providerOnly: boolean = mode === 'nodes' && (current.mode ?? 'nodes') === 'nodes' &&
         !this.isOfficialKernel() && configExists;
-      if (providerOnly) {
-        // 纯 provider 热更新不重新渲染配置，但同样要校验下载内容确实是可解析的节点：
-        // 否则 HTTP 200 的网页/乱码/空 base64 会直接把原本可用的 provider 覆盖掉，内核重载后节点清空，
-        // 界面却提示「已更新」。与新增订阅走同一口径（parseNodeLinks + looksLikeProviderNodes），不通过则抛错→回滚。
+      // 任何非 full 路径（不只 providerOnly）都要先校验下载内容确实是可解析的节点：
+      // 否则 HTTP 200 的网页/乱码/空 base64 会覆盖原本可用的 provider，甚至整份重渲染出坏配置，
+      // 界面却提示「已更新」。与新增订阅同一口径，不通过则抛错→回滚。
+      if (mode !== 'full') {
         const parsedNodes: Record<string, Object>[] = parseNodeLinks(content);
-        if (parsedNodes.length === 0 && !looksLikeProviderNodes(content)) {
+        if (this.isOfficialKernel()) {
+          if (parsedNodes.length === 0) {
+            throw new Error('官方内核只支持可解析的节点订阅；完整 sing-box JSON 请选择完整配置模式；已保留旧节点');
+          }
+        } else if (parsedNodes.length === 0 && !looksLikeProviderNodes(content)) {
           throw new Error('订阅内容中没有可解析的节点（请检查链接或订阅格式）；已保留旧节点');
         }
       }
@@ -10384,6 +10897,8 @@ struct Index {
   }
 
   private async shareConfigFile(name: string): Promise<void> {
+    let targetUri: string = '';
+    let targetTouched: boolean = false;
     try {
       const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
       // 配置在内核目录 files/<kernel> 下；读 filesDir 根会恒失败（导出/分享 100% 不可用）
@@ -10397,7 +10912,9 @@ struct Index {
       }
       const bytes: Uint8Array = new util.TextEncoder().encodeInto(content);
       const expectedBytes: number = content.length === 0 ? 0 : bytes.byteLength;
+      targetUri = uris[0];
       const out = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      targetTouched = true;
       // fs.writeSync(string) 返回的是「实际写入的字节数」，不是 JS 字符串长度：
       // 旧实现拿它和 content.length（UTF-16 码元数）比较，任何含中文/emoji 的配置
       // 都会在完整写出后被误判为「写入不完整」；而且单次写可能短写，必须循环写余量。
@@ -10420,6 +10937,10 @@ struct Index {
       }
       toast('已导出到所选位置');
     } catch (e) {
+      // 目标已按 TRUNC 创建：写出失败/短写时删掉半截文件，避免留下看似有效的损坏配置。
+      if (targetTouched && targetUri.length > 0) {
+        try { fs.unlinkSync(targetUri); } catch (_clean) { /* picker URI 可能不允许删除 */ }
+      }
       toast('导出失败：' + (e as Error).message);
     }
   }
@@ -10433,21 +10954,44 @@ struct Index {
       if (size > maxBytes) {
         throw new Error('文件过大（上限 ' + Math.floor(maxBytes / 1024 / 1024).toString() + ' MB）');
       }
-      const buf: ArrayBuffer = new ArrayBuffer(size);
       // 单次 readSync 可能短读（文件系统/URI 只返回一部分）：循环读满或读到 EOF，
       // 只解码实际读到的字节，避免尾部 0 字节变成 \u0000 或内容被悄悄截断。
+      const chunks: Uint8Array[] = [];
       let offset: number = 0;
-      while (offset < size) {
-        const want: number = Math.min(1024 * 1024, size - offset);
-        const part: ArrayBuffer = new ArrayBuffer(want);
-        const n: number = fs.readSync(file.fd, part);
-        if (n <= 0) {
-          break;
+      if (size > 0) {
+        while (offset < size) {
+          const want: number = Math.min(1024 * 1024, size - offset);
+          const part: ArrayBuffer = new ArrayBuffer(want);
+          const n: number = fs.readSync(file.fd, part);
+          if (n <= 0) {
+            break;
+          }
+          chunks.push(new Uint8Array(part, 0, n));
+          offset += n;
         }
-        new Uint8Array(buf, offset, n).set(new Uint8Array(part, 0, n));
-        offset += n;
+      } else {
+        // 部分文件提供方 stat.size 返回 0（注释早已承认），旧实现 new ArrayBuffer(0)
+        // 且循环不执行，任何选择导入都会被读成空串。这里按块读至 EOF 并限制上限。
+        while (true) {
+          const part: ArrayBuffer = new ArrayBuffer(1024 * 1024);
+          const n: number = fs.readSync(file.fd, part);
+          if (n <= 0) {
+            break;
+          }
+          if (offset + n > maxBytes) {
+            throw new Error('文件过大（上限 ' + Math.floor(maxBytes / 1024 / 1024).toString() + ' MB）');
+          }
+          chunks.push(new Uint8Array(part, 0, n));
+          offset += n;
+        }
       }
-      return util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf, 0, offset));
+      const all: Uint8Array = new Uint8Array(offset);
+      let copied: number = 0;
+      for (let c = 0; c < chunks.length; c++) {
+        all.set(chunks[c], copied);
+        copied += chunks[c].length;
+      }
+      return util.TextDecoder.create('utf-8').decodeToString(all);
     } finally {
       fs.closeSync(file);
     }
@@ -10997,7 +11541,7 @@ struct Index {
   }
 
   private startVpn(auto: boolean = false, fallback: boolean = true): void {
-    if (this.disposed || this.vpnOn || (this.starting && !auto)) {
+    if (this.disposed || this.factoryBusy || this.vpnOn || (this.starting && !auto)) {
       return;
     }
     const session: number = ++this.vpnSession;
@@ -11042,11 +11586,12 @@ struct Index {
     }
     try {
       // 本地内核和 VPN 扩展共用 cache.db，先停本地内核，避免扩展进程初始化缓存时等锁超时
-      if (this.running) {
+      if (this.running && this.localProxyOnly) {
         // 同时作废还在等待的本地启动循环
         this.kernelSession++;
         this.kb().sbStop();
         this.running = false;
+        writeLocalProxyActive(this.filesRoot(), false);
       }
       this.vpnFailNotified = false;
       this.statusText = '启动中…';
@@ -11078,7 +11623,10 @@ struct Index {
         this.serviceMsg = '已启动，内核在 VPN 扩展进程内运行';
         this.logWatchdog('vpn extension start accepted (auto=' + auto + ')');
         // 记住「用户想要 VPN 开着」：进程被杀 / 手机重启后再打开 App 能自动恢复
-        writeVpnDesired(this.filesRoot(), true);
+        if (!writeVpnDesired(this.filesRoot(), true)) {
+          this.logWatchdog('vpn desired true write failed');
+          this.serviceMsg = '警告：期望状态写入失败，后台自动恢复可能不可用';
+        }
         // 同步注册看门狗：即使界面进程随后被系统回收，隧道也有人看护
         this.syncWatchdog(true);
         // 跑起来了：给没有用量快照的旧订阅补一次查询
@@ -11140,7 +11688,9 @@ struct Index {
     this.vpnLostCount = 0;
     this.vpnRestarting = false;
     this.resumePending = false;
-    writeVpnDesired(this.filesRoot(), false);
+    if (!writeVpnDesired(this.filesRoot(), false)) {
+      this.logWatchdog('vpn desired false write failed');
+    }
     // 用户明确要关：注销看门狗并清空预算，避免后台又把它拉起来
     this.syncWatchdog(false);
     clearAllRestartBudget(this.filesRoot());
@@ -11188,7 +11738,9 @@ struct Index {
   private restoreVpnState(): void {
     // onAppear 可能多次触发：已经在恢复（resumePending）/正在启动（vpnStarting/starting）
     // 或已知 VPN 在跑时直接返回，否则会重复扣 ui 预算、重复挂 vpnResumeTimer（旧句柄也会泄漏）。
-    if (this.vpnOn || this.resumePending || this.vpnStarting || this.starting) {
+    // 恢复出厂进行中也绝不能被 tick/onPageShow 自动拉起 VPN。
+    if (this.factoryBusy || this.vpnOn || this.resumePending || this.vpnStarting || this.starting ||
+      this.localProxyOnly) {
       return;
     }
     const now: number = Date.now();
@@ -11300,6 +11852,21 @@ struct Index {
         this.startVpn(true, false);
       }, 1000);
     }
+  }
+
+  private restoreLocalProxyState(): void {
+    if (this.disposed || !this.localProxyOnly || this.running || this.starting || this.vpnOn ||
+      this.vpnStarting || this.resumePending) {
+      return;
+    }
+    if (isVpnDesired(this.filesRoot())) {
+      return;
+    }
+    if (!wasLocalProxyActive(this.filesRoot())) {
+      return;
+    }
+    this.logWatchdog('local proxy was active before ui restart, restoring');
+    this.startLocalKernel();
   }
 
   /**
@@ -11559,9 +12126,15 @@ struct Index {
           // 进入新会话：startVpn 会把 vpnFailNotified 复位，之后新的 FAILED 才会被再次处理
           this.startVpn(true, false);
         }, 1500);
-      } else {
-        // 保留一个空转的 VPN 会直接断网，失败就立刻收掉
+      } else if (this.isFatalConfigError(info.msg)) {
+        // 配置性永久错误重试无意义；保留一个空转的 VPN 会直接断网，收掉等用户修正
         this.stopVpn(true);
+      } else {
+        // 第 37 轮（存活优先）：非永久失败（内存压力/系统 VPN 瞬态/内核偶发异常）不再
+        // stopVpn(true) 把 desired 置 false 后永久放弃。保持 desired=true 与看门狗，
+        // 转入冷却；冷却到期由前台/后台 tick 的 restoreVpnState 重新拉起，探测重试会绕过
+        // 已耗尽的预算，不会永久停摆。永久配置错误仍立即收掉，避免空转。
+        this.enterVpnFailureCooldown(now, '内核启动失败，稍后自动重试');
       }
     } else if (info.phase === VPN_PHASE_STARTING) {
       this.starting = true;
@@ -11569,6 +12142,31 @@ struct Index {
         this.statusText = '启动中…';
       }
     }
+  }
+
+  /**
+   * 非永久启动失败：转入冷却并保持 desired=true，由 restoreVpnState 自动重试。
+   * 不清除预算文件、不注销看门狗、不写 desired=false；vpnOn 置 false 让 tick 进入
+   * 「desired but off」恢复路径（前台每 2s / 后台每 15s 检查一次冷却）。
+   */
+  private enterVpnFailureCooldown(now: number, message: string): void {
+    this.vpnCooldownStep = this.vpnCooldownStep < 3 ? this.vpnCooldownStep + 1 : 3;
+    const cooldownMs: number = this.vpnCooldownStep === 1 ? 15000 : (this.vpnCooldownStep === 2 ? 30000 : 60000);
+    this.vpnCooldownUntil = now + cooldownMs;
+    this.vpnRestartCount = 0;
+    this.vpnRestarting = false;
+    this.vpnStarting = false;
+    this.resumePending = false;
+    this.vpnProbePending = false;
+    this.vpnFailNotified = false;
+    this.vpnOn = false;
+    this.starting = false;
+    this.vpnLostCount = 0;
+    this.statusText = '连接中断，' + Math.round(cooldownMs / 1000) + ' 秒后自动重试…';
+    this.serviceMsg = message;
+    this.logWatchdog('failed -> cooldown ' + cooldownMs + 'ms (step=' + this.vpnCooldownStep +
+      '), keep desired and watchdog, will retry');
+    this.syncWatchdog(true);
   }
 
   /**
@@ -11580,10 +12178,14 @@ struct Index {
       return false;
     }
     const text: string = msg.toLowerCase();
-    const fatal: string[] = ['parse config', 'create instance', '配置', 'invalid', 'unknown field',
-      'unknown option', 'duplicate', 'unsupported', 'default outbound not found',
-      'missing outbound and provider tags', 'provider outbounds must be referenced',
-      'outbound not found', 'no available outbounds'];
+    const fatal: string[] = ['parse config', 'create instance', 'unknown field', 'unknown option',
+      'default outbound not found', 'missing outbound and provider tags',
+      'provider outbounds must be referenced', 'outbound not found', 'no available outbounds',
+      '配置路径占位符未填充', '当前配置不是合法 json', '当前配置顶层必须是 json 对象',
+      // 不能把扩展统一的「内核启动失败：」前缀当致命：端口暂占/内存压力等瞬态错误
+      // 也带此前缀，会把第 37 轮的冷却重试绕过并永久写 desired=false。
+      // 具体配置错误（parse config / create instance / unknown field…）仍由上面的精确项命中。
+      '随包 vpn-config.json 解析失败', '随包 vpn-config.json 顶层必须是 json 对象'];
     for (let i = 0; i < fatal.length; i++) {
       if (text.indexOf(fatal[i]) >= 0) {
         return true;
@@ -11669,8 +12271,23 @@ struct Index {
     this.starting = true;
     this.statusText = '重连中…';
     this.serviceMsg = 'VPN 扩展无响应，正在自动重连…';
+    if (this.vpnRestartTimer >= 0) {
+      clearTimeout(this.vpnRestartTimer);
+      this.vpnRestartTimer = -1;
+    }
+    // 第 37 轮（存活优先）：心跳已明确 stopped / 过期 / 文件不存在，扩展大概率已死。
+    // 旧实现即使如此也要等 400ms 定时器再 start —— 真机实测后台定时器会被系统节流，
+    // 用 aa stop-service VpnExtAbility 杀掉扩展后，400ms 定时器被拖到约 15 秒，
+    // VPN 白白断开约 17 秒才恢复。这里对“大概率已死”直接发起 startVpn，
+    // 仅在心跳仍新鲜/FAILED 等可能残留实例时先 stop 等 Promise 回收（并保留兜底定时器）。
+    const likelyDead: boolean = snapshot !== null &&
+      (snapshot.phase === VPN_PHASE_STOPPED || now - snapshot.ts > 4000);
+    if (likelyDead) {
+      this.beginVpnRestartAfterLoss();
+      return;
+    }
     try {
-      // 扩展可能已经不存在，停止失败可以忽略
+      // 扩展可能仍存在：停止失败可以忽略（旧行为：400ms 后重建会话）
       vpnExtension.stopVpnExtensionAbility(this.vpnWant()).catch((e: Object) => {
         // ignore
       });
@@ -11679,16 +12296,20 @@ struct Index {
     }
     this.vpnRestartTimer = setTimeout(() => {
       this.vpnRestartTimer = -1;
-      if (!this.vpnRestarting) {
-        return;
-      }
-      this.vpnRestarting = false;
-      this.vpnOn = false;
-      this.starting = false;
-      this.vpnStartedAt = Date.now();
-      this.startVpn(true, false);
-      // 原 800ms：真机实测掉线重启时多等这一拍不划算（stop 已发、扩展已死）→ 缩到 400ms
+      this.beginVpnRestartAfterLoss();
     }, 400);
+  }
+
+  /** handleVpnLost 的重启收口：只允许当前这一轮（vpnRestarting）启动一次，已被用户停止/新会话则作废 */
+  private beginVpnRestartAfterLoss(): void {
+    if (this.disposed || !this.vpnRestarting) {
+      return;
+    }
+    this.vpnRestarting = false;
+    this.vpnOn = false;
+    this.starting = false;
+    this.vpnStartedAt = Date.now();
+    this.startVpn(true, false);
   }
 
   /**
@@ -11771,16 +12392,51 @@ struct Index {
   }
 
   private refreshState(): void {
-    this.running = this.kb().sbIsRunning() === 1;
-    this.statusText = this.running ? '已启动' : '未启动';
-    if (!this.running) {
+    // 第 37 轮（存活优先）：只有本机代理确实需要时，才同步加载当前那一套内核库。
+    // VPN 模式下内核跑在 :vpn 扩展进程，UI 旧实现为了 sbIsRunning()/sbSetLogDir() 在每次启动就
+    // dlopen 当前内核；再叠加顶部静态 import 的另一套 .so，UI 常驻映射两套内核，内存压力下最易被回收。
+    if (this.localProxyOnly && this.running) {
+      try {
+        this.running = this.kb().sbIsRunning() === 1;
+      } catch (e) {
+        // loadNativeModule 失败不能抛进 UI 生命周期（否则可能闪退），只记录并保持可控状态
+        this.statusText = '内核不可用';
+        this.serviceMsg = '内核模块加载失败：' + (e as Error).message;
+      }
+      if (!this.running) {
+        this.logText = '服务未启动';
+      }
+    } else if (this.localProxyOnly && this.starting) {
+      // 本机代理启动中：statusText 由 startLocalKernel 维护，这里不抢先加载内核
+    } else if (this.localProxyOnly && isLocalProxyActive(this.filesRoot())) {
+      // 同一进程内页面重建但本地内核仍在跑：按需加载一次核对真实状态
+      try {
+        this.running = this.kb().sbIsRunning() === 1;
+      } catch (e) {
+        this.running = false;
+      }
+    } else if (!this.localProxyOnly) {
+      // VPN 模式或尚未开始服务：本地内核状态不参与，VPN 状态由扩展心跳维护。
+      // 注意 VPN 模式下 running 也被用作「服务运行」标志（startVpn/applyVpnPhase 会写），
+      // 已有 VPN 状态时不能在刷新时清零。
+      if (!this.vpnOn && !this.vpnStarting && !this.resumePending && !this.starting) {
+        this.running = false;
+        this.statusText = '未启动';
+        this.logText = '服务未启动';
+      }
+    } else {
+      // 本机代理模式下未运行且无活跃标记：直接显示未启动，不为一次状态查询加载内核
+      this.running = false;
+      this.statusText = '未启动';
       this.logText = '服务未启动';
     }
-    try {
-      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
-      this.kb().sbSetLogDir(this.ctxDir());
-    } catch (e) {
-      // ignore
+    if (this.localProxyOnly && this.running) {
+      this.statusText = '已启动';
+      try {
+        this.kb().sbSetLogDir(this.ctxDir());
+      } catch (e) {
+        // 日志目录设置失败不影响本地内核
+      }
     }
     this.api.setBase(this.apiBase);
     this.api.setSecret(readClashSecret(this.ctxDir()));
@@ -11789,6 +12445,26 @@ struct Index {
   private tick(): void {
     this.ensureLayout();
     this.tickCount = (this.tickCount + 1) % 4;
+    if (this.localProxyOnly && this.running && !this.starting && this.tickCount === 0) {
+      const cached: KernelApi | null = cachedUiKernelApi(this.activeKernel);
+      if (cached !== null) {
+        let kernelAlive: boolean = false;
+        try {
+          kernelAlive = cached.sbState() === 2;
+        } catch (e) {
+          kernelAlive = false;
+        }
+        if (!kernelAlive) {
+          this.logWatchdog('local kernel died while running, schedule restart');
+          this.running = false;
+          writeLocalProxyActive(this.filesRoot(), false);
+          if (Date.now() - this.localHealAt >= 15000) {
+            this.localHealAt = Date.now();
+            this.startLocalKernel();
+          }
+        }
+      }
+    }
     if (this.showWarp && this.warpPolling) {
       this.pollWarpOnce();
     }
@@ -11827,6 +12503,12 @@ struct Index {
         this.bgWatchSeq = (this.bgWatchSeq + 1) % 60;
         if (this.bgWatchSeq === 0) {
           this.logWatchdog('bg watch alive, vpnOn=' + this.vpnOn + ' selfHeals=' + this.selfHealSeen);
+        }
+      } else if (!this.starting && !this.vpnStarting && !this.resumePending && isVpnDesired(this.filesRoot())) {
+        this.bgRecoverSeq = (this.bgRecoverSeq + 1) % 30;
+        if (this.bgRecoverSeq === 0) {
+          this.logWatchdog('ui-bg stale: vpn desired but off, try restore');
+          this.restoreVpnState();
         }
       }
       return;
@@ -11905,7 +12587,11 @@ struct Index {
         this.nextStatsAt = now + 900;
         return;
       }
-      let ok: boolean = false;
+      // 在途请求加会话守卫：停止/重启或本机↔VPN 切换期间迟到的响应不能写进新状态；
+      // 本机模式失败时也不能读 VPN 扩展残留的 traffic.json 当成本机数据。
+      const session: number = this.kernelSession;
+      const wasVpn: boolean = this.vpnOn;
+      let rawResp: string = '';
       const client = http.createHttp();
       try {
         const resp = await client.request(this.apiBase + '/connections', {
@@ -11917,22 +12603,24 @@ struct Index {
           expectDataType: http.HttpDataType.STRING
         });
         if (resp.responseCode === 200) {
-          // 200 不等于内容是合法 JSON（错误页/半截响应）：applyConnJson 返回是否真正解析并应用。
-          // 旧实现无条件 ok=true，坏响应既不清退避也不回退读 traffic.json 文件兜底。
-          ok = this.applyConnJson(resp.result.toString());
+          rawResp = resp.result.toString();
         }
       } catch (e) {
-        ok = false;
+        rawResp = '';
       } finally {
         client.destroy();
       }
+      if (this.disposed || session !== this.kernelSession || wasVpn !== this.vpnOn || this.vpnOn) {
+        return;
+      }
+      // 200 不等于内容是合法 JSON（错误页/半截响应）：applyConnJson 返回是否真正解析并应用。
+      const ok: boolean = rawResp.length > 0 ? this.applyConnJson(rawResp) : false;
       if (ok) {
         this.apiFailCount = 0;
         // 成功时也以「完成时刻」为基准：请求耗时接近 1.5s 时，用发起时刻 now+500 已过期，
         // 下一拍会立刻再发，退避/节流形同虚设。
         this.nextStatsAt = Date.now() + 500;
       } else {
-        this.applyConnFile();
         this.backoff();
       }
       try {
@@ -11944,8 +12632,9 @@ struct Index {
         // ignore
       }
     } catch (e) {
-      this.applyConnFile();
-      this.backoff();
+      if (!this.disposed && !this.vpnOn) {
+        this.backoff();
+      }
     } finally {
       this.statsInFlight = false;
     }
@@ -12093,6 +12782,7 @@ struct Index {
 
   /** 系统网卡流量清零，准备从 0 开始统计本次服务会话 */
   private resetIface(): void {
+    this.ifaceSeq++;
     this.ifaceStatsReady = false;
     this.ifaceName = '';
     this.ifaceRefreshAt = 0;
@@ -12166,11 +12856,13 @@ struct Index {
   /** 用系统网卡累计字节算实时速率，和状态栏右上角的口径一致 */
   private async loadIfaceStats(): Promise<void> {
     this.ifaceInFlight = true;
+    const seq: number = this.ifaceSeq;
     try {
       const now: number = Date.now();
       if (this.ifaceName.length === 0 || now >= this.ifaceRefreshAt) {
         this.ifaceRefreshAt = now + 15000;
         const nic: string = await this.resolveIface();
+        if (this.disposed || seq !== this.ifaceSeq) { return; }
         if (nic.length > 0 && nic !== this.ifaceName) {
           this.ifaceName = nic;
           this.lastIfaceRx = -1;
@@ -12184,7 +12876,9 @@ struct Index {
         return;
       }
       const rx: number = await statistics.getIfaceRxBytes(this.ifaceName);
+      if (this.disposed || seq !== this.ifaceSeq) { return; }
       const tx: number = await statistics.getIfaceTxBytes(this.ifaceName);
+      if (this.disposed || seq !== this.ifaceSeq) { return; }
       const ms: number = Date.now();
       if (this.lastIfaceRx < 0 || rx < this.lastIfaceRx || tx < this.lastIfaceTx) {
         // 第一次采样，或网卡计数被清零：重新设基线
@@ -12228,9 +12922,11 @@ struct Index {
         break;
       }
     } catch (e) {
-      this.ifaceStatsReady = false;
-      this.lastIfaceRx = -1;
-      this.lastIfaceTx = -1;
+      if (!this.disposed && seq === this.ifaceSeq) {
+        this.ifaceStatsReady = false;
+        this.lastIfaceRx = -1;
+        this.lastIfaceTx = -1;
+      }
     } finally {
       this.ifaceInFlight = false;
     }
@@ -13077,9 +13773,10 @@ struct Index {
     this.vpnRestartCount = 0;
     this.vpnRestartAt = 0;
     clearAllRestartBudget(this.filesRoot());
-    this.starting = true;
-    this.statusText = '启动中…';
-    this.startVpn(true);
+    // 必须走 auto=false 的「用户手动启动」路径：若传 true 会跳过手动分支的
+    // 冷却/重连计数/resumePending 清理，冷却态下手动启动的新会话掉线会被旧冷却吞掉。
+    // startVpn 自己会置 starting/statusText，这里不能再提前置 starting（会被手动守卫拦下）。
+    this.startVpn(false);
   }
 
   private async startLocalKernel(): Promise<void> {
@@ -13087,6 +13784,11 @@ struct Index {
       return;
     }
     this.starting = true;
+    // 先清掉可能残留的旧运行标记，只有内核真正进入 running 才重新置为活跃
+    writeLocalProxyActive(this.filesRoot(), false);
+    // 与 VPN 启动共用同一套启动前修复：旧订阅派生配置里的非法组默认出站
+    // 不修的话本机代理会直接启动失败，而“立即更新”也不会重渲染已有配置。
+    this.repairLegacySubscriptionConfigs();
     const session: number = ++this.kernelSession;
     this.statusText = '启动中…';
     this.serviceMsg = '正在启动本机代理…';
@@ -13094,6 +13796,7 @@ struct Index {
       const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
       const kernelPath: string = this.ctxDir();
       const cfg: string = proxyOnlyConfig(prepareKernelConfig(kernelPath, ctx.resourceManager, this.activeConfig));
+      this.localProxyPort = localProxyPort(cfg);
       this.clearLog();
       trimKernelLogs(kernelPath);
       trimCacheFile(kernelPath + '/cache.db', 8 * 1024 * 1024);
@@ -13108,6 +13811,7 @@ struct Index {
       if (ret !== '' && ret !== 'ok') {
         this.starting = false;
         this.statusText = '启动失败';
+        writeLocalProxyActive(this.filesRoot(), false);
         toast('启动失败：' + ret);
         return;
       }
@@ -13127,7 +13831,11 @@ struct Index {
           this.serviceMsg = '本机代理运行中，不接管系统流量';
           this.apiBase = 'http://' + vpnClashController(cfg);
           this.api.setBase(this.apiBase);
-    this.api.setSecret(readClashSecret(this.ctxDir()));
+          this.api.setSecret(readClashSecret(this.ctxDir()));
+          // 本机内核在 UI 进程内运行：写入带当前 pid 的活跃标记，EntryAbility 据此在后台申请
+          // dataTransfer 长时任务，避免切到其它 App 后被冻结/回收导致本地代理断开。
+          writeLocalProxyActive(this.filesRoot(), true);
+          this.rememberKernelVersion();
           this.loadGroups();
           return;
         }
@@ -13135,6 +13843,7 @@ struct Index {
           this.starting = false;
           this.statusText = '启动失败';
           this.serviceMsg = this.kb().sbLastError();
+          writeLocalProxyActive(this.filesRoot(), false);
           toast('启动失败：' + this.serviceMsg);
           return;
         }
@@ -13151,7 +13860,11 @@ struct Index {
         // ignore
       }
       this.running = false;
+      writeLocalProxyActive(this.filesRoot(), false);
     } catch (e) {
+      if (session === this.kernelSession) {
+        writeLocalProxyActive(this.filesRoot(), false);
+      }
       if (session === this.kernelSession && !this.disposed) {
         this.starting = false;
         this.statusText = '启动异常';
@@ -13173,12 +13886,18 @@ struct Index {
       if (this.vpnOn || this.vpnStarting || isVpnDesired(this.filesRoot())) {
         this.stopVpn();
       }
-      this.kb().sbStop();
+      if (this.localProxyOnly || isLocalProxyActive(this.filesRoot())) {
+        const localApi: KernelApi | null = cachedUiKernelApi(this.activeKernel);
+        if (localApi !== null) {
+          localApi.sbStop();
+        }
+      }
     } catch (e) {
       toast('停止失败：' + (e as Error).message);
     } finally {
       // 不管 sbStop 是否报错，本地状态都要复位，否则界面会停在“已启动”
       this.running = false;
+      writeLocalProxyActive(this.filesRoot(), false);
       this.starting = false;
       this.statusText = '未启动';
       this.serviceMsg = '服务已停止';
@@ -13208,7 +13927,8 @@ struct Index {
    */
   private trimLogsAfterStop(): void {
     try {
-      const stillRunning: boolean = this.kb().sbIsRunning() === 1;
+      const cached: KernelApi | null = cachedUiKernelApi(this.activeKernel);
+      const stillRunning: boolean = cached !== null && cached.sbIsRunning() === 1;
       const dirs: string[] = this.kernelDirs();
       for (let i = 0; i < dirs.length; i++) {
         if (dirs[i].length === 0) {
@@ -13253,6 +13973,20 @@ struct Index {
    * 返回是否成功（最多等 6 秒）。
    */
   private async sendVpnAction(kind: string, group: string, target: string, mode: string): Promise<boolean> {
+    // 单槽 action-req.json 不能并发覆盖：用 Promise 门串行，后单在上一单 resolve/reject 后
+    // 才写盘。门只表示轮到谁，不吞掉 Once 的返回值；finally 必定放行下一单。
+    const previous: Promise<void> = this.vpnActionChain;
+    let release: () => void = () => {};
+    this.vpnActionChain = new Promise<void>((resolve: () => void) => { release = resolve; });
+    await previous;
+    try {
+      return await this.sendVpnActionOnce(kind, group, target, mode);
+    } finally {
+      release();
+    }
+  }
+
+  private async sendVpnActionOnce(kind: string, group: string, target: string, mode: string): Promise<boolean> {
     const dir: string = this.ctxDir();
     const now: number = Date.now();
     // 严格单调递增（见 nextActionId 注释）：扩展按 id <= actionLastId 去重，

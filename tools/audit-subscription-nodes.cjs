@@ -85,8 +85,8 @@ check('host(合法 IPv6 带端口保留)', () => nodeSummary(mod.parseNodeLinks(
 check('host(合法 IPv6 无端口用默认 443)', () => nodeSummary(mod.parseNodeLinks(
   'vless://' + VALID_UUID + '@[::1]#v6')), [{ type: 'vless', tag: 'v6', server: '::1', port: 443, uuid: VALID_UUID }]);
 
-check('port(数字后带垃圾字符不应被部分解析)', () => nodeSummary(mod.parseNodeLinks(
-  'vless://' + VALID_UUID + '@a.example.com:8443abc#P')), [{ type: 'vless', tag: 'P', server: 'a.example.com', port: 443, uuid: VALID_UUID }]);
+check('port(数字后带垃圾字符的节点直接跳过，不按部分数字解析)', () => nodeSummary(mod.parseNodeLinks(
+  'vless://' + VALID_UUID + '@a.example.com:8443abc#P')), []);
 
 check('server(主机含路径分隔符应跳过)', () => mod.parseNodeLinks(
   'vless://' + VALID_UUID + '@a.example.com/path:443#bad').length, 0);

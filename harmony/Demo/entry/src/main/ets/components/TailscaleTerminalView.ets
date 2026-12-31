@@ -58,7 +58,7 @@ export struct TailscaleTerminalView {
     else if (this.timer >= 0) { clearInterval(this.timer); this.timer = -1; }
   }
   private resumePolling(): void {
-    if (!this.alive || !this.active || !this.ready || this.timer >= 0) { return; }
+    if (!this.alive || !this.active || !this.ready || this.timer >= 0 || this.phase === 'finished') { return; }
     this.timer = setInterval(() => { this.poll(); }, 300);
     this.poll();
   }
@@ -124,14 +124,49 @@ export struct TailscaleTerminalView {
         this.phase = 'finished';
         const exitStatus: string = state.Error && state.ExitCode === 0 && !state.Signal ? '' : ' · exit ' + state.ExitCode.toString() + (state.Signal ? ' · ' + state.Signal : '');
         this.banner = state.Banner + '\n' + (state.Error || '会话已结束') + exitStatus;
+        // 会话已结束且尾输出已取完：停掉 300ms 轮询，旧实现保持终端页打开就永久发 job IPC 耗电。
+        if (this.timer >= 0) {
+          clearInterval(this.timer);
+          this.timer = -1;
+        }
       }
     } catch (e) { if (this.alive && this.active && epoch === this.epoch) { this.banner = (e as Error).message; } }
     finally { this.polling = false; }
   }
   private send(data: string): void {
+    if (data.length === 0) { return; }
+    // data 是浏览器端对 UTF-8 输入做 base64 后的整段文本：粘贴大段内容时一次
+    // ssh-input 可能超过 Go 端 tailscaleChunkSize=64KiB 上限，整次输入被拒且丢失。
+    // base64 每 4 个字符代表 3 字节，按 4 的倍数切块（<=65535 字节）并沿 writes 链保序发送。
+    const maxChars: number = Math.floor(64 * 1024 / 3) * 4;
+    const chunks: string[] = [];
+    for (let i = 0; i < data.length; i += maxChars) {
+      chunks.push(data.substring(i, Math.min(data.length, i + maxChars)));
+    }
     this.writes = this.writes.then(async () => {
-      const request: TailscaleRequest = new TailscaleRequest(); request.Tag = this.job.Tag; request.JobID = this.job.ID; request.Data = data;
-      await this.client.call('ssh-input', request);
+      for (let c = 0; c < chunks.length; c++) {
+        let sent: boolean = false;
+        let busyRetries: number = 0;
+        while (!sent) {
+          if (this.alive === false || this.phase === 'finished') { return; }
+          const request: TailscaleRequest = new TailscaleRequest();
+          request.Tag = this.job.Tag; request.JobID = this.job.ID; request.Data = chunks[c];
+          try {
+            await this.client.call('ssh-input', request);
+            sent = true;
+          } catch (e) {
+            const message: string = (e as Error).message ?? '';
+            // Go 侧 job.input 是容量 32 的队列；慢链路/大段粘贴时返回可重试的 busy。
+            // 旧实现直接放弃整条 writes 链，当前块与后续块全部丢失。只在明确 busy 时
+            // 有界退避重试，其它协议/会话错误立即上报；销毁或会话结束则停止重试。
+            if (message.indexOf('Terminal input is busy') < 0 || busyRetries >= 120) { throw e as Error; }
+            busyRetries++;
+            await new Promise<void>((resolve: () => void) => {
+              setTimeout(resolve, Math.min(300, 50 + busyRetries * 25));
+            });
+          }
+        }
+      }
     }).catch((e: Error) => { this.banner = e.message; });
   }
   private async resize(columns: number, rows: number): Promise<void> {

@@ -1,7 +1,9 @@
 ﻿# HarmonyOS 构建脚本：调用 DevEco Studio 自带的 hvigorw
 # 用法：powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 [-DevEco "D:\DevEco Studio"]
 param(
-    [string]$DevEco = $env:DEVECO_HOME
+    [string]$DevEco = $env:DEVECO_HOME,
+    # 默认构建 release；旧脚本漏传 buildMode 时 hvigor 会产出 debug 包（debug=true 且带 sourceMaps.map）
+    [ValidateSet('release', 'debug')][string]$BuildMode = 'release'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,21 +46,27 @@ if ($forbidden) {
 }
 
 Write-Host '=== hvigorw assembleHap ===' -ForegroundColor Cyan
-& $Node $Hvigor assembleHap --mode module -p product=default --no-daemon
+$buildStarted = Get-Date
+& $Node $Hvigor assembleHap --mode module -p product=default -p buildMode=$BuildMode --no-daemon
 if ($LASTEXITCODE -ne 0) { throw 'hvigor build failed' }
 
 $outDir = "$Demo\entry\build\default\outputs\default"
-Get-ChildItem $outDir -Filter *.hap -ErrorAction SilentlyContinue | ForEach-Object {
+$built = @(Get-ChildItem $outDir -Filter *.hap -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTime -ge $buildStarted.AddSeconds(-10) })
+if ($built.Count -eq 0) { throw 'hvigor 未产出本次构建的 HAP（可能是增量缓存或输出路径变化）' }
+$built | ForEach-Object {
     Write-Host ("{0}  {1:N0} KB" -f $_.Name, ($_.Length / 1KB)) -ForegroundColor Green
 }
 
 # ---- 构建后：跑一遍发布自检（包内白名单 / debug 标志 / 明文 / 绝对路径 / 内联 secret）----
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $Demo)
 $verify = Join-Path $RepoRoot 'tools\verify-release.ps1'
-$hap = Get-ChildItem $outDir -Filter *.hap -ErrorAction SilentlyContinue |
-    Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if ((Test-Path $verify) -and $hap) {
+if ((Test-Path $verify) -and $built.Count -gt 0) {
     Write-Host '=== verify-release.ps1 ===' -ForegroundColor Cyan
-    & $verify -Hap $hap.FullName -AllowUnsigned -AllowDebug
+    # 发布构建必须让 debug 门禁真正生效；仅显式 -BuildMode debug 时才允许跳过。
+    # 同时校验本次构建新产出的全部 HAP（signed + unsigned），不能只抽查最新一个。
+    $verifyArgs = @{ Hap = ($built | ForEach-Object { $_.FullName }); AllowUnsigned = $true }
+    if ($BuildMode -eq 'debug') { $verifyArgs['AllowDebug'] = $true }
+    & $verify @verifyArgs
     if ($LASTEXITCODE -ne 0) { throw 'verify-release.ps1 未通过' }
 }

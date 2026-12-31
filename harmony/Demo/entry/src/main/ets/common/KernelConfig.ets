@@ -144,6 +144,69 @@ export function vpnClashController(text: string): string {
   throw new Error('没有可用的本机统计端口');
 }
 
+/**
+ * 校验派生 VPN 配置是否可信可用：JSON 对象、tun 入站、auto_detect_interface、
+ * 带鉴权的回环 clash_api（secret 必须等于磁盘当前持久化值）、无 type=local DNS。
+ * 旧版/半截/残留的 vpn-active.json 不应被扩展直接交给内核。
+ */
+export function vpnActiveConfigUsable(text: string, filesDir: string): boolean {
+  try {
+    const root: Record<string, Object> | undefined = configRecord(JSON.parse(text) as Object);
+    if (root === undefined) {
+      return false;
+    }
+    const exp: Record<string, Object> | undefined = configRecord(root['experimental']);
+    if (exp === undefined) {
+      return false;
+    }
+    const api: Record<string, Object> | undefined = configRecord(exp['clash_api']);
+    if (api === undefined) {
+      return false;
+    }
+    const ctrlObj: Object | undefined = api['external_controller'];
+    const ctrl: string = ctrlObj === undefined || ctrlObj === null ? '' : ctrlObj.toString();
+    if (!/^127\.0\.0\.1:[0-9]+$/.test(ctrl)) {
+      return false;
+    }
+    const persisted: string = readClashSecret(filesDir);
+    const secretObj: Object | undefined = api['secret'];
+    const secret: string = secretObj === undefined || secretObj === null ? '' : secretObj.toString();
+    if (persisted.length === 0 || secret !== persisted) {
+      return false;
+    }
+    const route: Record<string, Object> | undefined = configRecord(root['route']);
+    if (route === undefined || route['auto_detect_interface'] !== true) {
+      return false;
+    }
+    const inbounds: Record<string, Object>[] = configRecords(root['inbounds']);
+    let hasTun: boolean = false;
+    for (let i = 0; i < inbounds.length; i++) {
+      const item: Record<string, Object> = inbounds[i];
+      const ty: Object | undefined = item['type'];
+      if (ty !== undefined && ty !== null && ty.toString() === 'tun') {
+        hasTun = true;
+        break;
+      }
+    }
+    if (!hasTun) {
+      return false;
+    }
+    const dns: Record<string, Object> | undefined = configRecord(root['dns']);
+    if (dns !== undefined) {
+      const servers: Record<string, Object>[] = configRecords(dns['servers']);
+      for (let i = 0; i < servers.length; i++) {
+        const ty: Object | undefined = servers[i]['type'];
+        if (ty !== undefined && ty !== null && ty.toString() === 'local') {
+          return false;
+        }
+      }
+    }
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 export function vpnClashApiBase(filesDir: string): string {
   try {
     const config: Record<string, Object> = JSON.parse(fs.readTextSync(filesDir + '/' + VPN_ACTIVE_NAME)) as Record<string, Object>;
@@ -299,15 +362,63 @@ export function ensureClashSecret(dir: string): string {
   if (existing.length > 0) {
     return existing;
   }
-  const uuidA: string = util.generateRandomUUID(false).split('-').join('');
-  const uuidB: string = util.generateRandomUUID(false).split('-').join('');
-  const secret: string = uuidA + uuidB;
-  writeText(dir + '/' + CLASH_SECRET_FILE, JSON.stringify({ secret: secret }));
-  // 配置和请求头由不同进程消费，写盘失败时返回局部值会让配置与认证头失配。
-  if (readClashSecret(dir) !== secret) {
+  // 首次生成可能同时发生在 UI 进程与 :vpn 扩展进程（UI 派生 vpn-active 的同时扩展启动/
+  // 回退重建）。无锁时两边各自生成并原子覆盖，一个进程的配置里写 secretA、磁盘最终是
+  // secretB → 控制 API 永久 401。用原子 mkdir(lock) 选主：拿锁者生成，另一进程短暂
+  // 等待并读取最终值；只有锁超过租约（2500ms）才由单独的 reclaim 标记串行接管，
+  // 避免活锁持有者写盘稍慢就被等待者误删，产生两个不同 secret。
+  const lock: string = dir + '/' + CLASH_SECRET_FILE + '.lock';
+  const reclaim: string = lock + '.reclaim';
+  const staleLeaseMs: number = 2500;
+  let locked: boolean = false;
+  for (let attempt = 0; attempt < 12 && !locked; attempt++) {
+    try {
+      fs.mkdirSync(lock);
+      locked = true;
+    } catch (e) {
+      const deadline: number = Date.now() + 300;
+      while (Date.now() < deadline) {
+        const winner: string = readClashSecret(dir);
+        if (winner.length > 0) {
+          return winner;
+        }
+      }
+      // 串行化陈旧锁回收：拿不到 reclaim 就只等待；拿到后还必须二次确认租约过期。
+      let canReclaim: boolean = false;
+      try { fs.mkdirSync(reclaim); canReclaim = true; } catch (e2) { /* 另一个等待者正在回收 */ }
+      if (canReclaim) {
+        try {
+          let ageMs: number = 0;
+          try { ageMs = Date.now() - fs.statSync(lock).mtime * 1000; } catch (e3) { ageMs = 0; }
+          if (ageMs > staleLeaseMs) {
+            try { fs.rmdirSync(lock); } catch (e4) { /* 已被释放 */ }
+          }
+        } finally {
+          try { fs.rmdirSync(reclaim); } catch (e5) { /* 标记清理失败下次仍可重试 */ }
+        }
+      }
+    }
+  }
+  if (locked) {
+    try {
+      const again: string = readClashSecret(dir);
+      if (again.length > 0) {
+        return again;
+      }
+      const uuidA: string = util.generateRandomUUID(false).split('-').join('');
+      const uuidB: string = util.generateRandomUUID(false).split('-').join('');
+      const secret: string = uuidA + uuidB;
+      writeText(dir + '/' + CLASH_SECRET_FILE, JSON.stringify({ secret: secret }));
+    } finally {
+      try { fs.rmdirSync(lock); } catch (e3) { /* 锁清理失败不覆盖主错误 */ }
+    }
+  }
+  // 配置和请求头由不同进程消费：以磁盘最终持久化值为准，不返回可能已被覆盖的局部值。
+  const finalSecret: string = readClashSecret(dir);
+  if (finalSecret.length === 0) {
     throw new Error('Clash 鉴权密钥未能持久化，请检查应用存储空间');
   }
-  return secret;
+  return finalSecret;
 }
 
 /** 本地控制 API 的请求头（无密钥时返回空对象，行为与旧版一致） */
@@ -817,6 +928,83 @@ export function prepareKernelConfig(filesDir: string, mgr: resourceManager.Resou
 }
 
 /** 本机代理模式沿用完整配置，只关闭需要系统 VPN/TUN 的入站。原始订阅不修改。 */
+/** 收集配置里 services/inbounds 已声明的 listen_port（用于挑选不冲突的本机入站/控制端口） */
+function occupiedListenPorts(config: Record<string, Object>): number[] {
+  const occupied: number[] = [];
+  const sections: string[] = ['services', 'inbounds'];
+  for (let i = 0; i < sections.length; i++) {
+    const raw: Object | undefined = config[sections[i]];
+    if (raw === undefined || raw === null || !Array.isArray(raw)) {
+      continue;
+    }
+    const entries: Object[] = raw as Object[];
+    for (let k = 0; k < entries.length; k++) {
+      const entryRaw: Object = entries[k];
+      if (entryRaw === null || entryRaw === undefined || typeof entryRaw !== 'object' || Array.isArray(entryRaw)) {
+        continue;
+      }
+      const value: Object | undefined = (entryRaw as Record<string, Object>)['listen_port'];
+      if (typeof value === 'number' && Number.isFinite(value as number) && (value as number) > 0) {
+        occupied.push(value as number);
+      }
+    }
+  }
+  return occupied;
+}
+
+function isLocalProxyListen(listen: Object | undefined): boolean {
+  const text: string = listen === undefined || listen === null ? '' : listen.toString().trim().toLowerCase();
+  return text === '' || text === '127.0.0.1' || text === 'localhost' || text === '0.0.0.0' ||
+    text === '::1' || text === '::' || text === '[::1]' || text === '[::]';
+}
+
+/** 查找配置里可被 UI HTTP 客户端使用的本机代理入站（mixed/http + 回环或通配监听）。0 表示没有。 */
+function localProxyInboundPort(cfg: Record<string, Object>): number {
+  const raw: Object | undefined = cfg['inbounds'];
+  if (raw === undefined || raw === null || !Array.isArray(raw)) {
+    return 0;
+  }
+  const arr: Object[] = raw as Object[];
+  for (let i = 0; i < arr.length; i++) {
+    const rec: Record<string, Object> | undefined = configRecord(arr[i]);
+    if (rec === undefined) {
+      continue;
+    }
+    const tpRaw: Object | undefined = rec['type'];
+    const tp: string = tpRaw === undefined || tpRaw === null ? '' : tpRaw.toString().toLowerCase();
+    // http.usingProxy 只支持 HTTP 代理协议，SOCKS/redirect 等入站不能作为 UI 自检/质量测试入口；
+    // 监听非回环的具体网卡地址也不能用 127.0.0.1 访问。
+    if (tp !== 'mixed' && tp !== 'http') {
+      continue;
+    }
+    if (!isLocalProxyListen(rec['listen'])) {
+      continue;
+    }
+    const port: Object | undefined = rec['listen_port'];
+    if (typeof port === 'number' && Number.isFinite(port as number) && (port as number) > 0 && (port as number) <= 65535) {
+      return port as number;
+    }
+  }
+  return 0;
+}
+
+/** 本机代理实际可用的本地入站端口：必须是回环/通配监听的 mixed/http 入站，否则回落 7890。 */
+export function localProxyPort(configText: string): number {
+  try {
+    const parsed: Object = JSON.parse(configText) as Object;
+    const cfg: Record<string, Object> | undefined = configRecord(parsed);
+    if (cfg !== undefined) {
+      const port: number = localProxyInboundPort(cfg);
+      if (port > 0) {
+        return port;
+      }
+    }
+  } catch (e) {
+    // 非合法配置由内核报错，这里只负责给 UI 一个安全默认值
+  }
+  return 7890;
+}
+
 export function proxyOnlyConfig(text: string): string {
   let config: Record<string, Object>;
   try {
@@ -840,9 +1028,36 @@ export function proxyOnlyConfig(text: string): string {
     }
     return (inbound as Record<string, Object>)['type'] !== 'tun';
   });
-  if ((config['inbounds'] as Object[]).length === 0) {
-    const fallback: Record<string, Object> = JSON.parse('{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":7890}') as Record<string, Object>;
-    config['inbounds'] = [fallback];
+  // 只要配置里没有「回环/通配监听的 mixed/http 入站」，就补一个专用本地 mixed 入站：
+  // 旧实现仅按 inbounds.length 判断，遇到只有 SOCKS/redirect 或监听具体局域网 IP 的入站时
+  // 不会注入，UI 用 127.0.0.1 做质量测试/自检会失败；监听 0.0.0.0 的旧入站还可能暴露到局域网。
+  if (localProxyInboundPort(config) === 0) {
+    const existing: Object[] = config['inbounds'] as Object[];
+    const occupied: number[] = occupiedListenPorts(config);
+    let fallbackPort: number = 7890;
+    while (fallbackPort < 7999 && occupied.indexOf(fallbackPort) >= 0) {
+      fallbackPort++;
+    }
+    const usedTags: string[] = [];
+    for (let i = 0; i < existing.length; i++) {
+      const rec: Record<string, Object> | undefined = configRecord(existing[i]);
+      if (rec !== undefined && rec['tag'] !== undefined && rec['tag'] !== null) {
+        usedTags.push(rec['tag'].toString());
+      }
+    }
+    let tag: string = 'local-mixed-in';
+    let seq: number = 2;
+    while (usedTags.indexOf(tag) >= 0) {
+      tag = 'local-mixed-in-' + seq.toString();
+      seq++;
+    }
+    const fallback: Record<string, Object> = {
+      'type': 'mixed',
+      'tag': tag,
+      'listen': '127.0.0.1',
+      'listen_port': fallbackPort
+    };
+    config['inbounds'] = existing.concat([fallback]);
   }
   const expRaw: Object | undefined = config['experimental'];
   const exp: Record<string, Object> = configRecord(expRaw) ?? {} as Record<string, Object>;
@@ -851,6 +1066,52 @@ export function proxyOnlyConfig(text: string): string {
   api['external_controller'] = vpnClashController(JSON.stringify(config));
   exp['clash_api'] = api; config['experimental'] = exp;
   return JSON.stringify(config);
+}
+
+/**
+ * 删除 JSON 对象/数组尾部的多余逗号，但跳过双引号字符串内部：
+ * 旧实现的全局正则 /,\s*([\]}])/g 会把密码、URL、正则字符串里的 ",}" / ",]"
+ * 静默删掉一个字符，修复后的 JSON 看似合法却已篡改用户凭据/规则。
+ * 逐字符扫描并正确处理反斜杠转义，只删除字符串外部且后面仅剩空白再跟 ]/} 的逗号。
+ */
+export function stripJsonTrailingCommas(text: string): string {
+  let out: string = '';
+  let inString: boolean = false;
+  let escaped: boolean = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch: string = text.charAt(i);
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j: number = i + 1;
+      while (j < text.length) {
+        const code: number = text.charCodeAt(j);
+        if (code !== 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) {
+          break;
+        }
+        j++;
+      }
+      if (j < text.length && (text.charAt(j) === '}' || text.charAt(j) === ']')) {
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
 }
 
 /**
@@ -894,8 +1155,7 @@ export function buildVpnConfigFromActive(filesDir: string, mgr: resourceManager.
   try {
     parsedBase = configRecord(JSON.parse(baseText) as Object);
   } catch (e0) {
-    let repaired: string = baseText;
-    repaired = repaired.replace(/,\s*([\]}])/g, '$1');
+    let repaired: string = stripJsonTrailingCommas(baseText);
     repaired = repaired.replace(/udp_disable_doma\+_unmapping/g, 'udp_disable_domain_unmapping');
     repaired = repaired.split('\u001b').join('');
     try {

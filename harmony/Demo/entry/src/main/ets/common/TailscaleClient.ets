@@ -61,11 +61,27 @@ export class TailscaleClient {
     const ns: ESObject = await import('libentry.so');
     const probe: ESObject = ns.default;
     const result: TailscaleSnapshot = JSON.parse(await probe.tailscaleRequest(this.directory + '/ts.sock', JSON.stringify(request))) as TailscaleSnapshot;
-    if (result.Error) { throw new Error(result.Error); }
-    const busy: boolean = result.Busy ?? (result.Jobs ?? []).concat(result.Job ? [result.Job] : []).some((job: TailscaleJob) => !job.Done && (job.Kind === 'ssh' || job.Kind === 'send'));
-    if (typeof result.Busy === 'boolean' || action === 'status' || busy) {
-      AppStorage.setOrCreate(this.directory.endsWith('/remote-control') ? 'tailscaleRemoteBusy' : 'tailscaleLocalBusy', busy);
+    // 忙碌判断必须包含 download：TailscaleFiles.download 需要 UI 进程逐块 file-read，
+    // 旧实现只统计 ssh/send，下载期间 AppStorage busy=false → EntryAbility 不申请/提前结束
+    // 长时任务，下载中途切后台会被冻结，落盘半截文件且服务端 job 失去 file-close。
+    // 以 jobs 快照自行计算（与原生端 Busy 字段做兜底），无需等待内核库重新编译即可生效。
+    const jobs: TailscaleJob[] = (result.Jobs ?? []).concat(result.Job ? [result.Job] : []);
+    const computedBusy: boolean = jobs.some((job: TailscaleJob) =>
+      !job.Done && (job.Kind === 'ssh' || job.Kind === 'send' || job.Kind === 'download'));
+    const busy: boolean = jobs.length > 0 ? computedBusy : result.Busy === true;
+    const busyKey: string = this.directory.endsWith('/remote-control') ? 'tailscaleRemoteBusy' : 'tailscaleLocalBusy';
+    if (action === 'status') {
+      // 只有 status 带完整 Jobs 快照，可以准确置 true 或 false
+      AppStorage.setOrCreate(busyKey, busy);
+    } else if (busy) {
+      // 非 status 响应（file-read/file-chunk/job-cancel 等）没有完整 Jobs，Go busy() 也只统计
+      // ssh/send。旧实现拿它们的 Busy=false 直接把 AppStorage 清成 false，下载期间每块
+      // file-read 都会覆盖 status 的 busy=true → 不申请长时任务、下载被冻结。
+      AppStorage.setOrCreate(busyKey, true);
     }
+    // Busy 已写入后再抛业务错误：服务端可能同时返回 Busy=true 与某个端点的 result.Error，
+    // 旧顺序先 throw 会把正确的忙碌状态丢掉。
+    if (result.Error) { throw new Error(result.Error); }
     if (action === 'status') { this.generation = result.Generation; }
     return result;
   }

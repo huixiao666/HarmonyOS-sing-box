@@ -175,7 +175,8 @@ async function compactClientAndMissingService() {
  const client=Object.assign(new Client(),{generation:42,directory:'/official'});
  assert.equal(client.available(),false);
  await client.call('ssh-input',{});assert.equal(storage.get('tailscaleLocalBusy'),true,'narrow legacy response cleared busy state');
- response={Generation:42,Ready:true,Busy:false};await client.call('job-cancel',{});assert.equal(storage.get('tailscaleLocalBusy'),false);
+ response={Generation:42,Ready:true,Busy:false};await client.call('job-cancel',{});assert.equal(storage.get('tailscaleLocalBusy'),true,'non-status response must not clear busy state');
+ response={Generation:42,Ready:true,Busy:false,Jobs:[]};await client.call('status',{});assert.equal(storage.get('tailscaleLocalBusy'),false,'status with complete empty job snapshot may clear busy');
  response={Generation:42,Ready:true,Busy:true};await client.call('file-chunk',{});assert.equal(storage.get('tailscaleLocalBusy'),true);
  const {Tools}=compiled('export class Tools {\n'+methods('components/TailscaleTools',['refresh'])+'\n}',{});
  const ui=Object.assign(new Tools(),{running:true,polling:false,disposed:false,revision:1,endpoints:[{}],jobs:[{}],showDetails:true,shareURIs:['known-file'],client});

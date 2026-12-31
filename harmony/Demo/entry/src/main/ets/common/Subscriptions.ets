@@ -44,6 +44,11 @@ export interface SubUsage {
   download: number;
   total: number;
   expire: number;
+  /** 以下为可选存在标记：仅响应头快照使用，区分「字段缺失」与「字段值就是 0」 */
+  hasUpload?: boolean;
+  hasDownload?: boolean;
+  hasTotal?: boolean;
+  hasExpire?: boolean;
 }
 
 export interface DownloadResult {
@@ -352,6 +357,7 @@ export function loadSubscriptions(filesDir: string): SubItem[] {
     const items: Object[] = rawItems as Object[];
     const out: SubItem[] = [];
     const usedConfigs: string[] = [];
+    const usedTags: string[] = [];
     let renamedCfg: boolean = false;
     let droppedItems: boolean = false;
     for (let i = 0; i < items.length; i++) {
@@ -396,6 +402,21 @@ export function loadSubscriptions(filesDir: string): SubItem[] {
         renamedCfg = true;
       }
       usedConfigs.push(cfg);
+      // 两条订阅共用同一个 tag 时会共用同一个 providers/<tag>.nodes.json：
+      // 更新任一条都会覆盖另一条实际使用的节点文件，删除时还会被当成共享文件保留。
+      // 加载时给后出现的重复 tag 换一个安全且唯一的新 tag，并写回账本。
+      let tag: string = sanitizeTag(rawTag);
+      if (usedTags.indexOf(tag) >= 0) {
+        let altTag: string = sanitizeTag('sub-' + tag);
+        let tagSeq: number = 2;
+        while (usedTags.indexOf(altTag) >= 0 || altTag === tag) {
+          altTag = sanitizeTag('sub-' + tagSeq.toString() + '-' + tag);
+          tagSeq++;
+        }
+        tag = altTag;
+        renamedCfg = true;
+      }
+      usedTags.push(tag);
       let mode: string = field(it, 'mode') === 'full' ? 'full' : 'nodes';
       if (!field(it, 'mode')) {
         // Migrate already-saved full profiles, not arbitrary subscriptions with DNS/routes.
@@ -428,7 +449,7 @@ export function loadSubscriptions(filesDir: string): SubItem[] {
         mode: mode,
         name: name,
         url: rawUrl,
-        tag: sanitizeTag(rawTag),
+        tag: tag,
         config: cfg,
         interval: normalizeInterval(field(it, 'interval').length > 0 ? field(it, 'interval') : '24h'),
         usedUpload: numField(it, 'usedUpload'),
@@ -1135,7 +1156,7 @@ export function sanitizeTag(name: string): string {
  *   upload=123; download=456; total=1024; expire=1700000000
  * 值是字节数 / Unix 秒。字段缺失或没有该头时返回 null。
  */
-export function parseSubscriptionUserinfo(raw: string): SubUsage | null {
+export function parseSubscriptionUserinfo(raw: string, withPresence: boolean = false): SubUsage | null {
   if (raw.length === 0) {
     return null;
   }
@@ -1143,6 +1164,10 @@ export function parseSubscriptionUserinfo(raw: string): SubUsage | null {
   let download: number = 0;
   let total: number = 0;
   let expire: number = 0;
+  let hasUpload: boolean = false;
+  let hasDownload: boolean = false;
+  let hasTotal: boolean = false;
+  let hasExpire: boolean = false;
   let seen: boolean = false;
   const parts: string[] = raw.split(';');
   for (let i = 0; i < parts.length; i++) {
@@ -1159,19 +1184,33 @@ export function parseSubscriptionUserinfo(raw: string): SubUsage | null {
     }
     if (key === 'upload') {
       upload = val;
+      hasUpload = true;
       seen = true;
     } else if (key === 'download') {
       download = val;
+      hasDownload = true;
       seen = true;
     } else if (key === 'total') {
       total = val;
+      hasTotal = true;
       seen = true;
     } else if (key === 'expire') {
       expire = val;
+      hasExpire = true;
       seen = true;
     }
   }
-  return seen ? { upload: upload, download: download, total: total, expire: expire } : null;
+  if (!seen) {
+    return null;
+  }
+  const usage: SubUsage = { upload: upload, download: download, total: total, expire: expire };
+  if (withPresence) {
+    usage.hasUpload = hasUpload;
+    usage.hasDownload = hasDownload;
+    usage.hasTotal = hasTotal;
+    usage.hasExpire = hasExpire;
+  }
+  return usage;
 }
 
 /** 从响应头里找 subscription-userinfo（大小写不敏感） */
@@ -1183,7 +1222,9 @@ function usageFromResponseHeader(header: Object): SubUsage | null {
       if (keys[i].toLowerCase() === 'subscription-userinfo') {
         const v: Object | undefined = hdr[keys[i]];
         if (v !== undefined && v !== null) {
-          return parseSubscriptionUserinfo(v.toString());
+          // 带字段存在标记：只有响应头实际出现的字段才更新账本，缺失字段保留旧值，
+          // 避免只下发 upload/download 时把原有 total/expire 清零。
+          return parseSubscriptionUserinfo(v.toString(), true);
         }
       }
     }
@@ -1191,6 +1232,65 @@ function usageFromResponseHeader(header: Object): SubUsage | null {
     // 头字段缺失/不可读：没有用量信息也不影响订阅使用
   }
   return null;
+}
+
+/** 读取响应头（大小写不敏感；数组值取第一个）。 */
+export function httpHeaderValue(header: Object | undefined, name: string): string {
+  if (header === undefined || header === null || typeof header !== 'object' || Array.isArray(header)) {
+    return '';
+  }
+  const hdr: Record<string, Object> = header as Record<string, Object>;
+  const keys: string[] = Object.keys(hdr);
+  const lower: string = name.toLowerCase();
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i].toLowerCase() !== lower) {
+      continue;
+    }
+    const v: Object | undefined = hdr[keys[i]];
+    if (v === undefined || v === null) {
+      return '';
+    }
+    if (Array.isArray(v)) {
+      const arr: Object[] = v as Object[];
+      if (arr.length === 0) {
+        return '';
+      }
+      const first: Object | undefined = arr[0];
+      return first === undefined || first === null ? '' : first.toString();
+    }
+    return v.toString();
+  }
+  return '';
+}
+
+/** 按 RFC 3986 基础规则把 Location 解析成绝对 URL（只接受 https/http 绝对地址、// 与站内相对路径）。 */
+export function resolveHttpsRedirectUrl(base: string, location: string): string {
+  const loc: string = location.trim();
+  if (loc.length === 0) {
+    return '';
+  }
+  if (loc.startsWith('https://') || loc.startsWith('http://')) {
+    return loc;
+  }
+  if (loc.startsWith('//')) {
+    return 'https:' + loc;
+  }
+  // RFC 3986：?query 只替换 query（保留路径），#fragment 只替换 fragment；
+  // 旧实现按最后一个 '/' 拼路径，会把 https://a/x/y?old=1 + "?new" 错成 https://a/x/?new。
+  if (loc.startsWith('?')) {
+    return base.split('#')[0].split('?')[0] + loc;
+  }
+  if (loc.startsWith('#')) {
+    return base.split('#')[0] + loc;
+  }
+  const m: RegExpExecArray | null = /^https:\/\/[^\/]+/.exec(base);
+  const origin: string = m !== null ? m[0] : '';
+  if (loc.startsWith('/')) {
+    return origin + loc;
+  }
+  const clean: string = base.split('#')[0].split('?')[0];
+  const slash: number = clean.lastIndexOf('/');
+  return (slash >= 8 ? clean.substring(0, slash + 1) : origin + '/') + loc;
 }
 
 /** 用 App 自己的网络下载订阅原文；UA 跟内核一致，机场会据此返回 sing-box 格式 */
@@ -1202,14 +1302,45 @@ export async function downloadSubscription(url: string): Promise<DownloadResult>
   }
   const client = http.createHttp();
   try {
-    const resp = await client.request(url, {
-      method: http.RequestMethod.GET,
-      connectTimeout: 15000,
-      readTimeout: 30000,
-      header: { 'User-Agent': 'sing-box 1.15.0' },
-      // 机场可能返回 octet-stream：不声明 STRING 时 result 会是 ArrayBuffer，toString() 拿到 "[object ArrayBuffer]"
-      expectDataType: http.HttpDataType.STRING
-    });
+    // 关键：SDK 默认自动跟随最多 30 次重定向，入口只校验首跳 https:// 会被
+    // 「https → http」重定向绕过，token 明文落地。这里关闭自动跟随，逐跳校验协议。
+    let currentUrl: string = url;
+    let resp: http.HttpResponse | null = null;
+    for (let hop = 0; hop <= 5; hop++) {
+      if (!currentUrl.startsWith('https://')) {
+        throw new Error('重定向目标不是 https://，已拒绝（避免订阅 token 走明文）');
+      }
+      const r: http.HttpResponse = await client.request(currentUrl, {
+        method: http.RequestMethod.GET,
+        connectTimeout: 15000,
+        readTimeout: 30000,
+        maxRedirects: 0,
+        header: { 'User-Agent': 'sing-box 1.15.0' },
+        // 机场可能返回 octet-stream：不声明 STRING 时 result 会是 ArrayBuffer，toString() 拿到 "[object ArrayBuffer]"
+        expectDataType: http.HttpDataType.STRING
+      });
+      const code: number = r.responseCode;
+      if (code === 301 || code === 302 || code === 303 || code === 307 || code === 308) {
+        const location: string = httpHeaderValue(r.header, 'location');
+        if (location.length === 0) {
+          throw new Error('HTTP ' + code + ' 重定向缺少 Location');
+        }
+        if (hop === 5) {
+          throw new Error('重定向次数过多');
+        }
+        const nextUrl: string = resolveHttpsRedirectUrl(currentUrl, location);
+        if (!nextUrl.startsWith('https://')) {
+          throw new Error('重定向目标不是 https://，已拒绝（避免订阅 token 走明文）');
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+      resp = r;
+      break;
+    }
+    if (resp === null) {
+      throw new Error('重定向次数过多');
+    }
     if (resp.responseCode !== 200) {
       throw new Error('HTTP ' + resp.responseCode);
     }
@@ -1265,10 +1396,20 @@ export function applyUsageSnapshot(item: SubItem, usage: SubUsage | null, now: n
     item.usedExpire = 0;
     return;
   }
-  item.usedUpload = usage.upload;
-  item.usedDownload = usage.download;
-  item.usedTotal = usage.total;
-  item.usedExpire = usage.expire;
+  // 响应头可能只带部分字段（常见：只有 upload/download，没有 total/expire）：
+  // 缺失字段保留账本旧值，不能用 0 覆盖原有总量/到期时间。
+  if (usage.hasUpload !== false) {
+    item.usedUpload = usage.upload;
+  }
+  if (usage.hasDownload !== false) {
+    item.usedDownload = usage.download;
+  }
+  if (usage.hasTotal !== false) {
+    item.usedTotal = usage.total;
+  }
+  if (usage.hasExpire !== false) {
+    item.usedExpire = usage.expire;
+  }
   item.usageAt = now;
 }
 
@@ -1337,6 +1478,12 @@ export function cleanupSubscriptionFiles(filesDir: string, removed: SubItem[], k
 const KERNEL_NODE_TYPES: string[] = ['vless', 'vmess', 'trojan', 'shadowsocks', 'socks', 'http',
   'shadowtls', 'anytls', 'snell', 'hysteria', 'hysteria2', 'tuic', 'ssh'];
 
+// provider 内容识别用：在节点类型之上再含 sing-box 的内核支持的 endpoint 类型
+// （wireguard/tailscale/warp 等），以及 reF1nd provider 可解析的其它出站。
+const PROVIDER_KNOWN_TYPES: string[] = ['vless', 'vmess', 'trojan', 'shadowsocks', 'socks', 'http',
+  'shadowtls', 'anytls', 'snell', 'hysteria', 'hysteria2', 'tuic', 'ssh',
+  'wireguard', 'tailscale', 'warp', 'warp-masque', 'naive', 'tor', 'openvpn-client'];
+
 // v2ray transport type：kcp / xhttp 等内核不认识 → "unknown transport type" 整份失败；quic 还要求启用 TLS。
 const KERNEL_TRANSPORT_TYPES: string[] = ['ws', 'grpc', 'http', 'httpupgrade', 'quic'];
 
@@ -1403,6 +1550,25 @@ function sanitizeJsonNode(o: Record<string, Object>, type: string): boolean {
       return false;
     }
     o['method'] = method;
+    // 带 plugin 的 JSON/SIP008 节点：只接受内核支持的名称，未知插件整节点跳过；
+    // plugin_opts 必须是字符串，否则内核 decode 失败拖垮整份配置。
+    const pluginRaw: Object | undefined = o['plugin'];
+    if (pluginRaw !== undefined && pluginRaw !== null && pluginRaw.toString().length > 0) {
+      if (typeof pluginRaw !== 'string') {
+        return false;
+      }
+      const pluginName: string = normalizeSsPlugin(pluginRaw as string);
+      if (pluginName.length === 0) {
+        return false;
+      }
+      o['plugin'] = pluginName;
+      const pluginOptsRaw: Object | undefined = o['plugin_opts'];
+      if (pluginOptsRaw !== undefined && pluginOptsRaw !== null) {
+        if (typeof pluginOptsRaw !== 'string') {
+          return false;
+        }
+      }
+    }
   }
   // multiplex 必须是对象（或 null/缺失）；字符串/数字/数组会让整份 decode 失败。
   // 对象内 enabled 也必须是 bool。
@@ -1616,6 +1782,14 @@ function sanitizeJsonNode(o: Record<string, Object>, type: string): boolean {
  * 官方内核不支持 providers，只能把节点展开成静态 outbounds。
  * 另外兼容两类 JSON 订阅：整份 sing-box 配置（取 outbounds）与 SIP008（servers 数组）。
  */
+export const MAX_SUBSCRIPTION_NODES: number = 5000;
+
+function rejectTooManyNodes(count: number): void {
+  if (count > MAX_SUBSCRIPTION_NODES) {
+    throw new Error('订阅节点数量超过上限（' + MAX_SUBSCRIPTION_NODES + '），已拒绝整份内容');
+  }
+}
+
 export function parseNodeLinks(raw: string): Record<string, Object>[] {
   let text: string = raw.trim();
   // 机场对 sing-box UA 经常直接返回一整份 sing-box 配置：直接取它的 outbounds
@@ -1663,6 +1837,7 @@ export function parseNodeLinks(raw: string): Record<string, Object>[] {
           if (!sanitizeJsonNode(o, type)) {
             continue;
           }
+          rejectTooManyNodes(nodes.length + 1);
           nodes.push(o);
         }
         // SIP008（shadowsocks 官方订阅 JSON：{"servers":[{server,server_port,password,method,remarks}]}）：
@@ -1688,12 +1863,37 @@ export function parseNodeLinks(raw: string): Record<string, Object>[] {
               const sid: string = field(s, 'id').trim();
               const nm: string = remarks.length > 0 ? remarks : (sid.length > 0 ? sid : ('节点' + (nodes.length + 1)));
               const so: Record<string, Object> = {};
+              // SIP008 可选 plugin/plugin_opts 与 ss:// 同口径：不支持的插件跳过，
+              // 不静默降级成普通 shadowsocks。
+              const sipPluginRaw: string = field(s, 'plugin').trim();
+              let sipPlugin: string = '';
+              let sipPluginOpts: string = '';
+              if (sipPluginRaw.length > 0) {
+                sipPlugin = normalizeSsPlugin(sipPluginRaw);
+                if (sipPlugin.length === 0) {
+                  continue;
+                }
+                const sipOptsRaw: Object | undefined = s['plugin_opts'];
+                if (sipOptsRaw !== undefined && sipOptsRaw !== null) {
+                  if (typeof sipOptsRaw !== 'string') {
+                    continue;
+                  }
+                  sipPluginOpts = (sipOptsRaw as string).trim();
+                }
+              }
               so['type'] = 'shadowsocks';
               so['tag'] = nm;
               so['server'] = host;
               so['server_port'] = port;
               so['method'] = method;
               so['password'] = password;
+              if (sipPlugin.length > 0) {
+                so['plugin'] = sipPlugin;
+                if (sipPluginOpts.length > 0) {
+                  so['plugin_opts'] = sipPluginOpts;
+                }
+              }
+              rejectTooManyNodes(nodes.length + 1);
               nodes.push(so);
             }
           }
@@ -1732,6 +1932,7 @@ export function parseNodeLinks(raw: string): Record<string, Object>[] {
     try {
       const o: Record<string, Object> | null = parseOneLink(line, idx + 1);
       if (o !== null) {
+        rejectTooManyNodes(out.length + 1);
         out.push(o);
         idx++;
       }
@@ -1773,9 +1974,12 @@ function splitHostPort(hostPort: string, fallbackPort: number): string[] {
         return ['', fallbackPort.toString()];
       }
       const p: number = parsePortStrict(tail.substring(1));
-      if (isValidPort(p)) {
-        port = p;
+      // 显式写了端口但非法（99999/abc/空）时拒绝整个节点，不能静默替换成默认端口
+      // 造成“导入/更新成功却连到错误端口”。
+      if (!isValidPort(p)) {
+        return ['', fallbackPort.toString()];
       }
+      port = p;
     }
   } else {
     // 裸 IPv6（未加方括号）：例如 2606:4700::1 —— 整串都是地址，端口用默认值。
@@ -1791,11 +1995,14 @@ function splitHostPort(hostPort: string, fallbackPort: number): string[] {
     }
     const colon: number = hostPort.lastIndexOf(':');
     if (colon > 0) {
-      host = hostPort.substring(0, colon);
       const p: number = parsePortStrict(hostPort.substring(colon + 1));
-      if (isValidPort(p)) {
-        port = p;
+      if (!isValidPort(p)) {
+        return ['', fallbackPort.toString()];
       }
+      host = hostPort.substring(0, colon);
+      port = p;
+    } else if (colon === hostPort.length - 1) {
+      return ['', fallbackPort.toString()];
     }
   }
   return [host, port.toString()];
@@ -2304,6 +2511,35 @@ function parseTrojanLink(line: string, n: number): Record<string, Object> | null
   if (allowInsecure === '1' || allowInsecure === 'true') {
     tls['insecure'] = true;
   }
+  // REALITY 与 VLESS 同样需要 pbk/sid/fp；旧实现只当普通 TLS，握手必然被拒。
+  // 明确写 security=reality 但公钥非法时直接跳过该节点，不降级成普通 TLS 伪装可用。
+  const security: string = (params.get('security') ?? '').trim().toLowerCase();
+  const fp: string = normalizeUtlsFingerprint(params.get('fp') ?? '');
+  let realityPbk: string = '';
+  let realitySid: string = '';
+  if (security === 'reality') {
+    realityPbk = normalizeRealityPublicKey(params.get('pbk') ?? '');
+    if (realityPbk.length === 0) {
+      return null;
+    }
+    realitySid = normalizeRealityShortId(params.get('sid') ?? '');
+  }
+  const utlsFp: string = fp.length > 0 ? fp : (realityPbk.length > 0 ? 'chrome' : '');
+  if (utlsFp.length > 0) {
+    const utls: Record<string, Object> = {};
+    utls['enabled'] = true;
+    utls['fingerprint'] = utlsFp;
+    tls['utls'] = utls;
+  }
+  if (realityPbk.length > 0) {
+    const reality: Record<string, Object> = {};
+    reality['enabled'] = true;
+    reality['public_key'] = realityPbk;
+    if (realitySid.length > 0) {
+      reality['short_id'] = realitySid;
+    }
+    tls['reality'] = reality;
+  }
   o['tls'] = tls;
 
   // 与 VLESS 共用同一传输映射：ws/grpc/httpupgrade/http(h2)；未支持的传输返回 null（跳过而非伪装 TCP）。
@@ -2351,6 +2587,18 @@ const SS_METHODS: string[] = ['none',
 function normalizeSsMethod(raw: string): string {
   const v: string = raw.trim().toLowerCase();
   return SS_METHODS.indexOf(v) >= 0 ? v : '';
+}
+
+/** shadowsocks SIP003 插件名规范化：simple-obfs 映射到 sing-box 认识的 obfs-local；未知返回 ''。 */
+function normalizeSsPlugin(raw: string): string {
+  const name: string = raw.trim();
+  if (name === 'obfs-local' || name === 'simple-obfs') {
+    return 'obfs-local';
+  }
+  if (name === 'v2ray-plugin') {
+    return 'v2ray-plugin';
+  }
+  return '';
 }
 
 /**
@@ -2411,10 +2659,35 @@ function parseShadowsocksLink(line: string, n: number): Record<string, Object> |
   const hashAt: number = body.indexOf('#');
   const name: string = hashAt >= 0 ? safeDecode(body.substring(hashAt + 1)) : ('节点' + n);
   let rest: string = hashAt >= 0 ? body.substring(0, hashAt) : body;
+  // 保留 SIP003 plugin 信息（不能把查询串直接截掉：带 obfs/v2ray-plugin 的节点
+  // 若按普通 shadowsocks 写入，必连不通还会伪装成可用节点）。
+  let ssPlugin: string = '';
+  let ssPluginOpts: string = '';
   const qAt: number = rest.indexOf('?');
   if (qAt >= 0) {
-    // plugin 暂不支持：带 obfs/v2ray-plugin 的节点仍按普通 ss 解析，连不通好过静默丢弃
+    const rawQuery: string = rest.substring(qAt + 1);
     rest = rest.substring(0, qAt);
+    let rawPlugin: string = '';
+    const ampParts: string[] = rawQuery.split('&');
+    for (let i = 0; i < ampParts.length; i++) {
+      const part: string = ampParts[i];
+      const eq: number = part.indexOf('=');
+      if (eq > 0 && part.substring(0, eq).trim().toLowerCase() === 'plugin') {
+        rawPlugin = part.substring(eq + 1);
+        break;
+      }
+    }
+    if (rawPlugin.length > 0) {
+      const decodedPlugin: string = safeDecode(rawPlugin);
+      const segs: string[] = decodedPlugin.split(';');
+      const normPlugin: string = normalizeSsPlugin(segs[0]);
+      if (normPlugin.length === 0) {
+        // 不支持的 plugin 拒绝该节点，避免生成“看似可用”的坏 shadowsocks 出站
+        return null;
+      }
+      ssPlugin = normPlugin;
+      ssPluginOpts = segs.slice(1).join(';');
+    }
   }
   let method: string = '';
   let password: string = '';
@@ -2449,6 +2722,12 @@ function parseShadowsocksLink(line: string, n: number): Record<string, Object> |
     method = userinfo.substring(0, sep);
     password = userinfo.substring(sep + 1);
     hostPort = rest.substring(at + 1);
+    // SIP002 规范允许 userinfo@host:port 后带一个 '/'（例如带 plugin 的 ...:8388/?plugin=...）。
+    // 去掉 query 后若不剥离该斜杠，严格主机端口解析会把整个节点静默丢弃。仅处理带 '@' 的
+    // SIP002/明文分支；legacy base64(method:pass@host:port) 中的 '/' 可能是合法 base64 字符。
+    if (hostPort.endsWith('/')) {
+      hostPort = hostPort.substring(0, hostPort.length - 1);
+    }
   } else {
     const decoded: string = decodeBase64(rest);
     const sep: number = decoded.indexOf(':');
@@ -2478,11 +2757,18 @@ function parseShadowsocksLink(line: string, n: number): Record<string, Object> |
   o['server_port'] = Number(hp[1]);
   o['method'] = method;
   o['password'] = password;
+  if (ssPlugin.length > 0) {
+    o['plugin'] = ssPlugin;
+    if (ssPluginOpts.length > 0) {
+      o['plugin_opts'] = ssPluginOpts;
+    }
+  }
   return o;
 }
 
 /** 把订阅节点展开成静态配置（官方内核用，不含 providers） */
 export function buildStaticSubscriptionConfig(templateText: string, nodes: Record<string, Object>[]): string {
+  rejectTooManyNodes(nodes.length);
   const cfg: Record<string, Object> = parseConfigTemplate(templateText);
   const rewritten: Record<string, Object>[] = [];
   const src: Record<string, Object>[] = objectItems(
@@ -2610,19 +2896,21 @@ export function buildStaticSubscriptionConfig(templateText: string, nodes: Recor
   // 模板里会保留下来的 outbound tag（组 / DIRECT / block / 自动测速组）要先占位：
   // 订阅节点若恰好同名（比如 "DIRECT"、"GLOBAL" 或某个组名），只做节点之间的去重会让它
   // 与模板里的 tag 撞车 → duplicate outbound tag → 整份配置启动失败。
-  const used: string[] = [];
+  const usedSet: Set<string> = new Set<string>();
   for (let i = 0; i < src.length; i++) {
     const tp: string = (src[i]['type'] ?? '').toString();
     const tg: string = (src[i]['tag'] ?? '').toString();
-    if ((tp === 'selector' || tp === 'urltest' || tp === 'direct' || tp === 'block') && tg.length > 0) {
-      used.push(tg);
+    // dns 出站是内置能力（自定义模板常配 dns-out 给规则/DNS detour 引用），
+    // 不是需要被订阅节点替换的旧节点；保留并占用 tag，避免被节点同名顶掉。
+    if ((tp === 'selector' || tp === 'urltest' || tp === 'direct' || tp === 'block' || tp === 'dns') &&
+      tg.length > 0) {
+      usedSet.add(tg);
     }
   }
-  if (used.indexOf(autoTag) < 0) {
-    used.push(autoTag);
-  }
+  usedSet.add(autoTag);
   const tags: string[] = [];
   const origTagMap: Record<string, string> = {};
+  const nextSuffix: Map<string, number> = new Map<string, number>();
   for (let i = 0; i < nodes.length; i++) {
     // 订阅里同名节点极常见（多协议都叫 HK-01）：tag 重复会让 sing-box
     // 在配置校验阶段直接报 duplicate outbound tag，整份订阅都起不来
@@ -2633,12 +2921,17 @@ export function buildStaticSubscriptionConfig(templateText: string, nodes: Recor
       tag = '节点' + (i + 1);
     }
     let candidate: string = tag;
-    let suffix: number = 2;
-    while (used.indexOf(candidate) >= 0) {
+    if (usedSet.has(candidate)) {
+      let suffix: number = nextSuffix.get(tag) ?? 2;
+      while (usedSet.has(tag + ' #' + suffix)) {
+        suffix++;
+      }
       candidate = tag + ' #' + suffix;
-      suffix++;
+      nextSuffix.set(tag, suffix + 1);
+    } else {
+      nextSuffix.set(tag, 2);
     }
-    used.push(candidate);
+    usedSet.add(candidate);
     nodes[i]['tag'] = candidate;
     if (origTag.length > 0) {
       const existed: string | undefined = origTagMap[origTag];
@@ -2709,7 +3002,9 @@ export function buildStaticSubscriptionConfig(templateText: string, nodes: Recor
       rewritten.push(o);
       continue;
     }
-    if (type === 'direct' || type === 'block') {
+    if (type === 'direct' || type === 'block' || type === 'dns') {
+      // 保留内置出站：旧实现把 dns 出站也当旧节点丢弃，随后规则里的 dns-out
+      // 被 remapMissing 改成自动代理组，静默改变 DNS 分流语义。
       rewritten.push(o);
     }
     // 其它类型（原来的节点）全部丢弃，用解析出来的节点替换
@@ -2728,11 +3023,11 @@ export function buildStaticSubscriptionConfig(templateText: string, nodes: Recor
   }
   // 路由/DNS 若还引用被丢弃的旧节点名（带示例节点的模板），统一指回自动组：
   // 留着不存在的出站名会让内核直接拒绝整份配置（outbound not found）。
-  const validTags: string[] = [];
+  const validTags: Set<string> = new Set<string>();
   for (let i = 0; i < rewritten.length; i++) {
     const tg: string = (rewritten[i]['tag'] ?? '').toString();
     if (tg.length > 0) {
-      validTags.push(tg);
+      validTags.add(tg);
     }
   }
   const remapMissing: (holder: Record<string, Object>, key: string) => void =
@@ -2741,7 +3036,7 @@ export function buildStaticSubscriptionConfig(templateText: string, nodes: Recor
       if (v === undefined || v === null) {
         return;
       }
-      if (validTags.indexOf(v.toString()) < 0) {
+      if (!validTags.has(v.toString())) {
         holder[key] = autoTag;
       }
     };
@@ -2756,12 +3051,12 @@ export function buildStaticSubscriptionConfig(templateText: string, nodes: Recor
     if (d.length === 0) {
       continue;
     }
-    if (validTags.indexOf(d) >= 0) {
+    if (validTags.has(d)) {
       nodes[i]['detour'] = d;
       continue;
     }
     const mappedDetour: string | undefined = origTagMap[d];
-    if (mappedDetour !== undefined && validTags.indexOf(mappedDetour) >= 0) {
+    if (mappedDetour !== undefined && validTags.has(mappedDetour)) {
       nodes[i]['detour'] = mappedDetour;
     } else {
       nodes[i]['detour'] = '';
@@ -2842,14 +3137,83 @@ const CLASH_PROXY_TYPE_RX: RegExp = /(?:^|[\s{,])type\s*:\s*['"]?(ss|tuic|vmess|
 function hasProviderLink(text: string): boolean {
   const lines: string[] = text.split('\r').join('\n').split('\n');
   for (let i = 0; i < lines.length; i++) {
-    const line: string = lines[i].trim().toLowerCase();
+    const line: string = lines[i].trim();
+    const lower: string = line.toLowerCase();
     for (let j = 0; j < PROVIDER_LINK_SCHEMES.length; j++) {
-      if (line.startsWith(PROVIDER_LINK_SCHEMES[j])) {
+      const scheme: string = PROVIDER_LINK_SCHEMES[j];
+      if (!lower.startsWith(scheme)) {
+        continue;
+      }
+      // 仅凭 scheme 前缀会把 'vless://' 或 'hy2://' 这类空壳当成有效节点，
+      // 覆盖原本正常的 provider。vless/trojan/ss 必须真正可解析；其余内核 scheme 做最小结构校验。
+      const normalized: string = scheme + line.substring(scheme.length);
+      if (scheme === 'vless://' || scheme === 'trojan://' || scheme === 'ss://') {
+        if (parseOneLink(normalized, i + 1) !== null) {
+          return true;
+        }
+      } else if (isPlausibleOtherProviderLink(normalized)) {
         return true;
       }
     }
   }
   return false;
+}
+
+/** VMess / hysteria / hysteria2 / hy2 / tuic / anytls 链接的最小结构校验（只用于 provider 形态识别）。 */
+function isPlausibleOtherProviderLink(line: string): boolean {
+  if (line.startsWith('vmess://')) {
+    const payload: string = line.substring('vmess://'.length).split('#')[0].trim();
+    if (payload.length === 0) {
+      return false;
+    }
+    if (payload.indexOf('@') >= 0) {
+      return isPlausibleAuthorityLink(payload, false);
+    }
+    try {
+      const obj: Record<string, Object> | undefined = jsonObject(JSON.parse(decodeUtf8Bytes(payload)) as Object);
+      if (obj === undefined) {
+        return false;
+      }
+      let server: string = field(obj, 'add').trim();
+      if (server.length === 0) {
+        server = field(obj, 'server').trim();
+      }
+      const port: number = parsePortStrict(field(obj, 'port').trim());
+      return isValidServer(server) && isValidPort(port) && field(obj, 'id').trim().length > 0;
+    } catch (e) {
+      return false;
+    }
+  }
+  if (line.startsWith('hysteria://') || line.startsWith('hysteria2://') || line.startsWith('hy2://') ||
+    line.startsWith('tuic://') || line.startsWith('anytls://')) {
+    const schemeLen: number = line.indexOf('://') + 3;
+    return isPlausibleAuthorityLink(line.substring(schemeLen), true);
+  }
+  return false;
+}
+
+function isPlausibleAuthorityLink(raw: string, allowNoUserInfo: boolean): boolean {
+  let rest: string = raw.split('#')[0];
+  const qAt: number = rest.indexOf('?');
+  if (qAt >= 0) {
+    rest = rest.substring(0, qAt);
+  }
+  const at: number = rest.lastIndexOf('@');
+  if (at < 0 && !allowNoUserInfo) {
+    return false;
+  }
+  if (at >= 0 && rest.substring(0, at).trim().length === 0) {
+    return false;
+  }
+  let hostPort: string = at >= 0 ? rest.substring(at + 1) : rest;
+  if (hostPort.endsWith('/')) {
+    hostPort = hostPort.substring(0, hostPort.length - 1);
+  }
+  if (hostPort.length === 0 || hostPort.indexOf('/') >= 0) {
+    return false;
+  }
+  const hp: string[] = splitHostPort(hostPort, 443);
+  return isValidServer(hp[0]) && isValidPort(Number(hp[1]));
 }
 
 function looksLikeClashProxies(text: string): boolean {
@@ -2913,7 +3277,8 @@ export function looksLikeProviderNodes(raw: string): boolean {
               continue;
             }
             const sm: string = normalizeSsMethod(field(s, 'method'));
-            if (isValidServer(field(s, 'server').trim()) && sm.length > 0 &&
+            const sp: number = parsePortStrict(field(s, 'server_port'));
+            if (isValidServer(field(s, 'server').trim()) && isValidPort(sp) && sm.length > 0 &&
               isValidSsPassword(sm, field(s, 'password'))) {
               return true;
             }
@@ -2945,8 +3310,10 @@ export function looksLikeProviderNodes(raw: string): boolean {
           if (tp.length === 0 || tg.length === 0) {
             continue;
           }
-          if (tp === 'selector' || tp === 'urltest' || tp === 'direct' || tp === 'block' ||
-            tp === 'dns' || tp === 'loadbalance' || tp === 'pass') {
+          // 只把内核真正认识的节点/端点类型算作有效内容；
+          // 旧实现用黑名单只排除几个组类型，type=totally-unknown 也会被放行，
+          // 写进 provider 后内核解析整份 provider 失败。
+          if (PROVIDER_KNOWN_TYPES.indexOf(tp) < 0) {
             continue;
           }
           return true;

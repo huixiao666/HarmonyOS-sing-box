@@ -137,11 +137,27 @@ function windowed(list: number[], now: number, windowMs: number): number[] {
   const out: number[] = [];
   for (let i = 0; i < list.length; i++) {
     const age: number = now - list[i];
-    if (age < windowMs && age >= 0) {
+    if (age < windowMs) {
       out.push(list[i]);
     }
   }
   return out;
+}
+
+function budgetFileReadable(path: string): boolean {
+  if (!exists(path)) {
+    return true;
+  }
+  try {
+    const raw: string = fs.readTextSync(path);
+    if (raw.length === 0) {
+      return true;
+    }
+    const parsed: Object = JSON.parse(raw) as Object;
+    return Array.isArray(parsed);
+  } catch (e) {
+    return false;
+  }
 }
 
 /**
@@ -157,6 +173,10 @@ export function consumeRestartBudget(dir: string, source: string,
   }
   const path: string = dir + '/' + budgetFile(source);
   const now: number = Date.now();
+  if (!budgetFileReadable(path)) {
+    hilog.warn(DOMAIN, TAG, 'restart budget unreadable, fail closed: %{public}s', path);
+    return false;
+  }
   const recent: number[] = windowed(readList(path), now, windowMs);
   if (recent.length >= max) {
     // 只回写窗口内的记录，顺手把过期项清掉，避免文件无限增长

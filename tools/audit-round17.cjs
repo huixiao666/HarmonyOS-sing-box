@@ -326,6 +326,8 @@ function methods(file, names) {
 let env;
 const keeperGlobals = {
   isVpnDesired: () => env.vpn,
+  // 第 37 轮：needsBackground 增加本机代理活跃标记来源
+  isLocalProxyActive: () => env.localProxy === true,
   AppStorage: { get: key => key === 'tailscaleLocalBusy' ? env.local : (key === 'tailscaleRemoteBusy' ? env.remote : undefined) },
   setUiBackground: (dir, value) => { env.calls.push('setUiBackground:' + value); },
   hilog: { info: () => {}, warn: () => {} },
@@ -350,6 +352,7 @@ function keeper(overrides) {
   k.stopRenewTimer = () => { env.calls.push('stopRenewTimer'); k.renewTimer = -1; };
   k.stopKeepAlive = () => { env.calls.push('stopKeepAlive'); };
   k.syncWatchdog = () => { env.calls.push('syncWatchdog'); };
+  k.verifyWatchdog = () => { env.calls.push('verifyWatchdog'); };
   k.queueKeepAlive = op => { env.calls.push('queue'); k.ops.push(op); };
   k.doStartKeepAlive = async () => { env.calls.push('doStartKeepAlive'); k.keepAliveOn = true; };
   k.doStopKeepAlive = async () => { env.calls.push('doStopKeepAlive'); k.keepAliveOn = false; };
@@ -357,21 +360,22 @@ function keeper(overrides) {
   k.logKeepAlive = () => {};
   return Object.assign(k, overrides || {});
 }
-function freshEnv(vpn, local, remote) {
-  env = { vpn: !!vpn, local: !!local, remote: !!remote, calls: [], updateFails: false };
+function freshEnv(vpn, local, remote, localProxy) {
+  env = { vpn: !!vpn, local: !!local, remote: !!remote, localProxy: !!localProxy, calls: [], updateFails: false };
   return env;
 }
 async function flushKeeper(k) {
   while (k.ops.length > 0) { await k.ops.shift()(); }
 }
 async function testKeeper() {
-  check('F17-3 needsBackground：VPN desired / Tailscale localBusy / remoteBusy 三来源全真值表', () => {
-    for (let mask = 0; mask < 8; mask++) {
+  check('F17-3 needsBackground：VPN desired / Tailscale localBusy / remoteBusy / 本机代理活跃 四来源全真值表', () => {
+    for (let mask = 0; mask < 16; mask++) {
       const vpn = !!(mask & 1);
       const local = !!(mask & 2);
       const remote = !!(mask & 4);
-      freshEnv(vpn, local, remote);
-      assert.equal(keeper().needsBackground(), vpn || local || remote, 'mask=' + mask);
+      const localProxy = !!(mask & 8);
+      freshEnv(vpn, local, remote, localProxy);
+      assert.equal(keeper().needsBackground(), vpn || local || remote || localProxy, 'mask=' + mask);
     }
   });
   check('F17-3 前台：renewKeepAlive 只停续期定时器，不写后台标记、不入队续期', () => {
@@ -400,10 +404,10 @@ async function testKeeper() {
       freshEnv(vpn, local, remote);
       const k = keeper();
       k.renewKeepAlive();
-      assert.deepEqual(env.calls, ['setUiBackground:true', 'queue', 'syncWatchdog']);
+      assert.deepEqual(env.calls, ['setUiBackground:true', 'queue', 'verifyWatchdog']);
       assert.equal(k.ops.length, 1);
       await flushKeeper(k);
-      assert.deepEqual(env.calls, ['setUiBackground:true', 'queue', 'syncWatchdog', 'progress:7', 'update:dataTransfer']);
+      assert.deepEqual(env.calls, ['setUiBackground:true', 'queue', 'verifyWatchdog', 'progress:7', 'update:dataTransfer']);
       assert.equal(k.keepAliveOn, true);
     });
   }
@@ -412,7 +416,7 @@ async function testKeeper() {
     const k = keeper({ keepAliveOn: false });
     k.renewKeepAlive();
     await flushKeeper(k);
-    assert.deepEqual(env.calls, ['setUiBackground:true', 'queue', 'syncWatchdog', 'doStartKeepAlive']);
+    assert.deepEqual(env.calls, ['setUiBackground:true', 'queue', 'verifyWatchdog', 'doStartKeepAlive']);
     assert.equal(k.keepAliveOn, true);
   });
   await checkAsync('F17-3 doRenewKeepAlive 入口复查：destroyed / foreground / !needsBackground 均不调用系统接口', async () => {

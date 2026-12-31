@@ -44,7 +44,15 @@ function fileIo() {
   accessSync: p => fs.existsSync(p),
   // 设备 fs.statSync(fd) 接受数字 fd；Node 需要 fstatSync。产品代码用 statSync(file.fd) 取大小，
   // 桩里统一转发，避免真实句柄桩在 statSync(number) 上 ENOENT/类型错误。
-  statSync: p => (typeof p === 'number' ? fs.fstatSync(p) : fs.statSync(p)),
+  // 设备 @ohos.file.fs Stat.mtime 的单位是秒；Node Stats.mtime 是 Date，
+  // 保持原型（isFile 等）同时在自身属性上覆盖成秒，供租约/日志裁剪等产品逻辑复用。
+  statSync: p => {
+    if (typeof p === 'number') return fs.fstatSync(p);
+    const base = fs.statSync(p);
+    const st = Object.create(base);
+    st.mtime = Math.floor(base.mtimeMs / 1000);
+    return st;
+  },
   readTextSync: p => fs.readFileSync(p, 'utf8'), listFileSync: p => fs.readdirSync(p), copyFileSync: (a, b) => fs.copyFileSync(a, b),
   mkdirSync: (p, r) => fs.mkdirSync(p, { recursive: !!r }), rmdirSync: p => fs.rmdirSync(p),
   unlinkSync: p => fs.unlinkSync(p), renameSync: (a, b) => fs.renameSync(a, b),

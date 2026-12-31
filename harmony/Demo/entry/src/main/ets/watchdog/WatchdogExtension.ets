@@ -12,20 +12,25 @@ const DOMAIN: number = 0x0001;
 const TAG: string = 'Watchdog';
 
 /**
- * 链式快速任务的间隔（第 31 轮）：
- *   - ALIVE：隧道健康时 10 分钟一拍 —— 界面进程已被回收、且扩展随后死亡时，
- *     最坏 10 分钟内被看门狗重新拉起（循环任务最多要等 2 小时，用户感知就是
- *     「VPN 关了，切回 App 才恢复」）。
- *   - RESTART / FAILED_FRESH：刚发起重拉或扩展处于可重试失败时 5 分钟一拍，
+ * 链式快速任务的间隔（第 31 轮引入，第 37 轮按存活优先收紧）：
+ *   - ALIVE：隧道健康时 10 分钟一拍（系统可再延迟；真机日志显示可能拖到约 2 小时）。
+ *   - RESTART / FAILED_FRESH：刚发起重拉或扩展处于可重试失败时 1 / 2 分钟一拍，
  *     尽快确认重拉结果。
- *   - GRACE / BUDGET：刚开 VPN 的冷却窗口 / 重连预算耗尽时 30 分钟一拍。
+ *   - GRACE：刚开 VPN 的 60 秒保护窗口内只安排 2 分钟后复核，不再等 30 分钟。
+ *   - BUDGET：重连预算耗尽后 10 分钟一拍（旧 30 分钟），与预算窗口一致。
  *   - PERMANENT：配置性永久失败，重试无用，2 小时一拍，把决定权交回用户。
  */
+// 第 37 轮（存活优先）收紧间隔：真机 watchdog.log 证明 WorkScheduler 的一次性链式任务
+// 在系统省电策略下可能被拖到约 2 小时才触发（10 分钟调度实际 2 小时才 tick）。
+// 因此看门狗只能作为「界面进程也没了」时的最后兜底；主恢复路径是 UI 长时任务下的
+// 轮询 + 扩展进程内自愈。这里仍缩短间隔，并修掉 grace 30 分钟把首次检查吞掉的问题：
+//   alive 10min / restart 1min（尽快确认重拉结果）/ failed-fresh 2min /
+//   grace 2min（首次检查后尽快复核）/ budget 10min（预算用尽后更早重试）/ permanent 2h。
 const CHAIN_ALIVE_MS: number = 10 * 60 * 1000;
-const CHAIN_RESTART_MS: number = 5 * 60 * 1000;
-const CHAIN_FAILED_FRESH_MS: number = 5 * 60 * 1000;
-const CHAIN_GRACE_MS: number = 30 * 60 * 1000;
-const CHAIN_BUDGET_MS: number = 30 * 60 * 1000;
+const CHAIN_RESTART_MS: number = 60 * 1000;
+const CHAIN_FAILED_FRESH_MS: number = 2 * 60 * 1000;
+const CHAIN_GRACE_MS: number = 2 * 60 * 1000;
+const CHAIN_BUDGET_MS: number = 10 * 60 * 1000;
 const CHAIN_PERMANENT_MS: number = 120 * 60 * 1000;
 
 /** checkAndHeal 的判定分类，直接决定下一拍链式任务的间隔 */
@@ -121,12 +126,24 @@ export default class WatchdogExtension extends WorkSchedulerExtensionAbility {
     // vpn-state.json 在内核子目录（<filesDir>/<ref1nd|official>/），不在 filesDir 根！
     // 以前直接 readVpnState(dir) 永远读到 null → 健康隧道也会被当成「已死」每 2 小时重拉一次。
     const info: VpnStateInfo | null = this.readState(dir);
+    const freshState: boolean = info !== null && now - info.ts <= 30000;
     if (info !== null) {
       const age: number = now - info.ts;
-      // 心跳新鲜且处于 running/starting：隧道活着，不干预
-      if (age <= 30000 && (info.phase === VPN_PHASE_RUNNING || info.phase === VPN_PHASE_STARTING)) {
+      // 心跳新鲜且 running：隧道活着，不干预
+      if (age <= 30000 && info.phase === VPN_PHASE_RUNNING) {
         watchdogLog(dir, 'alive: phase=' + info.phase + ' age=' + age + 'ms, skip');
         return 'alive';
+      }
+      // starting 心跳每 2 秒刷新，不能只看 ts 新鲜就永远当活着：
+      // 模块加载 Promise 卡死/建连挂住时 since 不变，超过 90 秒必须按掉线重拉。
+      if (age <= 30000 && info.phase === VPN_PHASE_STARTING) {
+        const startedAt: number = info.since > 0 ? info.since : info.ts;
+        const startAge: number = now - startedAt;
+        if (startAge <= 90000) {
+          watchdogLog(dir, 'alive: phase=' + info.phase + ' age=' + age + 'ms, skip');
+          return 'alive';
+        }
+        watchdogLog(dir, 'starting stuck for ' + startAge + 'ms, treating as lost');
       }
       // 明确 failed：先分辨是「可重试的临时故障」还是「配置本身有问题」。
       // 后者（配置解析失败、内核创建失败）重拉一百次也一样失败，只会白白耗电，
@@ -134,7 +151,7 @@ export default class WatchdogExtension extends WorkSchedulerExtensionAbility {
       if (info.phase === VPN_PHASE_FAILED) {
         if (this.isPermanentFailure(info.msg)) {
           watchdogLog(dir, 'phase=failed with permanent error (' + info.msg + '), giving up');
-          clearAllRestartBudget(dir);
+          // 永久失败不清理其他来源的预算；避免一次误判把 ui/ext 的自愈额度也抹掉。
           return 'permanent';
         }
         // 注意：failed 期间扩展每 2 秒还在写心跳（ts 永远是新的），
@@ -159,7 +176,10 @@ export default class WatchdogExtension extends WorkSchedulerExtensionAbility {
     }
     watchdogLog(dir, 'tunnel lost (state=' + (info === null ? 'none' : info.phase + '/' + (now - info.ts) + 'ms') +
       '), restarting vpn extension');
-    this.startVpnExtension(dir);
+    if (!this.startVpnExtension(dir, freshState)) {
+      watchdogLog(dir, 'restart aborted: desired changed to off or bundle unavailable');
+      return 'stop';
+    }
     return 'restart';
   }
 
@@ -172,6 +192,11 @@ export default class WatchdogExtension extends WorkSchedulerExtensionAbility {
    */
   private scheduleNext(dir: string, category: HealCategory): void {
     let intervalMs: number = CHAIN_ALIVE_MS;
+    // 用户停止与正在执行的 tick 可能交错：真正重排前再读一次期望状态，
+    // desired=false 时只停链，不再注册下一拍（避免停止后又被看门狗拉起）。
+    if (category !== 'stop' && !isVpnDesired(dir)) {
+      category = 'stop';
+    }
     if (category === 'stop') {
       try {
         stopChainWork(dir, this.bundleName(dir));
@@ -254,8 +279,13 @@ export default class WatchdogExtension extends WorkSchedulerExtensionAbility {
     if (msg.length === 0) {
       return false;
     }
-    const permanent: string[] = ['parse config', 'create instance', '配置', 'invalid', 'unknown field',
-      'unknown option', 'duplicate', 'unsupported'];
+    // 只认明确的配置性永久错误；旧列表的 'invalid'/'unsupported'/'duplicate'/'配置'
+    // 等宽泛子串会把临时网络/系统错误误判为永久失败，导致长期不重试。
+    const permanent: string[] = ['parse config', 'create instance', 'unknown field', 'unknown option',
+      'default outbound not found', 'missing outbound and provider tags',
+      'provider outbounds must be referenced', 'outbound not found', 'no available outbounds',
+      '配置路径占位符未填充', '当前配置不是合法 JSON', '当前配置顶层必须是 JSON 对象',
+      '随包 vpn-config.json 解析失败', '随包 vpn-config.json 顶层必须是 JSON 对象'];
     for (let i = 0; i < permanent.length; i++) {
       if (msg.indexOf(permanent[i]) >= 0) {
         return true;
@@ -264,11 +294,17 @@ export default class WatchdogExtension extends WorkSchedulerExtensionAbility {
     return false;
   }
 
-  private startVpnExtension(dir: string): void {
+  private startVpnExtension(dir: string, stopFirst: boolean = false): boolean {
     try {
+      // 紧邻 IPC 的最后一次 desired 复核。checkAndHeal 开头读过一次，但用户
+      // 可能在预算判定/日志期间停止 VPN；此时启动会留下停止后的孤儿扩展。
+      if (!isVpnDesired(dir)) {
+        watchdogLog(dir, 'desired=off, skip vpn extension restart');
+        return false;
+      }
       const bundle: string = this.bundleName(dir);
       if (bundle.length === 0) {
-        return;
+        return false;
       }
       const want: Want = {
         bundleName: bundle,
@@ -277,14 +313,34 @@ export default class WatchdogExtension extends WorkSchedulerExtensionAbility {
       // 注意：onWorkStart 返回后系统可能很快回收本扩展进程。
       // startVpnExtensionAbility 是异步的，但它是跨进程的 IPC，发起后即使本进程被回收，
       // 系统侧仍会完成启动；所以这里不需要（也不能）长时间阻塞等待。
-      vpnExtension.startVpnExtensionAbility(want).then(() => {
-        watchdogLog(dir, 'vpn extension restarted by watchdog');
-      }).catch((e: Object) => {
-        watchdogLog(dir, 'restart failed: ' + JSON.stringify(e));
-      });
+      if (stopFirst) {
+        vpnExtension.stopVpnExtensionAbility(want).catch((e: Object) => {
+          watchdogLog(dir, 'restart stop failed, continue start: ' + JSON.stringify(e));
+        }).then(() => {
+          return this.startVpnNow(dir, want);
+        }).catch((e: Object) => {
+          watchdogLog(dir, 'restart failed: ' + JSON.stringify(e));
+        });
+      } else {
+        this.startVpnNow(dir, want).catch((e: Object) => {
+          watchdogLog(dir, 'restart failed: ' + JSON.stringify(e));
+        });
+      }
+      return true;
     } catch (e) {
       watchdogLog(dir, 'restart exception: ' + (e as Error).message);
+      return false;
     }
+  }
+
+  private startVpnNow(dir: string, want: Want): Promise<void> {
+    if (!isVpnDesired(dir)) {
+      watchdogLog(dir, 'desired=off, skip vpn extension restart');
+      return Promise.resolve();
+    }
+    return vpnExtension.startVpnExtensionAbility(want).then(() => {
+      watchdogLog(dir, 'vpn extension restarted by watchdog');
+    });
   }
 
   /**

@@ -112,11 +112,11 @@ check('F25-2 本机代理自检走本机 mixed 代理发真实请求，不用必
   };
 }, { usesProxyFetch: true, checksLocalModeAgain: true, marksOk: true, marksFail: true, noEndpointDelay: true });
 
-check('F25-2 proxyOptions 本机模式通过 127.0.0.1:7890 出站（proxyFetch 可达 WARP）', () => {
+check('F25-2 proxyOptions 本机模式通过 127.0.0.1:this.localProxyPort 出站（默认 7890，proxyFetch 可达 WARP）', () => {
   const optsStart = idx.indexOf('private proxyOptions(timeoutMs: number): http.HttpRequestOptions');
   const opts = idx.slice(optsStart, idx.indexOf('private http3Options', optsStart));
   return {
-    setsProxyWhenNotVpn: /if \(!this\.vpnOn\)\s*\{\s*\/\/[^\n]*\n\s*opts\.usingProxy = \{ host: '127\.0\.0\.1', port: 7890/.test(opts),
+    setsProxyWhenNotVpn: /if \(!this\.vpnOn\)\s*\{\s*\/\/[^\n]*\n\s*opts\.usingProxy = \{ host: '127\.0\.0\.1', port: this\.localProxyPort/.test(opts),
     vpnNoProxy: opts.indexOf('this.vpnOn') >= 0
   };
 }, { setsProxyWhenNotVpn: true, vpnNoProxy: true });

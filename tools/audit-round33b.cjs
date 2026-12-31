@@ -56,18 +56,19 @@ function methodBody(src, signature) {
   }
 
   const lostBody = methodBody(index, '  private handleVpnLost(): void {');
+  const beginRestartBody = methodBody(index, '  private beginVpnRestartAfterLoss(): void {');
   const restoreBody = methodBody(index, '  private restoreVpnState(): void {');
   const kickBody = methodBody(index, '  private onPageShowVpnKick(): void {');
   const tickBody = methodBody(index, '  private tick(): void {');
 
   // ---------------- 版本号 ----------------
-  check('V33B-1 版本号提升到 1.1.20 / 1000030（三处同步）', () => ({
-    appCode: /versionCode:\s*1000030\b/.test(appJson),
-    appName: /versionName:\s*"1\.1\.20"/.test(appJson),
-    profileCode: /versionCode:\s*1000030\b/.test(profile),
-    profileName: /versionName:\s*'1\.1\.20'/.test(profile),
-    signedCode: /versionCode:\s*1000030\b/.test(signedBak),
-    signedName: /versionName:\s*'1\.1\.20'/.test(signedBak)
+  check('V33B-1 版本号提升到 1.1.22 / 1000032（三处同步）', () => ({
+    appCode: /versionCode:\s*1000032\b/.test(appJson),
+    appName: /versionName:\s*"1\.1\.22"/.test(appJson),
+    profileCode: /versionCode:\s*1000032\b/.test(profile),
+    profileName: /versionName:\s*'1\.1\.22'/.test(profile),
+    signedCode: /versionCode:\s*1000032\b/.test(signedBak),
+    signedName: /versionName:\s*'1\.1\.22'/.test(signedBak)
   }), { appCode: true, appName: true, profileCode: true, profileName: true, signedCode: true, signedName: true });
 
   // ---------------- 静态 ----------------
@@ -108,7 +109,7 @@ function methodBody(src, signature) {
     const logs = [];
     const timers = [];
     const stops = [];
-    const { Page } = compiled('export class Page {\n' + lostBody + '\n}', {
+    const { Page } = compiled('export class Page {\n' + lostBody + '\n' + beginRestartBody + '\n}', {
       readVpnState: () => null,
       VPN_PHASE_STARTING: 'starting',
       vpnExtension: { stopVpnExtensionAbility: () => { stops.push(1); return Promise.resolve(); } },

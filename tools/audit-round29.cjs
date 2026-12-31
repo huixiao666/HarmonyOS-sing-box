@@ -66,13 +66,13 @@ function methodBody(src, signature) {
   }
 
   // ---------------- 版本号 ----------------
-  check('V29-1 版本号提升到 1.1.14 / 1000030（三处同步）', () => ({
-    appCode: /versionCode:\s*1000030\b/.test(appJson),
-    appName: /versionName:\s*"1\.1\.20"/.test(appJson),
-    profileCode: /versionCode:\s*1000030\b/.test(profile),
-    profileName: /versionName:\s*'1\.1\.20'/.test(profile),
-    signedCode: /versionCode:\s*1000030\b/.test(signedBak),
-    signedName: /versionName:\s*'1\.1\.20'/.test(signedBak)
+  check('V29-1 版本号提升到 1.1.14 / 1000032（三处同步）', () => ({
+    appCode: /versionCode:\s*1000032\b/.test(appJson),
+    appName: /versionName:\s*"1\.1\.22"/.test(appJson),
+    profileCode: /versionCode:\s*1000032\b/.test(profile),
+    profileName: /versionName:\s*'1\.1\.22'/.test(profile),
+    signedCode: /versionCode:\s*1000032\b/.test(signedBak),
+    signedName: /versionName:\s*'1\.1\.22'/.test(signedBak)
   }), { appCode: true, appName: true, profileCode: true, profileName: true, signedCode: true, signedName: true });
 
   // ---------------- F29-1 分享记录上限 off-by-one ----------------
@@ -144,7 +144,8 @@ function methodBody(src, signature) {
       stopSeenCleared: n.seen.size,
       cancelSeenCancelled: cancelSeenCancelled,
       tickCancelsUnavailable: tickBody.indexOf('if (!this.client.available()) {') >= 0 &&
-        tickBody.indexOf('await this.cancelSeen();') > tickBody.indexOf('if (!this.client.available()) {'),
+        tickBody.indexOf('await this.cancelSeen();', tickBody.indexOf('if (!this.client.available()) {')) >
+          tickBody.indexOf('if (!this.client.available()) {'),
       vpnStopClears: vpnExt.indexOf('this.tailscaleNotifications.stop(true);') >= 0,
       uiStopKeeps: entryAbility.indexOf('this.tailscaleNotifications.stop();') >= 0
     };

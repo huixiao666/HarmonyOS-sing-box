@@ -88,6 +88,9 @@ export struct TailscaleTools {
   private disposed: boolean = false;
   /** 当前 ping 任务所属端点标签：停止时用它而不是实时 selectedTag，避免期间切端点导致 cancel 被拒 */
   private pingTag: string = '';
+  /** ping 所属对端 StableID：切换设备后不能再显示/操作上一个设备的 ping */
+  private pingPeerID: string = '';
+  private pingStopping: boolean = false;
   /** ping-start 在途标记：防双击创建两个持续 ping 任务、第一个失去引用无法取消 */
   private pingStarting: boolean = false;
   /** SSH 建连在途标记：防双击创建两个会话 */
@@ -96,6 +99,8 @@ export struct TailscaleTools {
   private closingSessions: string[] = [];
   /** 每个发送批次当前在途（file-create 已返回、尚未 commit 完成）的 jobID：取消批次时能取消到 UI 快照尚未包含的文件 */
   private activeSendJobs: Map<string, string> = new Map();
+  /** 正在打开/分享的收件箱文件（tag|name）：同一路径同时只允许一个下载，防双击互相 TRUNC/unlink */
+  private activeDownloads: Set<string> = new Set();
 
   private startTimer(): void {
     if (this.timer < 0 && !this.disposed) {
@@ -125,7 +130,6 @@ export struct TailscaleTools {
   }
   private serviceChanged(): void {
     this.stopPing(); this.pageMode = ''; this.peerID = '';
-    this.pingTag = '';
     this.revision++;
     this.client = new TailscaleClient(this.targetDirectory());
     this.endpoints = [];
@@ -155,7 +159,7 @@ export struct TailscaleTools {
     if (!this.client.available()) {
       this.endpoints = []; this.jobs = []; this.showDetails = false;
       this.pageMode = ''; this.peerID = ''; this.choosingExit = false;
-      this.pingJobID = ''; this.pingTag = '';
+      this.pingJobID = ''; this.pingTag = ''; this.pingPeerID = '';
       this.transferError = ''; this.inboxError = '';
       this.error = this.shareURIs.length > 0 ? '服务未运行或没有可用的 Tailscale 端点，请先启动含 Tailscale 的配置。' : '';
       return;
@@ -202,7 +206,7 @@ export struct TailscaleTools {
       if (pending['tailscaleRemote'] === 'true') { this.requestedOpen = ''; return; }
       const endpoint: Endpoint | undefined = this.endpoints.find((endpoint: Endpoint) => endpoint.Tag === pending['tailscaleTag']);
       if (!endpoint) { return; }
-      this.requestedOpen = ''; this.selectedTag = endpoint.Tag; this.peerID = ''; this.showDetails = true;
+      this.requestedOpen = ''; this.stopPing(); this.selectedTag = endpoint.Tag; this.peerID = ''; this.showDetails = true;
       const page: string = pending['tailscalePage'];
       if (page === 'cancel') {
         const request: TailscaleRequest = this.request(); request.JobID = pending['tailscaleJobID'];
@@ -250,6 +254,7 @@ export struct TailscaleTools {
       if (response.Error) { throw new Error(response.Error); }
       this.choosingExit = false;
       this.peerID = '';
+      this.stopPing();
       await this.refresh();
     } catch (e) { toast((e as Error).message); }
     finally { this.busy = false; }
@@ -309,7 +314,17 @@ export struct TailscaleTools {
     return '#898b91';
   }
   private request(): TailscaleRequest { const request: TailscaleRequest = new TailscaleRequest(); request.Tag = this.selectedTag; return request; }
-  private ping(): TailscaleJob | undefined { return this.jobs.find((job: TailscaleJob) => job.ID === this.pingJobID); }
+  private ping(): TailscaleJob | undefined {
+    const job: TailscaleJob | undefined = this.jobs.find((job: TailscaleJob) => job.ID === this.pingJobID);
+    if (!job) { return undefined; }
+    if (this.pingPeerID.length > 0 && job.PeerID && job.PeerID !== this.pingPeerID) { return undefined; }
+    if (this.pingTag.length > 0 && job.Tag && job.Tag !== this.pingTag) { return undefined; }
+    return job;
+  }
+  private selectPeer(id: string): void {
+    if (this.peerID !== id) { this.stopPing(); }
+    this.peerID = id;
+  }
   private ensureActiveSession(): void {
     const sessions: TailscaleJob[] = this.sessions();
     if (sessions.some((job: TailscaleJob) => job.ID === this.activeSessionID)) { return; }
@@ -340,17 +355,26 @@ export struct TailscaleTools {
       if (jobID.length === 0) { return; }
       this.pingJobID = jobID;
       this.pingTag = tag;
+      this.pingPeerID = peerID;
       await this.refresh();
     } catch (e) { toast((e as Error).message); } finally { this.pingStarting = false; }
   }
   private stopPing(): void {
-    if (!this.pingJobID) { return; }
+    if (!this.pingJobID || this.pingStopping) { return; }
+    const jobID: string = this.pingJobID;
+    const client: TailscaleClient = this.client;
     const request: TailscaleRequest = new TailscaleRequest();
     request.Tag = this.pingTag.length > 0 ? this.pingTag : this.selectedTag;
-    request.JobID = this.pingJobID;
-    this.pingJobID = '';
-    this.pingTag = '';
-    this.client.call('job-cancel', request).then(() => { this.client.call('job-dismiss', request).catch(() => {}); }).catch(() => {});
+    request.JobID = jobID;
+    // 取消成功前保留引用：job-cancel 失败（超时/连接错误）时界面仍可再次点击停止重试；
+    // 旧实现先清引用再吞错，Go 侧 ping 没有超时，任务会永久运行直到服务重启。
+    this.pingStopping = true;
+    client.call('job-cancel', request).then(() => {
+      if (this.pingJobID === jobID) { this.pingJobID = ''; this.pingTag = ''; this.pingPeerID = ''; }
+      return client.call('job-dismiss', request).catch(() => {});
+    }).catch((e: Object) => {
+      if (!this.disposed) { toast('停止 ping 失败：' + (e as Error).message + '，请再次点击停止重试'); }
+    }).then(() => { this.pingStopping = false; });
   }
   private pingPoints(): Array<[number, number]> {
     const history: number[] = this.ping()?.History ?? [];
@@ -428,6 +452,7 @@ export struct TailscaleTools {
     }
   }
   private sshTargets(endpoint: Endpoint): void {
+    this.stopPing();
     this.selectedTag = endpoint.Tag;
     const candidates: Peer[] = this.peers().filter((peer: Peer) => this.canSSH(peer));
     if (candidates.length === 0) { toast('没有在线且允许 SSH 的设备'); return; }
@@ -459,6 +484,9 @@ export struct TailscaleTools {
   }
   private async sendFiles(uris: string[], peerID: string): Promise<void> {
     if (uris.length === 0) { return; }
+    // 进入发送即消费本批分享 URI：失败/取消也不能残留 pendingURIs，
+    // 否则返回后 refresh 又会因 pendingURIs 非空自动弹出分享页，用户无法退出。
+    this.pendingURIs = [];
     const tag: string = this.selectedTag;
     const group: string = Date.now().toString();
     this.firstInbox = false; this.inboxLoading = true; this.pageMode = 'inbox'; this.transferError = ''; this.inboxError = '';
@@ -496,17 +524,30 @@ export struct TailscaleTools {
       if (action === 'save') { await TailscaleFiles.save(ctx, client, context.tag, file.Name); }
       else if (action === 'delete') { await client.call('file-delete', request); if (this.isCurrent(context)) { await this.loadInbox(); } }
       else {
-        const folder: string = ctx.cacheDir + '/taildrop/' + context.generation.toString() + '-' + encodeURIComponent(context.tag);
-        try { fs.mkdirSync(folder, true); } catch (_) {}
-        // 对端可控的文件名：用 safeName 处理 ".."、分隔符、控制字符与超长名，
-        // 否则 ".." 会让路径上跳到 cacheDir（逃出 taildrop 目录）。
-        const path: string = folder + '/' + TailscaleFiles.safeName(file.Name);
-        await TailscaleFiles.download(client, context.tag, file.Name, path);
-        if (action === 'share') { await TailscaleFiles.share(ctx, path); }
-        else {
-          let mime: string = 'application/octet-stream';
-          try { const utd: string = uniformTypeDescriptor.getUniformDataTypeByFilenameExtension(file.Name.substring(file.Name.lastIndexOf('.'))); mime = uniformTypeDescriptor.getTypeDescriptor(utd).mimeTypes[0] || mime; } catch (_) {}
-          await ctx.startAbility({ action: 'ohos.want.action.viewData', uri: fileUri.getUriFromPath(path), type: mime, flags: 1 });
+        const downloadKey: string = context.tag + '|' + file.Name;
+        if (this.activeDownloads.has(downloadKey)) {
+          toast('该文件正在下载，请稍候');
+          return;
+        }
+        this.activeDownloads.add(downloadKey);
+        try {
+          const folder: string = ctx.cacheDir + '/taildrop/' + context.generation.toString() + '-' + encodeURIComponent(context.tag);
+          // 对端可控的文件名：用 safeName 处理 ".."、分隔符、控制字符与超长名，
+          // 否则 ".." 会让路径上跳到 cacheDir（逃出 taildrop 目录）。
+          // 另外按「对端原名」的稳定哈希分目录：safeName("a/b") 会得到带哈希的 "a_b~xxx"，
+          // 若对端同时提供一个字面名 "a_b~xxx" 的文件，两者旧实现会落到同一路径互相覆盖。
+          const fileDir: string = folder + '/' + TailscaleFiles.nameKey(file.Name);
+          try { fs.mkdirSync(fileDir, true); } catch (_) {}
+          const path: string = fileDir + '/' + TailscaleFiles.safeName(file.Name);
+          await TailscaleFiles.download(client, context.tag, file.Name, path, ctx.cacheDir + '/taildrop');
+          if (action === 'share') { await TailscaleFiles.share(ctx, path); }
+          else {
+            let mime: string = 'application/octet-stream';
+            try { const utd: string = uniformTypeDescriptor.getUniformDataTypeByFilenameExtension(file.Name.substring(file.Name.lastIndexOf('.'))); mime = uniformTypeDescriptor.getTypeDescriptor(utd).mimeTypes[0] || mime; } catch (_) {}
+            await ctx.startAbility({ action: 'ohos.want.action.viewData', uri: fileUri.getUriFromPath(path), type: mime, flags: 1 });
+          }
+        } finally {
+          this.activeDownloads.delete(downloadKey);
         }
       }
     } catch (e) { if (this.isCurrent(context)) { this.transferError = (e as Error).message; } }
@@ -525,7 +566,7 @@ export struct TailscaleTools {
   }
   private optionsID(peerID: string): string { return 'local' + '|' + this.selectedTag + '|' + peerID; }
   private sshOptions(peer: Peer): void {
-    this.peerID = peer.StableID;
+    this.selectPeer(peer.StableID);
     const remembered: SSHRememberedOptions | undefined = loadTerminalPreferences(this.directory).remembered.find((options: SSHRememberedOptions) => options.id === this.optionsID(peer.StableID));
     this.username = remembered?.username ?? 'root'; this.terminalType = remembered?.terminalType ?? 'xterm-256color'; this.rememberOptions = remembered?.quick ?? false;
     if (remembered?.quick) { this.connectSSH(); } else { this.pageMode = 'ssh-options'; }
@@ -638,7 +679,7 @@ export struct TailscaleTools {
         }
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       Image($r('app.media.ic_chevron')).width(14).height(14).opacity(0.35)
-    }.padding({ left: 16, right: 16, top: 12, bottom: 12 }).constraintSize({ minHeight: 72 }).width('100%').onClick(() => { this.peerID = peer.StableID; })
+    }.padding({ left: 16, right: 16, top: 12, bottom: 12 }).constraintSize({ minHeight: 72 }).width('100%').onClick(() => { this.selectPeer(peer.StableID); })
       .gesture(LongPressGesture().onAction(() => { if (this.canSSH(peer)) { this.sshOptions(peer); } }))
   }
   @Builder
@@ -654,7 +695,7 @@ export struct TailscaleTools {
       if (endpoint.BackendState === 'Running' && endpoint.Self) {
         this.separator()
         Row() { this.row('此设备', tailscalePeerName(endpoint.Self), true, $r('app.media.ic_ts_device'), true) }
-          .onClick(() => { this.peerID = endpoint.Self!.StableID; })
+          .onClick(() => { this.selectPeer(endpoint.Self!.StableID); })
         if (endpoint.ExitNode || this.peers().some((peer: Peer) => peer.ExitNodeOption)) {
           this.separator()
           Row() { this.row('出口节点', endpoint.ExitNode ? tailscalePeerName(endpoint.ExitNode) : '已禁用', true, $r('app.media.ic_ts_route'), true) }
@@ -898,7 +939,7 @@ export struct TailscaleTools {
               Image($r('app.media.ic_chevron')).width(15).height(15).opacity(0.35)
             }.height(56).padding({ left: 16, right: 16 }).width('100%')
               .onClick(() => {
-                this.selectedTag = endpoint.Tag; this.peerID = ''; this.choosingExit = false;
+                this.stopPing(); this.selectedTag = endpoint.Tag; this.peerID = ''; this.choosingExit = false;
                 this.pageMode = ''; this.showDetails = true;
               })
               .gesture(LongPressGesture().onAction(() => { this.sshTargets(endpoint); }))

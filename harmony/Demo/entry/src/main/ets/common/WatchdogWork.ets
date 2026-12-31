@@ -24,13 +24,22 @@ const WATCHDOG_ABILITY: string = 'WatchdogExtension';
  * 表现为「VPN 关了，切回 App 才自动恢复」。
  *
  * 链式任务由 WatchdogExtension 在每次 tick 结束后自调度：一次性任务、间隔按状态
- * 取 5～120 分钟（隧道健康时 10 分钟）。这样「界面进程死亡 → 无人看护隧道」的窗口
- * 从最长 2 小时缩短到约 10 分钟，且不违反系统对循环任务的最小间隔约束。
+ * 取 1～120 分钟（第 37 轮存活优先：重启确认 1 分钟、grace 2 分钟、健康 10 分钟等）。
+ * 必须诚实记录真机实测：WorkScheduler 在系统省电策略下仍可能把一次性任务拖到约 2 小时
+ * （watchdog.log 中 4102 只有相隔 2 小时的两次 tick）。因此减少依赖它做分钟级恢复：
+ * 主路径是「UI 长时任务保活 + 扩展内每 2 秒自愈/心跳」，看门狗只做界面进程也没了的最后兜底。
  */
 export const WATCHDOG_CHAIN_WORK_ID: number = 4102;
 
-/** 注册看门狗时立即播种链式任务的延迟（= 隧道健康时的标准间隔 10 分钟） */
-export const WATCHDOG_CHAIN_SEED_MS: number = 10 * 60 * 1000;
+/** 注册看门狗时立即播种链式任务的延迟（存活优先：首次 2 分钟就确认，而不是等 10 分钟） */
+export const WATCHDOG_CHAIN_SEED_MS: number = 2 * 60 * 1000;
+
+/**
+ * 周期兜底任务的首次执行延迟：旧实现不设 earliestStartTime（默认 0），注册后系统立刻
+ * 触发一次 4101，它在 grace 分类下把链式任务改排成 30 分钟（真机 watchdog.log
+ * 07:43:47 实测），首次快速确认被白白吞掉。延后 10 分钟既避免抢跑，又保留周期兜底。
+ */
+const WATCHDOG_BACKUP_FIRST_DELAY_MS: number = 10 * 60 * 1000;
 
 /**
  * 构造看门狗 WorkInfo。
@@ -49,6 +58,8 @@ function buildWorkInfo(dir: string, bundleName: string): workScheduler.WorkInfo 
     isRepeat: true,
     // 系统约束：循环任务间隔至少 2 小时
     repeatCycleTime: WATCHDOG_CYCLE_MS,
+    // 首次触发延后，避免注册瞬间的周期 tick 抢走链式快速任务的节奏
+    earliestStartTime: WATCHDOG_BACKUP_FIRST_DELAY_MS,
     // 带上目录，扩展侧不必再猜路径
     parameters: {
       'filesDir': dir
@@ -98,6 +109,10 @@ export function registerWatchdog(dir: string, bundleName: string): boolean {
   if (dir.length === 0 || bundleName.length === 0) {
     return false;
   }
+  // 只有周期任务真正 startWork 成功才算注册成功；旧实现 catch 后仍 return true，
+  // 调用方把 watchdogRegistered/watchdogOn 永久置 true，后续 syncWatchdog 直接早退，
+  // 看门狗实际没挂上，UI 进程被回收后 VPN 扩展死亡无人拉起。
+  let mainOk: boolean = false;
   try {
     const work: workScheduler.WorkInfo = buildWorkInfo(dir, bundleName);
     // 先清掉可能残留的同 ID 任务，否则重复 startWork 会报 9700004
@@ -107,6 +122,7 @@ export function registerWatchdog(dir: string, bundleName: string): boolean {
       // 没有旧任务
     }
     workScheduler.startWork(work);
+    mainOk = true;
     watchdogLog(dir, 'watchdog registered, cycle=' + WATCHDOG_CYCLE_MS + 'ms');
   } catch (e) {
     watchdogLog(dir, 'watchdog register failed: ' + JSON.stringify(e));
@@ -136,12 +152,30 @@ export function registerWatchdog(dir: string, bundleName: string): boolean {
     } catch (e) {
       watchdogLog(dir, 'watchdog obtainAllWorks exception: ' + (e as Error).message);
     }
-    return true;
+    // 周期任务或链式任务任一步失败都返回 false，让调用方下次可以重试注册
+    return mainOk;
   } catch (e) {
-    // 循环任务已注册成功，链式任务失败不影响兜底
     watchdogLog(dir, 'watchdog chain seed failed: ' + JSON.stringify(e));
-    return true;
+    return false;
   }
+}
+
+/** 核对系统里周期与链式看门狗任务是否都还在；查询失败由调用方决定是否重试 */
+export function verifyWatchdogWork(): Promise<boolean> {
+  return workScheduler.obtainAllWorks().then((works: workScheduler.WorkInfo[]): boolean => {
+    let main: boolean = false;
+    let chain: boolean = false;
+    for (let i = 0; i < works.length; i++) {
+      const id: number = works[i].workId;
+      if (id === WATCHDOG_WORK_ID) {
+        main = true;
+      }
+      if (id === WATCHDOG_CHAIN_WORK_ID) {
+        chain = true;
+      }
+    }
+    return main && chain;
+  });
 }
 
 /** 用户主动关闭 VPN 时注销看门狗，避免它又把 VPN 拉起来（循环任务与链式任务一起停） */

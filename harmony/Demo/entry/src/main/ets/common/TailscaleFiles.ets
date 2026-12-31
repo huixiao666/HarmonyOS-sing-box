@@ -59,6 +59,11 @@ export class TailscaleFiles {
     return out;
   }
 
+  /** 原名稳定短哈希：用于给缓存目录分桶，彻底避免 safeName 变换后与字面名撞路径 */
+  static nameKey(name: string): string {
+    return TailscaleFiles.shortHash(name === undefined || name === null ? '' : name);
+  }
+
   static safeName(name: string): string {
     const original: string = name === undefined || name === null ? '' : name;
     let n: string = original;
@@ -159,69 +164,78 @@ export class TailscaleFiles {
       if (closeError !== null && !failed) { throw closeError; }
     }
   }
-  static async download(client: TailscaleClient, tag: string, name: string, destination: string): Promise<void> {
-    // 请求名保持对端原名（内核按它找文件），落盘路径由调用方用 safeName 拼
+  static async download(client: TailscaleClient, tag: string, name: string, destination: string,
+    stagingDir: string = ''): Promise<void> {
+    // 请求名保持对端原名（内核按它找文件），落盘路径由调用方用 safeName 拼。
     const request: TailscaleRequest = new TailscaleRequest(); request.Tag = tag; request.Name = name;
     const opened = await client.call('file-open', request);
     const jobID: string = opened.Job!.ID;
-    let target: fs.File | undefined = undefined;
+    let tempFile: fs.File | undefined = undefined;
+    let tempPath: string = '';
     let failed: boolean = false;
     try {
-      target = fs.openSync(destination, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      let offset: number = 0;
       const total: number = opened.Job!.Size;
-      // 对端声明的 Size 来自 Tailscale 内核，但它仍然决定了循环上界：
-      // 若 Offset 因任何原因不再前进，while 会变成死循环并把界面卡住。
-      // 这里显式要求每次前进，且累计写入不得超过声明大小。
-      // 旧检查只判 total < 0：Size 缺失（undefined）或 NaN 时循环一次都不跑，
-      // 却把「新建的空文件」当成功返回 —— 必须有有限、非负的整数大小。
+      // 先校验大小，再触碰目标：旧实现先以 TRUNC 打开 destination，Size 非法或
+      // 后面任意一块失败都会永久毁掉用户已有的同名文件。
       if (!Number.isFinite(total) || total < 0 || Math.floor(total) !== total) {
         throw new Error('对端声明了非法文件大小');
       }
-      let written_total: number = 0;
+      let parent: string = stagingDir;
+      if (parent.length === 0) {
+        const slash: number = destination.lastIndexOf('/');
+        parent = slash > 0 ? destination.substring(0, slash) : '';
+      }
+      if (parent.length > 0) {
+        try { fs.mkdirSync(parent, true); } catch (_e) { /* 已存在 */ }
+      }
+      // 唯一临时文件；只有完整读完、关闭成功后才替换最终目标。
+      tempPath = (parent.length > 0 ? parent + '/' : '') + '.taildrop-part-' +
+        util.generateRandomUUID(true) + '.tmp';
+      tempFile = fs.openSync(tempPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      let offset: number = 0;
+      let writtenTotal: number = 0;
       const codec: util.Base64Helper = new util.Base64Helper();
       while (offset < total) {
         const chunk: TailscaleRequest = new TailscaleRequest(); chunk.Tag = tag; chunk.JobID = jobID; chunk.Offset = offset;
         const response = await client.call('file-read', chunk);
         const data: Uint8Array = codec.decodeSync(response.Data);
         if (data.length === 0) { throw new Error('文件读取提前结束'); }
-        let written: number = 0;
         let chunkOffset: number = 0;
         while (chunkOffset < data.length) {
-          const chunk: ArrayBuffer = new ArrayBuffer(data.length - chunkOffset);
-          new Uint8Array(chunk).set(data.subarray(chunkOffset));
-          const n: number = fs.writeSync(target.fd, chunk);
-          // 返回 0 或负数都说明没有进展：继续循环会死循环，直接按写入失败处理并清理半截文件。
+          const part: ArrayBuffer = new ArrayBuffer(data.length - chunkOffset);
+          new Uint8Array(part).set(data.subarray(chunkOffset));
+          const n: number = fs.writeSync(tempFile.fd, part);
+          // 返回 0 或负数都说明没有进展：继续循环会死循环，直接按写入失败处理并清理临时文件。
           if (n <= 0) { throw new Error('无法写入目标文件'); }
           chunkOffset += n;
-          written += n;
         }
-        written_total += data.length;
-        if (written_total > total) { throw new Error('收到超出声明大小的数据'); }
+        writtenTotal += data.length;
+        if (writtenTotal > total) { throw new Error('收到超出声明大小的数据'); }
         const next: number = response.Offset;
         if (next !== offset + data.length) { throw new Error('响应偏移与已收数据不符'); }
         offset = next;
       }
+      // 临时文件关闭成功后才允许提交；关闭失败保留原始目标。
+      fs.closeSync(tempFile);
+      tempFile = undefined;
+      // 同文件系统（cache/本地路径）直接原子 rename；picker URI 不支持跨目录 rename 时
+      // 才退回复制到目标，此时临时文件仍是完整的，失败只删临时文件。
+      try {
+        fs.renameSync(tempPath, destination);
+      } catch (_renameErr) {
+        fs.copyFileSync(tempPath, destination);
+      }
     } catch (error) {
-      // 失败时不要留下半截文件：调用方看到的是「下载失败」，但磁盘上已有部分字节，
-      // 用户随后用同名的本地文件（或分享出去）会拿到损坏内容。
       failed = true;
       throw new Error((error as Error).message);
     } finally {
-      // 顺序与异常安全：closeSync 在磁盘满/介质错误时可能再抛，旧写法会让它直接冲出 finally，
-      // 跳过下面的半截文件删除和 file-close —— 留下损坏缓存文件，并让服务端 download job 泄漏到上限 8。
-      // 现在先捕获 close 错误：无论如何都执行 unlink 与 file-close；close 错误只在成功路径上抛，
-      // 失败路径保留原始错误。
+      // 顺序与异常安全：无论关闭/清理是否抛错，都继续 file-close；只删临时文件，绝不删用户目标。
       let closeError: Error | null = null;
-      if (target) {
-        try { fs.closeSync(target); } catch (closeErr) { closeError = closeErr as Error; }
+      if (tempFile) {
+        try { fs.closeSync(tempFile); } catch (closeErr) { closeError = closeErr as Error; }
       }
-      if (failed && target) {
-        try {
-          fs.unlinkSync(destination);
-        } catch (_e) {
-          // 目标可能是 picker 返回的 URI，删除失败时保持原样
-        }
+      if (tempPath.length > 0) {
+        try { fs.unlinkSync(tempPath); } catch (_e) { /* rename 成功或已清理 */ }
       }
       const close: TailscaleRequest = new TailscaleRequest(); close.Tag = tag; close.JobID = jobID;
       client.call('file-close', close).catch((_error: Object) => {});
@@ -233,7 +247,9 @@ export class TailscaleFiles {
   static async save(context: common.UIAbilityContext, client: TailscaleClient, tag: string, name: string): Promise<void> {
     const view: picker.DocumentViewPicker = new picker.DocumentViewPicker(context);
     const uris: string[] = await view.save({ newFileNames: [TailscaleFiles.safeName(name)] });
-    if (uris.length > 0) { await TailscaleFiles.download(client, tag, name, uris[0]); }
+    if (uris.length > 0) {
+      await TailscaleFiles.download(client, tag, name, uris[0], context.cacheDir + '/taildrop');
+    }
   }
   /**
    * 调起系统分享面板。

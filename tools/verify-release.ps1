@@ -46,6 +46,11 @@ param(
     [string]$AllowServerPattern = '^node\d+\.example\.com$',
     [switch]$AllowUnsigned,
     [switch]$AllowDebug,
+    # 发布包必须与指定内部版本一致；默认不强制，发布流水线应显式传入。
+    [string]$ExpectedVersionName = '',
+    [int]$ExpectedVersionCode = 0,
+    # 发布目录中存在同名 .sha256 时必须校验；加此开关后缺失也判 FAIL。
+    [switch]$RequireSidecar,
     [string]$JavaPath = '',
     [string]$SignToolPath = ''
 )
@@ -126,23 +131,31 @@ function Get-ZipEntryText($zipPath, $entryName) {
 
 function Test-Signed($hapPath) {
     if (-not $Java -or -not $SignTool) { return 'unknown' }
-    $log = Join-Path $env:TEMP ("vr-sign-" + [guid]::NewGuid().ToString('N') + ".txt")
+    $tag = [guid]::NewGuid().ToString('N')
+    $certOut = Join-Path $env:TEMP ("vr-sign-$tag.cer")
+    $profileOut = Join-Path $env:TEMP ("vr-sign-$tag.p7b")
     $text = ''
+    $exit = -1
     $prev = $ErrorActionPreference
     try {
         # java 会往 stderr 打 WARN；临时放宽 ErrorActionPreference，避免被当成终止错误
         $ErrorActionPreference = 'Continue'
         $out = & $Java -jar $SignTool verify-app -inFile $hapPath `
-            -outCertChain (Join-Path $env:TEMP 'vr.cer') -outProfile (Join-Path $env:TEMP 'vr.p7b') 2>&1
+            -outCertChain $certOut -outProfile $profileOut 2>&1
+        $exit = $LASTEXITCODE
         $text = ($out | Out-String)
     } catch {
         $text = ''
     } finally {
         $ErrorActionPreference = $prev
-        Remove-Item $log -Force -ErrorAction SilentlyContinue
+        Remove-Item $certOut, $profileOut -Force -ErrorAction SilentlyContinue
     }
-    if ($text -match 'Find Hap Signing Block success') { return 'signed' }
     if ($text -match 'signature not found|No Hap Signing Block') { return 'unsigned' }
+    # 仅检测到签名块不等于签名有效：必须同时看到验签成功标记且进程 exit=0。
+    # 旧实现只要出现 'Find Hap Signing Block success' 就报 OK，损坏/证书链不通过的包也会漏过。
+    if ($exit -eq 0 -and $text -match 'verify-app success' -and $text -match 'Verify success' -and
+        $text -notmatch 'Verify failed|verify-app failed') { return 'signed' }
+    if ($text -match 'Find Hap Signing Block success') { return 'invalid' }
     return 'unknown'
 }
 
@@ -161,7 +174,35 @@ foreach ($path in $Hap) {
     }
     $file = $resolved.Path
     $sizeMB = [math]::Round((Get-Item $file).Length / 1MB, 1)
-    Write-Host ("  {0:N1} MB  SHA256 {1}" -f $sizeMB, (Get-FileHash $file -Algorithm SHA256).Hash)
+    $actualHash = (Get-FileHash $file -Algorithm SHA256).Hash.ToUpper()
+    Write-Host ("  {0:N1} MB  SHA256 {1}" -f $sizeMB, $actualHash)
+
+    # 1a. 伴随 .sha256：摘要与文件名任一不匹配都说明伴随文件过期（历史发布曾出现 1.1.7 包配 1.1.6 文件名）
+    $sidecar = "$file.sha256"
+    if (Test-Path -LiteralPath $sidecar -PathType Leaf) {
+        $sideLines = @(Get-Content -LiteralPath $sidecar -Encoding ASCII | Where-Object { $_.Trim().Length -gt 0 })
+        $sideMatch = if ($sideLines.Count -eq 1) { [regex]::Match($sideLines[0], '^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') } else { $null }
+        if ($null -eq $sideMatch -or -not $sideMatch.Success) {
+            Write-Host "  [FAIL] .sha256 格式非法（应为单行：64 位十六进制 + 文件名）" -ForegroundColor Red
+            $failures++
+        } else {
+            $sideHash = $sideMatch.Groups[1].Value.ToUpper()
+            $sideName = $sideMatch.Groups[2].Value
+            $actualName = [IO.Path]::GetFileName($file)
+            if ($sideHash -ne $actualHash) {
+                Write-Host "  [FAIL] .sha256 摘要与 HAP 不一致" -ForegroundColor Red
+                $failures++
+            } elseif ($sideName -ne $actualName) {
+                Write-Host ("  [FAIL] .sha256 指向的文件名过期：{0}（应为 {1}）" -f $sideName, $actualName) -ForegroundColor Red
+                $failures++
+            } else {
+                Write-Host "  [OK]   .sha256 摘要与文件名一致" -ForegroundColor Green
+            }
+        }
+    } elseif ($RequireSidecar) {
+        Write-Host "  [FAIL] 缺少伴随 .sha256 文件" -ForegroundColor Red
+        $failures++
+    }
 
     $zip = $null
     try { $zip = [IO.Compression.ZipFile]::OpenRead($file) } catch { }
@@ -172,6 +213,25 @@ foreach ($path in $Hap) {
     }
     $names = $zip.Entries | ForEach-Object { $_.FullName }
     $zip.Dispose()
+
+    # 1b. zip 条目路径安全：拒绝绝对路径、.. 穿越、反斜杠控制与重复条目，防止解包写到临时目录之外。
+    $unsafeEntries = @()
+    $duplicateEntries = @()
+    $seenEntries = @{}
+    foreach ($entryName in $names) {
+        if ($entryName -match '^[/\\]' -or $entryName -match '(^|[/\\])\.\.([/\\]|$)' -or
+            $entryName -match '^[A-Za-z]:' -or $entryName.Contains([char]0)) {
+            $unsafeEntries += $entryName
+        }
+        if ($seenEntries.ContainsKey($entryName)) { $duplicateEntries += $entryName }
+        $seenEntries[$entryName] = $true
+    }
+    if ($unsafeEntries.Count -gt 0 -or $duplicateEntries.Count -gt 0) {
+        if ($unsafeEntries.Count -gt 0) { Write-Host ("  [FAIL] zip 含不安全条目路径: " + (($unsafeEntries | Select-Object -Unique) -join ', ')) -ForegroundColor Red }
+        if ($duplicateEntries.Count -gt 0) { Write-Host ("  [FAIL] zip 含重复条目: " + (($duplicateEntries | Select-Object -Unique) -join ', ')) -ForegroundColor Red }
+        $failures++
+        continue
+    }
 
     # 1. 必需条目
     $required = @('module.json', 'ets/modules.abc', 'libs/arm64-v8a/libentry.so', 'resources/rawfile/config.json')
@@ -245,6 +305,20 @@ foreach ($path in $Hap) {
         $modulePath = Join-Path $tmp 'module.json'
         if (Test-Path $modulePath) {
             $moduleObj = [IO.File]::ReadAllText($modulePath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $modVersionName = [string]$moduleObj.app.versionName
+            $modVersionCode = [int64]$moduleObj.app.versionCode
+            if ($ExpectedVersionName -and $modVersionName -ne $ExpectedVersionName) {
+                Write-Host ("  [FAIL] 期望内部版本名 {0}，实际 {1}" -f $ExpectedVersionName, $modVersionName) -ForegroundColor Red
+                $failures++
+            }
+            if ($ExpectedVersionCode -gt 0 -and $modVersionCode -ne [int64]$ExpectedVersionCode) {
+                Write-Host ("  [FAIL] 期望 versionCode {0}，实际 {1}" -f $ExpectedVersionCode, $modVersionCode) -ForegroundColor Red
+                $failures++
+            }
+            if ((-not $ExpectedVersionName -or $modVersionName -eq $ExpectedVersionName) -and
+                ($ExpectedVersionCode -le 0 -or $modVersionCode -eq [int64]$ExpectedVersionCode)) {
+                Write-Host ("  [OK]   内部版本 {0} / {1}" -f $modVersionName, $modVersionCode) -ForegroundColor Green
+            }
             if (-not $AllowDebug -and ($moduleObj.app.debug -eq $true -or $moduleObj.app.buildMode -ne 'release')) {
                 Write-Host ("  [FAIL] 这是 debug 构建（debug={0}, buildMode={1}）" -f $moduleObj.app.debug, $moduleObj.app.buildMode) -ForegroundColor Red
                 $failures++
@@ -343,6 +417,7 @@ foreach ($path in $Hap) {
                     if ($AllowUnsigned) { Write-Host "  [OK]   未签名（允许）" -ForegroundColor Green }
                     else { Write-Host "  [WARN] 未签名，需要使用者自己签（DevEco 自动签名 / AGC）" -ForegroundColor Yellow; $warnings++ }
                 }
+                'invalid'  { Write-Host "  [FAIL] 存在签名块但验签失败（证书链/摘要/签名不通过）" -ForegroundColor Red; $failures++ }
                 default    { Write-Host "  [WARN] 签名状态未知（hap-sign-tool 输出无法识别）" -ForegroundColor Yellow; $warnings++ }
             }
         } else {

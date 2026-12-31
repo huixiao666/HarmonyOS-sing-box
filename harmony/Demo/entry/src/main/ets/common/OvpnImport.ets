@@ -65,6 +65,11 @@ export async function resolveOvpnHosts(ovpnText: string): Promise<Record<string,
     if (map[host] !== undefined) {
       continue;
     }
+    // 恶意/异常 .ovpn 可以塞大量唯一 remote 域名，每个都串行等待系统 DNS 超时：
+    // 在解析前限制唯一主机数量，超过直接报错取消导入，避免长时间卡死。
+    if (Object.keys(map).length >= 64) {
+      throw new Error('remote 服务器数量过多（最多 64 个不同主机），已取消导入');
+    }
     if (isIpLiteral(host)) {
       map[host] = host;
       continue;
@@ -120,49 +125,115 @@ function utf8ByteLength(text: string): number {
   return bytes;
 }
 
-function httpGetText(url: string): Promise<string> {
-  return new Promise<string>((resolve: (v: string) => void, reject: (e: Error) => void) => {
-    const client = http.createHttp();
-    client.request(url, {
-      method: http.RequestMethod.GET,
-      connectTimeout: 15000,
-      readTimeout: 30000,
-      header: { 'User-Agent': 'Mozilla/5.0 (Linux; HarmonyOS) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36' },
-      expectDataType: http.HttpDataType.STRING
-    }).then((resp: http.HttpResponse) => {
-      client.destroy();
-      if (resp.responseCode !== 200) {
-        reject(new Error('HTTP ' + resp.responseCode));
-        return;
+function ovpnHeaderValue(header: Object | undefined, name: string): string {
+  if (header === undefined || header === null || typeof header !== 'object' || Array.isArray(header)) {
+    return '';
+  }
+  const hdr: Record<string, Object> = header as Record<string, Object>;
+  const keys: string[] = Object.keys(hdr);
+  const lower: string = name.toLowerCase();
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i].toLowerCase() !== lower) {
+      continue;
+    }
+    const v: Object | undefined = hdr[keys[i]];
+    if (v === undefined || v === null) {
+      return '';
+    }
+    if (Array.isArray(v)) {
+      const arr: Object[] = v as Object[];
+      if (arr.length === 0) {
+        return '';
       }
-      const text: string = resp.result.toString();
-      if (text.length === 0) {
-        reject(new Error('服务器返回内容为空'));
-        return;
-      }
-      if (utf8ByteLength(text) > 2 * 1024 * 1024) {
-        reject(new Error('内容过大（超过 2 MB）'));
-        return;
-      }
-      resolve(text);
-    }).catch((e: Object) => {
-      client.destroy();
-      reject(e as Error);
-    });
-  });
+      const first: Object | undefined = arr[0];
+      return first === undefined || first === null ? '' : first.toString();
+    }
+    return v.toString();
+  }
+  return '';
 }
 
-function toAbsoluteUrl(base: string, link: string): string {
+async function httpGetText(url: string): Promise<string> {
+  const client = http.createHttp();
+  try {
+    // 关闭 SDK 自动重定向并逐跳校验 https：否则 https 页面/订阅 302 到 http://
+    // 会把含账号密码与私钥的 .ovpn 配置经明文链路拉回。
+    let currentUrl: string = url;
+    let resp: http.HttpResponse | null = null;
+    for (let hop = 0; hop <= 5; hop++) {
+      if (!currentUrl.startsWith('https://')) {
+        throw new Error('重定向目标不是 https://，已拒绝（避免 .ovpn 凭据明文传输）');
+      }
+      const r: http.HttpResponse = await client.request(currentUrl, {
+        method: http.RequestMethod.GET,
+        connectTimeout: 15000,
+        readTimeout: 30000,
+        maxRedirects: 0,
+        header: { 'User-Agent': 'Mozilla/5.0 (Linux; HarmonyOS) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36' },
+        expectDataType: http.HttpDataType.STRING
+      });
+      const code: number = r.responseCode;
+      if (code === 301 || code === 302 || code === 303 || code === 307 || code === 308) {
+        const location: string = ovpnHeaderValue(r.header, 'location');
+        if (location.length === 0) {
+          throw new Error('HTTP ' + code + ' 重定向缺少 Location');
+        }
+        if (hop === 5) {
+          throw new Error('重定向次数过多');
+        }
+        let nextUrl: string = location.trim();
+        if (nextUrl.startsWith('//')) {
+          nextUrl = 'https:' + nextUrl;
+        } else if (nextUrl.startsWith('?')) {
+          // RFC 3986：query-only 相对引用保留当前路径
+          nextUrl = currentUrl.split('#')[0].split('?')[0] + nextUrl;
+        } else if (nextUrl.startsWith('#')) {
+          nextUrl = currentUrl.split('#')[0] + nextUrl;
+        } else if (!nextUrl.startsWith('https://') && !nextUrl.startsWith('http://')) {
+          nextUrl = toAbsoluteUrl(currentUrl, nextUrl);
+        }
+        if (!nextUrl.startsWith('https://')) {
+          throw new Error('重定向目标不是 https://，已拒绝（避免 .ovpn 凭据明文传输）');
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+      resp = r;
+      break;
+    }
+    if (resp === null) {
+      throw new Error('重定向次数过多');
+    }
+    if (resp.responseCode !== 200) {
+      throw new Error('HTTP ' + resp.responseCode);
+    }
+    const text: string = resp.result.toString();
+    if (text.length === 0) {
+      throw new Error('服务器返回内容为空');
+    }
+    if (utf8ByteLength(text) > 2 * 1024 * 1024) {
+      throw new Error('内容过大（超过 2 MB）');
+    }
+    return text;
+  } finally {
+    client.destroy();
+  }
+}
+
+export function toAbsoluteUrl(base: string, link: string): string {
   if (link.startsWith('http://') || link.startsWith('https://')) {
     return link;
   }
-  const m: RegExpExecArray | null = /^https?:\/\/[^\/]+/.exec(base);
+  // 相对路径只能相对 base 的 scheme/authority/path 解析；query/fragment 中的 '/'
+  // 不是目录分隔符（如 file.ovpn?next=/x + next.ovpn），旧实现会拼出完全错误的 URL。
+  const cleanBase: string = base.split('#')[0].split('?')[0];
+  const m: RegExpExecArray | null = /^https?:\/\/[^\/]+/.exec(cleanBase);
   const origin: string = m !== null ? m[0] : '';
   if (link.startsWith('/')) {
     return origin + link;
   }
-  const slash: number = base.lastIndexOf('/');
-  return (slash > 0 ? base.substring(0, slash + 1) : base + '/') + link;
+  const slash: number = cleanBase.lastIndexOf('/');
+  return (slash >= origin.length ? cleanBase.substring(0, slash + 1) : origin + '/') + link;
 }
 
 /** VPN Gate 的「OpenVPN 配置文件」按钮指向 do_openvpn.aspx 确认页，需要从页面里找出真正的 .ovpn 下载链接 */
@@ -386,8 +457,19 @@ export function convertOvpnToSingBoxConfig(ovpnText: string, username: string, p
     if (key === 'proto' && tok.length > 1) {
       proto = normProto(tok[1]);
     } else if (key === 'remote' && tok.length > 1) {
-      const rawPort: number = tok.length > 2 ? Number.parseInt(tok[2], 10) : 1194;
-      const port: number = Number.isFinite(rawPort) && rawPort > 0 && rawPort <= 65535 ? rawPort : 1194;
+      let port: number = 1194;
+      if (tok.length > 2) {
+        const portText: string = stripOvpnQuotes(tok[2]);
+        if (!/^[0-9]{1,5}$/.test(portText) || Number(portText) < 1 || Number(portText) > 65535) {
+          // 旧实现用 parseInt：443abc→443、0x4d2→0、70000→回落 1194 或越界，导入“成功”却连错端口。
+          const msg: string = 'remote ' + tok[1] + ' 端口非法（' + tok[2] + '），已忽略该 remote 服务器';
+          if (warnings.indexOf(msg) < 0) {
+            warnings.push(msg);
+          }
+          continue;
+        }
+        port = Number(portText);
+      }
       let host: string = tok[1];
       if (ipMap[host] !== undefined && ipMap[host] !== '') {
         host = ipMap[host];
@@ -419,9 +501,41 @@ export function convertOvpnToSingBoxConfig(ovpnText: string, username: string, p
       }
     } else if (key === 'remote-random') {
       remoteRandom = true;
-    } else if (key === 'tls-auth' && tok.length > 2) {
-      const dir: string = stripOvpnQuotes(tok[2]);
-      tlsAuthDir = dir === '1' ? 'client' : (dir === '0' ? 'server' : '');
+    } else if (key === 'tls-auth' && tok.length > 1) {
+      // tls-auth <file> [direction]：direction 继续识别；外部文件本身读不到，必须有内嵌 <tls-auth> 块
+      if (tok.length > 2) {
+        const dir: string = stripOvpnQuotes(tok[2]);
+        tlsAuthDir = dir === '1' ? 'client' : (dir === '0' ? 'server' : '');
+      }
+      if ((blocks['tls-auth'] === undefined || blocks['tls-auth'] === '') && tok[1].length > 0) {
+        const msg: string = '配置引用了外部文件 tls-auth ' + stripOvpnQuotes(tok[1]) +
+          '，只支持内嵌 <tls-auth> 块；导入后可能无法连接';
+        if (warnings.indexOf(msg) < 0) {
+          warnings.push(msg);
+        }
+      }
+    } else if ((key === 'ca' || key === 'cert' || key === 'key' || key === 'tls-crypt' ||
+      key === 'tls-crypt-v2') && tok.length > 1) {
+      // 常见本地 .ovpn 写成 ca ca.crt / cert client.crt / key client.key：只认内嵌块。
+      // 静默忽略会生成缺证书/私钥的配置，导入提示成功但握手必然失败；至少给出可见告警。
+      if ((blocks[key] === undefined || blocks[key] === '') && tok[1].length > 0) {
+        const msg: string = '配置引用了外部文件 ' + key + ' ' + stripOvpnQuotes(tok[1]) +
+          '，只支持内嵌 <' + key + '> 块；导入后可能无法连接';
+        if (warnings.indexOf(msg) < 0) {
+          warnings.push(msg);
+        }
+      }
+    } else if (key === 'auth-user-pass') {
+      // 凭据可以内嵌在 <auth-user-pass>user\npass</auth-user-pass>；外部文件引用则读不到，
+      // 必须明确告警，否则导入成功却因缺账号密码握手失败。
+      if (tok.length > 1 && (blocks['auth-user-pass'] === undefined || blocks['auth-user-pass'] === '') &&
+        tok[1].length > 0) {
+        const msg: string = '配置引用了外部凭据文件 auth-user-pass ' + stripOvpnQuotes(tok[1]) +
+          '，无法读取；请在导入对话框填写用户名和密码';
+        if (warnings.indexOf(msg) < 0) {
+          warnings.push(msg);
+        }
+      }
     } else if (key === 'key-direction' && tok.length > 1) {
       // VPN Gate 等标准 .ovpn：密钥在 <tls-auth>…</tls-auth> 内嵌块里，方向由独立的
       // `key-direction 1` 指令给出。旧实现只认 `tls-auth <file> <dir>` 的行内方向，
@@ -438,7 +552,8 @@ export function convertOvpnToSingBoxConfig(ovpnText: string, username: string, p
   }
 
   if (servers.length === 0) {
-    throw new Error('没有找到 remote 服务器（不是有效的 .ovpn）');
+    throw new Error(warnings.length > 0 ? '没有找到有效的 remote 服务器：' + warnings.join('；')
+      : '没有找到 remote 服务器（不是有效的 .ovpn）');
   }
   // 解析完全部指令后全局 proto 才是最终值（兼容 proto 写在 remote 后面）；逐服务器显式 proto 保持不变。
   for (let i = 0; i < servers.length; i++) {
@@ -539,12 +654,27 @@ export function convertOvpnToSingBoxConfig(ovpnText: string, username: string, p
   if (remoteRandom) {
     ep['remote_random'] = true;
   }
-  const usedAuth: boolean = username !== '' || password !== '';
-  if (username !== '') {
-    ep['username'] = username;
+  // 内嵌 <auth-user-pass> 解析：第一行用户名、第二行密码；用户在导入对话框填写的优先。
+  let embeddedUser: string = '';
+  let embeddedPass: string = '';
+  const authBlock: string | undefined = blocks['auth-user-pass'];
+  if (authBlock !== undefined && authBlock.length > 0) {
+    const authLines: string[] = authBlock.split('\n');
+    if (authLines.length >= 2 && authLines[0].trim().length > 0 && authLines[1].length > 0) {
+      embeddedUser = authLines[0].trim();
+      embeddedPass = authLines[1];
+    } else {
+      warnings.push('内嵌 <auth-user-pass> 格式不完整（需要两行：用户名与密码）');
+    }
   }
-  if (password !== '') {
-    ep['password'] = password;
+  const finalUser: string = username !== '' ? username : embeddedUser;
+  const finalPass: string = password !== '' ? password : embeddedPass;
+  const usedAuth: boolean = finalUser !== '' || finalPass !== '';
+  if (finalUser !== '') {
+    ep['username'] = finalUser;
+  }
+  if (finalPass !== '') {
+    ep['password'] = finalPass;
   }
   if (usedAuth) {
     // 认证失败时允许重试（sing-box 默认 none 会把 AUTH_FAILED 当永久失败）

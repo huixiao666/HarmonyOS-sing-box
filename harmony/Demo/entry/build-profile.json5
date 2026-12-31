@@ -6,6 +6,14 @@
       arguments: "",
       cppFlags: "",
       abiFilters: ["arm64-v8a"]
+    },
+    // 第 37 轮（存活优先）：UI 进程用 loadNativeModule 按需同步加载当前内核，
+    // 官方要求本地 native 模块在 runtimeOnly.packages 中声明，否则运行时报
+    // "The module name 'libkernel_official.so' ... is incorrect"。
+    arkOptions: {
+      runtimeOnly: {
+        packages: ["libentry.so", "libkernel_official.so"]
+      }
     }
   },
   buildOptionSet: [],

@@ -216,14 +216,14 @@ check('provider 识别：Clash YAML 只有不支持的 type → false', () => mo
 check('provider 识别：HTML 错误页 → false', () => mod.looksLikeProviderNodes(html), false);
 check('provider 识别：空内容 / 纯空白 → false', () => [mod.looksLikeProviderNodes(''), mod.looksLikeProviderNodes('  \n\t ')], [false, false]);
 check('provider 识别：原始 vmess/hysteria2/tuic/anytls/hy2 链接 → true', () => [
-  'vmess://eyJhZGQiOiJhLmV4YW1wbGUuY29tIn0=',
+  'vmess://eyJ2IjoiMiIsImFkZCI6ImEuZXhhbXBsZS5jb20iLCJwb3J0IjoiNDQzIiwiaWQiOiIxMTExMTExMS0yMjIyLTQzMzMtODQ0NC01NTU1NTU1NTU1NTUifQ==',
   'hysteria2://pw@a.example.com:443?sni=a.example.com#h',
   'tuic://uuid:pw@a.example.com:443#t',
   'anytls://pw@a.example.com:443#a',
   'hy2://pw@a.example.com:443#h2'
 ].map(t => mod.looksLikeProviderNodes(t)), [true, true, true, true, true]);
 check('provider 识别：base64 包裹 vmess 列表 → true', () => {
-  const raw = 'vmess://eyJhZGQiOiJhLmV4YW1wbGUuY29tIn0=\nvmess://eyJhZGQiOiJiLmV4YW1wbGUuY29tIn0=';
+  const raw = 'vmess://eyJ2IjoiMiIsImFkZCI6ImEuZXhhbXBsZS5jb20iLCJwb3J0IjoiNDQzIiwiaWQiOiIxMTExMTExMS0yMjIyLTQzMzMtODQ0NC01NTU1NTU1NTU1NTUifQ==\nvmess://eyJ2IjoiMiIsImFkZCI6ImIuZXhhbXBsZS5jb20iLCJwb3J0IjoiNDQzIiwiaWQiOiIxMTExMTExMS0yMjIyLTQzMzMtODQ0NC01NTU1NTU1NTU1NTUifQ==';
   return mod.looksLikeProviderNodes(Buffer.from(raw, 'utf8').toString('base64'));
 }, true);
 check('provider 识别：sing-box JSON 只有 wireguard/tailscale endpoint → true', () => mod.looksLikeProviderNodes(JSON.stringify({

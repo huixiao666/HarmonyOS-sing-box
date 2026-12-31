@@ -159,15 +159,28 @@ export function readVpnState(dir: string): VpnStateInfo | null {
 }
 
 /** 用户期望的 VPN 开关状态：进程被杀后也要能自动恢复 */
-export function writeVpnDesired(filesDir: string, on: boolean): void {
-  try {
-    // 带上写入时间：看门狗据此判断「用户是不是刚刚才开 VPN」，
-    // 避免它刚注册就被系统立即调度时，把还没写出第一份心跳的新扩展误判成已死而重复拉起。
-    writeTextAtomic(filesDir + '/' + VPN_DESIRED_FILE,
-      on ? '{"on":true,"ts":' + Date.now() + '}' : '{"on":false}');
-  } catch (e) {
-    // 记不住也不影响本次运行
+export function writeVpnDesired(filesDir: string, on: boolean): boolean {
+  const path: string = filesDir + '/' + VPN_DESIRED_FILE;
+  const payload: string = on ? '{"on":true,"ts":' + Date.now() + '}' : '{"on":false}';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      // 带上写入时间：看门狗据此判断「用户是不是刚刚才开 VPN」，
+      // 避免它刚注册就被系统立即调度时，把还没写出第一份心跳的新扩展误判成已死而重复拉起。
+      writeTextAtomic(path, payload);
+      return true;
+    } catch (e) {
+      // 重试一次；仍失败由下方兜底/返回 false
+    }
   }
+  if (!on) {
+    try {
+      fs.unlinkSync(path);
+      return true;
+    } catch (e) {
+      // 文件可能本就不存在或无法删除
+    }
+  }
+  return false;
 }
 
 export function isVpnDesired(filesDir: string): boolean {

@@ -180,11 +180,13 @@ test('notification publish: permission, running/epoch guards, async toggle and c
  notifier.directory='/official'; state.agents=[]; await notifier.publish('key','ts','title','body','auth');
  assert.equal(state.agents[0].wants[0].parameters.tailscaleRemote,'false');
  state.enabled=false; state.listError=true;
- assert.equal(await notifier.applyNotificationPreference(),false); assert.equal(notifier.disabledNotificationsCleared,undefined);
+ assert.equal(await notifier.applyNotificationPreference(),false); assert.equal(notifier.disabledNotificationsCleared,false);
  state.listError=false; state.cancelError=true; await notifier.applyNotificationPreference();
- assert.deepEqual(state.cancelled,[1]); assert.equal(notifier.disabledNotificationsCleared,true);
- await notifier.applyNotificationPreference(); assert.deepEqual(state.cancelled,[1]);
- state.enabled=true; assert.equal(await notifier.applyNotificationPreference(),true); assert.equal(notifier.disabledNotificationsCleared,false);
+ assert.deepEqual(state.cancelled,[1]); assert.equal(notifier.disabledNotificationsCleared,false);
+ state.cancelError=false; await notifier.applyNotificationPreference();
+ assert.deepEqual(state.cancelled,[1,1]); assert.equal(notifier.disabledNotificationsCleared,true);
+ await notifier.applyNotificationPreference(); assert.deepEqual(state.cancelled,[1,1]);
+  state.enabled=true; assert.equal(await notifier.applyNotificationPreference(),true); assert.equal(notifier.disabledNotificationsCleared,false);
 });
 
 test('SSH notice suppression: foreground viewed now vs stale or background; exit only in background', async () => {
